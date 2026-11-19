@@ -1137,7 +1137,7 @@ async fn build_suite(
     }
     // The download gate's dated files follow the ledgers this build wrote; only then may
     // the holds they no longer date go.
-    state.deb_dated.lock().remove(repo);
+    forget_dated(state, repo).await;
     update_young(state, repo, suite, young, &skipped, min_age, now, false)
         .await
         .map_err(BuildError::Internal)?;
@@ -1405,6 +1405,18 @@ async fn load_young(state: &AppState, repo: &str) -> Result<Arc<Young>, String> 
     Ok(y)
 }
 
+fn dated_lock(state: &AppState, repo: &str) -> Arc<tokio::sync::Mutex<()>> {
+    state.publish_lock(&format!("{}/dated", meta(repo)))
+}
+
+/// Drop `repo`'s cached dated set once its ledgers changed: after any reload in flight,
+/// which may have listed them before.
+async fn forget_dated(state: &AppState, repo: &str) {
+    let lock = dated_lock(state, repo);
+    let _g = lock.lock().await;
+    state.deb_dated.lock().remove(repo);
+}
+
 /// Every pool file a ledger of `repo` dates (listed or retired). The cached set is reused
 /// for `YOUNG_TTL`, then only while the ledger listing is unchanged: another process's
 /// build can drop a date as well as add one.
@@ -1423,7 +1435,7 @@ async fn dated(state: &AppState, repo: &str) -> Result<Arc<HashSet<String>>, Str
     }
     // One reload per repository at a time: a burst of downloads after a restart parses the
     // ledgers once.
-    let lock = state.publish_lock(&format!("{}/dated", meta(repo)));
+    let lock = dated_lock(state, repo);
     let _g = lock.lock().await;
     let cached = match usable() {
         Ok(files) => return Ok(files),
@@ -1484,16 +1496,14 @@ async fn sighting(state: &AppState, repo: &str, path: &str) -> Result<Sighting, 
         .filter(|r| *r != repo)
         .collect();
     for repos in [&[repo][..], &others] {
+        // A date vouches only for the bytes of its own upstream: another can serve
+        // different ones under the same pool path.
+        let dating: Vec<&str> = (repos.iter().copied())
+            .filter(|r| upstream(r) == upstream(repo))
+            .collect();
         // Dates before holds: a build commits its holds before its ledgers, so the holds
         // read next cover every date read here.
-        let mut dates = false;
-        for r in repos {
-            // A date vouches only for the bytes of its own upstream: another can serve
-            // different ones under the same pool path. An unreadable ledger dates nothing.
-            if upstream(r) == upstream(repo) {
-                dates |= (dated(state, r).await).is_ok_and(|f| f.contains(path));
-            }
-        }
+        let before = any_dates(state, &dating, path).await;
         for r in repos {
             if let Some((name, version, first_seen)) = load_young(state, r)
                 .await?
@@ -1503,11 +1513,23 @@ async fn sighting(state: &AppState, repo: &str, path: &str) -> Result<Sighting, 
                 return Ok(Sighting::Held(name.clone(), version.clone(), *first_seen));
             }
         }
-        if dates {
+        // And after them: a build drops a hold only once its ledgers no longer date the
+        // file, so a date read both times was not dropped with a hold read in between.
+        if before && any_dates(state, &dating, path).await {
             return Ok(Sighting::Dated);
         }
     }
     Ok(Sighting::Undated)
+}
+
+/// Whether a ledger of one of `repos` dates `path`; an unreadable one dates nothing.
+async fn any_dates(state: &AppState, repos: &[&str], path: &str) -> bool {
+    for r in repos {
+        if (dated(state, r).await).is_ok_and(|f| f.contains(path)) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Name and version of a pool `.deb` of a configured architecture or `all`; `None` for
@@ -2254,19 +2276,20 @@ mod integration_tests {
         ttl: i64,
         unknown: Option<crate::config::UnknownDate>,
     ) -> TestContext {
-        undated_ctx_at(uri.clone(), uri, keydir, ttl, unknown)
+        undated_ctx_at(uri.clone(), uri, keydir, ttl, unknown, None)
     }
 
-    /// `undated_ctx` with `pool` proxying `pool_uri`.
+    /// `undated_ctx` with `pool` proxying `pool_uri`, over `storage` when given.
     fn undated_ctx_at(
         uri: String,
         pool_uri: String,
         keydir: &tempfile::TempDir,
         ttl: i64,
         unknown: Option<crate::config::UnknownDate>,
+        storage: Option<crate::storage::Storage>,
     ) -> TestContext {
         let dir = keydir.path().to_str().unwrap().to_string();
-        create_test_context_with_config(move |cfg| {
+        let customize = move |cfg: &mut crate::config::Config| {
             cfg.deb.enabled = true;
             cfg.deb.metadata_ttl = ttl;
             cfg.deb.upstream_keyring_dir = dir;
@@ -2280,7 +2303,11 @@ mod integration_tests {
             cfg.curation.deb.min_release_age = Some("3d".into());
             cfg.curation.deb.quarantine = Some(QuarantineMode::Observe);
             cfg.curation.deb.unknown_date = unknown;
-        })
+        };
+        match storage {
+            Some(storage) => create_test_context_with_storage_and_config(storage, customize),
+            None => create_test_context_with_config(customize),
+        }
     }
 
     async fn mount_pool(server: &MockServer, files: &[&str]) {
@@ -2524,6 +2551,42 @@ mod integration_tests {
         assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
+    /// A044: a build dropping a file's date while the gate reads the holds does not leave
+    /// the file dated by the date the gate read before.
+    #[tokio::test]
+    async fn a_date_dropped_while_the_holds_are_read_does_not_date_a_file() {
+        let (key, keydir) = upstream_key();
+        let server = MockServer::start().await;
+        publish(&server, &key, &[("a", "1")]).await;
+        let (storage, ops) = op_counting_storage();
+        let hold = Some(crate::config::UnknownDate::Hold);
+        let uri = server.uri();
+        let ctx = undated_ctx_at(uri.clone(), uri, &keydir, 3600, hold, Some(storage));
+        served(&ctx).await;
+        mount_pool(&server, &["a_1_amd64.deb"]).await;
+        // The gate's read of the holds parks.
+        let ykey = super::young_key("debian");
+        ctx.state.deb_young.lock().clear();
+        let gets = ops.calls("get", &ykey);
+        ops.stall_gets(Some(&ykey));
+        let app = ctx.app.clone();
+        let req = tokio::spawn(async move {
+            let p = "/deb/debian/pool/main/a_1_amd64.deb";
+            send(&app, Method::GET, p, "").await.status()
+        });
+        while ops.calls("get", &ykey) == gets {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        // Meanwhile a build drops the package: its ledgers, then the dated set.
+        let lkey = super::ledger_key("debian", "bookworm", "main", "amd64");
+        super::put_json(&ctx.state, &lkey, &super::Ledger::default())
+            .await
+            .unwrap();
+        super::forget_dated(&ctx.state, "debian").await;
+        ops.stall_gets(None);
+        assert_eq!(req.await.unwrap(), StatusCode::FORBIDDEN);
+    }
+
     /// A044: another entry's date does not date a file of a different upstream: the same
     /// pool path may name other bytes there.
     #[tokio::test]
@@ -2533,7 +2596,7 @@ mod integration_tests {
         let other = MockServer::start().await;
         publish(&server, &key, &[("a", "1")]).await;
         let hold = Some(crate::config::UnknownDate::Hold);
-        let ctx = undated_ctx_at(server.uri(), other.uri(), &keydir, 3600, hold);
+        let ctx = undated_ctx_at(server.uri(), other.uri(), &keydir, 3600, hold, None);
         served(&ctx).await;
         mount_pool(&server, &["a_1_amd64.deb"]).await;
         mount_pool(&other, &["a_1_amd64.deb"]).await;
