@@ -7,31 +7,6 @@
 # Quokka*, WorkingCalendar, YandexTracker*): their new nuget.org releases reached every consumer
 # unreviewed. Versions already in nora stay (the sync never deletes; mindbox.* is never GC'd).
 # An ID comes back only as our own build published to nora, never through this list.
-Mindbox.DateTimeProvider
-Mindbox.DateTimeProvider.Abstractions
-Mindbox.DateTimeProviderForTests
-Mindbox.EasyCaching.Abstractions
-Mindbox.EasyCaching.Advanced
-Mindbox.EasyCaching.Advanced.Template
-Mindbox.EasyCaching.Bus.CSRedis
-Mindbox.EasyCaching.Bus.RabbitMQ
-Mindbox.EasyCaching.Bus.Redis
-Mindbox.EasyCaching.Core
-Mindbox.EasyCaching.CSRedis
-Mindbox.EasyCaching.Decoration.Polly
-Mindbox.EasyCaching.Disk
-Mindbox.EasyCaching.HybridCache
-Mindbox.EasyCaching.InMemory
-Mindbox.EasyCaching.Interceptor.AspectCore
-Mindbox.EasyCaching.Interceptor.Castle
-Mindbox.EasyCaching.LiteDB
-Mindbox.EasyCaching.Memcached
-Mindbox.EasyCaching.Redis
-Mindbox.EasyCaching.ResponseCaching
-Mindbox.EasyCaching.Serialization.Json
-Mindbox.EasyCaching.Serialization.MessagePack
-Mindbox.EasyCaching.Serialization.Protobuf
-Mindbox.EasyCaching.Serialization.SystemTextJson
-Mindbox.EasyCaching.SQLite
-Mindbox.EasyCaching.TestHelpers
-Mindbox.ServicesIntegration
+# Removed 2026-11-30 as well: DateTimeProvider*, EasyCaching*, ServicesIntegration. maestra-io builds
+# these and publishes them to nora (2.5.x, 6.2.x, 1.2.x), so nuget.org releases must not land in the
+# same IDs. The list is empty on purpose; the sync then imports nothing.
