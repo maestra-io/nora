@@ -2,17 +2,14 @@
 # .github/workflows/maestra-sync-public-ids.yml: nora never proxies an ID it hosts, and
 # curation.internal_namespaces holds mindbox.*, so a new nuget.org version arrives only this way.
 # Adding an ID here imports all its nuget.org versions on the next run (issues-maestra#1442).
-Mindbox.Analyzers.ConsoleApplication
-Mindbox.Analyzers.V3
-Mindbox.Data.Linq
+# Removed 2026-11-30: the IDs released by the upstream vendor with no source in maestra-io
+# (Analyzers.*, Data.Linq, DiagnosticContext.*, ExceptionsHandling*, Expressions, I18n*,
+# Quokka*, WorkingCalendar, YandexTracker*): their new nuget.org releases reached every consumer
+# unreviewed. Versions already in nora stay (the sync never deletes; mindbox.* is never GC'd).
+# An ID comes back only as our own build published to nora, never through this list.
 Mindbox.DateTimeProvider
 Mindbox.DateTimeProvider.Abstractions
 Mindbox.DateTimeProviderForTests
-Mindbox.DiagnosticContext.AspNetCore
-Mindbox.DiagnosticContext.Core
-Mindbox.DiagnosticContext.EntityFramework
-Mindbox.DiagnosticContext.Prometheus
-Mindbox.DiagnosticContext.Tracing
 Mindbox.EasyCaching.Abstractions
 Mindbox.EasyCaching.Advanced
 Mindbox.EasyCaching.Advanced.Template
@@ -37,20 +34,4 @@ Mindbox.EasyCaching.Serialization.Protobuf
 Mindbox.EasyCaching.Serialization.SystemTextJson
 Mindbox.EasyCaching.SQLite
 Mindbox.EasyCaching.TestHelpers
-Mindbox.ExceptionsHandling
-Mindbox.ExceptionsHandling.Abstractions
-Mindbox.ExceptionsHandling.GraphQL
-Mindbox.ExceptionsHandling.Template
-Mindbox.Expressions
-Mindbox.I18n
-Mindbox.I18n.Abstractions
-Mindbox.I18n.Analyzers
-Mindbox.I18n.AspNetCore
-Mindbox.I18n.Template
-Mindbox.Quokka
-Mindbox.Quokka.Abstractions
 Mindbox.ServicesIntegration
-Mindbox.WorkingCalendar
-Mindbox.YandexTracker
-Mindbox.YandexTracker.Abstractions
-Mindbox.YandexTracker.Template
