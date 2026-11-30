@@ -1330,6 +1330,11 @@ async fn concurrent_deploys_of_one_release_store_it_once() {
     );
 }
 
+/// Held by every test here that makes `nora_maven_unhosted_uploads_total{outcome="refused"}`
+/// count. The counter is process-wide and `cargo test` runs tests as threads of one process,
+/// so a test asserting how far it moved would also count another test's refusals.
+static REFUSED_UPLOADS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// A context whose `[maven]` proxies to `upstream`, with `ru.mindbox.**` internal and
 /// `io.delta.**` hosted, uploads outside them refused (A017).
 fn hosted_groups_context(
@@ -1353,6 +1358,7 @@ async fn an_upload_outside_the_hosted_groups_is_refused_and_the_upstream_stays_s
     use crate::config::HostedGroupsEnforcement;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+    let _refused = REFUSED_UPLOADS.lock().await;
     let upstream = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/com/example/lib/1.1.0/lib-1.1.0.jar"))
@@ -1415,6 +1421,7 @@ async fn an_upload_outside_the_hosted_groups_is_refused_and_the_upstream_stays_s
 #[tokio::test]
 async fn a_snapshot_deploy_under_an_exact_or_group_star_hosted_pattern_stores_its_metadata() {
     use crate::config::HostedGroupsEnforcement;
+    let _refused = REFUSED_UPLOADS.lock().await;
     let version_metadata = |version: &str| {
         format!(
             "<metadata><groupId>com.corp</groupId><artifactId>lib</artifactId>\
