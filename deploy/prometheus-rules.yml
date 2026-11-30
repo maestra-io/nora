@@ -41,8 +41,9 @@ groups:
       - alert: NoraCircuitBreakerOpen
         # One external upstream failing fast: the cache keeps serving, so a warning.
         # for: 15m: 8 of 11 episodes on 10-30.11.2026 cleared within 10 min by
-        # themselves. OFF on the first successful probe of that upstream.
-        expr: nora_circuit_breaker_state == 1
+        # themselves. != 0: half-open (2) is still the outage; matching only 1
+        # reset for: on every failed probe. OFF on the first successful probe.
+        expr: nora_circuit_breaker_state != 0
         for: 15m
         labels:
           severity: warning
