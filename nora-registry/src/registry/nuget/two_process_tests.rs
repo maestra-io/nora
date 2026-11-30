@@ -21,7 +21,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 /// Parks the first call of kind `op` on a key containing `needle` until [`Gate::open`].
-struct Gate {
+/// The PyPI, cargo and Maven twins park their processes with it too.
+pub(crate) struct Gate {
     inner: Arc<dyn StorageBackend>,
     op: &'static str,
     needle: String,
@@ -38,7 +39,7 @@ impl Gate {
         }
     }
 
-    async fn wait_reached(&self) {
+    pub(crate) async fn wait_reached(&self) {
         tokio::time::timeout(Duration::from_secs(20), self.reached.acquire())
             .await
             .expect("process A never reached the gated storage call")
@@ -46,7 +47,7 @@ impl Gate {
             .forget();
     }
 
-    fn open(&self) {
+    pub(crate) fn open(&self) {
         self.release.add_permits(1);
     }
 }
@@ -149,7 +150,7 @@ impl StorageBackend for Gate {
     }
 }
 
-fn bucket() -> Arc<dyn StorageBackend> {
+pub(crate) fn bucket() -> Arc<dyn StorageBackend> {
     Arc::new(ObjectStorage::in_memory())
 }
 
@@ -172,6 +173,16 @@ fn gated_process(
     op: &'static str,
     needle: &str,
 ) -> (TestContext, Arc<Gate>) {
+    gated_process_with(bucket, op, needle, nuget_cfg)
+}
+
+/// [`gated_process`] with the configuration `customize` makes.
+pub(crate) fn gated_process_with(
+    bucket: &Arc<dyn StorageBackend>,
+    op: &'static str,
+    needle: &str,
+    customize: impl FnOnce(&mut crate::config::Config),
+) -> (TestContext, Arc<Gate>) {
     let gate = Arc::new(Gate {
         inner: Arc::clone(bucket),
         op,
@@ -182,7 +193,7 @@ fn gated_process(
     });
     let ctx = create_test_context_with_storage_and_config(
         crate::Storage::from_backend(gate.clone()),
-        nuget_cfg,
+        customize,
     );
     (ctx, gate)
 }

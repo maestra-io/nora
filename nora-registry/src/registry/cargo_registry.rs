@@ -968,11 +968,11 @@ async fn publish(
     let _guard = lock.lock().await;
 
     // Check version immutability
-    if state.storage.stat(&crate_key).await.is_some() {
+    let exists = || {
         let err = serde_json::json!({
             "errors": [{"detail": format!("crate version `{}@{}` already exists", name, vers)}]
         });
-        return (
+        (
             StatusCode::CONFLICT,
             [(
                 header::CONTENT_TYPE,
@@ -980,7 +980,10 @@ async fn publish(
             )],
             serde_json::to_vec(&err).unwrap_or_default(),
         )
-            .into_response();
+            .into_response()
+    };
+    if state.storage.stat(&crate_key).await.is_some() {
+        return exists();
     }
 
     // Compute checksum
@@ -1050,8 +1053,14 @@ async fn publish(
         return refusal;
     }
 
-    if state.storage.put(&crate_key, crate_data).await.is_err() {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    // Created only if absent in the store itself: the locks above are this process's, and a
+    // publish through another process (the other pod of a rolling update) since the check
+    // above must meet the 409 too (audit A033).
+    let crate_bytes = body.slice(crate_start..crate_start + crate_len);
+    match state.storage.put_if_absent(&crate_key, crate_bytes).await {
+        Ok(true) => {}
+        Ok(false) => return exists(),
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 
     // Migrate an old single-file sparse index to per-version entries BEFORE writing the new one,
@@ -2628,6 +2637,54 @@ mod integration_tests {
         )
         .await;
         assert_eq!(resp2.status(), StatusCode::CONFLICT);
+    }
+
+    /// Audit A033: one crate version, other bytes, published through two processes over one
+    /// bucket (the two pods of a rolling update) while both are in flight: one 200, one
+    /// 409, and the version keeps the bytes first stored.
+    #[tokio::test]
+    async fn one_version_published_through_two_processes_keeps_the_first_bytes() {
+        use crate::registry::nuget::two_process_tests::{bucket, gated_process_with};
+        let bucket = bucket();
+        let (a, gate) = gated_process_with(&bucket, "put", ".crate", |_| {});
+        let b = crate::test_helpers::create_test_context_with_storage_and_config(
+            crate::Storage::from_backend(std::sync::Arc::clone(&bucket)),
+            |_| {},
+        );
+        let metadata = serde_json::json!({
+            "name": "race-crate", "vers": "1.0.0", "deps": [], "features": {},
+        });
+        let publish = |app: axum::Router, krate: &'static [u8]| {
+            let payload = build_publish_payload(&metadata, krate);
+            async move {
+                send(
+                    &app,
+                    Method::PUT,
+                    "/cargo/api/v1/crates/new",
+                    Body::from(payload),
+                )
+                .await
+                .status()
+            }
+        };
+
+        let publish_a = tokio::spawn(publish(a.app.clone(), b"through A"));
+        gate.wait_reached().await; // A found no version and wrote nothing yet
+        assert_eq!(publish(b.app.clone(), b"through B").await, StatusCode::OK);
+        gate.open();
+        assert_eq!(publish_a.await.unwrap(), StatusCode::CONFLICT);
+
+        let stored = b
+            .state
+            .storage
+            .get("cargo/race-crate/1.0.0/race-crate-1.0.0.crate")
+            .await
+            .unwrap();
+        assert_eq!(
+            &stored[..],
+            b"through B",
+            "a published version changed its bytes"
+        );
     }
 
     #[tokio::test]

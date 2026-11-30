@@ -1596,3 +1596,38 @@ async fn a_release_deploy_waits_for_a_fill_of_the_same_file() {
     let stored = ctx.state.storage.get(key).await.unwrap();
     assert_eq!(&stored[..], b"upstream jar");
 }
+
+/// Audit A033: one release file, other bytes, deployed through two processes over one bucket
+/// (the two pods of a rolling update) while both are in flight: one 201, one 409, and the
+/// release keeps the bytes first stored.
+#[tokio::test]
+async fn one_release_deployed_through_two_processes_keeps_the_first_bytes() {
+    use crate::registry::nuget::two_process_tests::{bucket, gated_process_with};
+    use axum::http::{Method, StatusCode};
+    let bucket = bucket();
+    let (a, gate) = gated_process_with(&bucket, "put", "race-1.0.0.jar", |_| {});
+    let b = crate::test_helpers::create_test_context_with_storage_and_config(
+        crate::Storage::from_backend(std::sync::Arc::clone(&bucket)),
+        |_| {},
+    );
+    let uri = "/maven2/com/example/race/1.0.0/race-1.0.0.jar";
+
+    let app_a = a.app.clone();
+    let deploy_a =
+        tokio::spawn(async move { send(&app_a, Method::PUT, uri, "through A").await.status() });
+    gate.wait_reached().await; // A holds its locks and wrote nothing yet
+    assert_eq!(
+        send(&b.app, Method::PUT, uri, "through B").await.status(),
+        StatusCode::CREATED
+    );
+    gate.open();
+    assert_eq!(deploy_a.await.unwrap(), StatusCode::CONFLICT);
+
+    let stored = b
+        .state
+        .storage
+        .get("maven/com/example/race/1.0.0/race-1.0.0.jar")
+        .await
+        .unwrap();
+    assert_eq!(&stored[..], b"through B", "a release changed its bytes");
+}

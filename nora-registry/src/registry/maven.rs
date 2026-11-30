@@ -1399,23 +1399,30 @@ async fn upload(
             let file_lock = state.publish_lock(&key);
             let _file_guard = file_lock.lock().await;
 
-            if !snap
-                && state.config.maven.immutable_releases
-                && state.storage.stat(&key).await.is_some()
-            {
-                return (
-                    StatusCode::CONFLICT,
-                    format!(
-                        "Version {}:{} is immutable (already deployed)",
-                        coords.artifact_id, coords.version
-                    ),
-                )
-                    .into_response();
-            }
-
-            if let Err(e) = state.storage.put(&key, &body).await {
-                tracing::error!(error = %e, key = %key, "Failed to store Maven artifact");
-                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            // An immutable release is created only if absent in the store itself: the locks
+            // above are this process's, and a deploy through another process (the other pod
+            // of a rolling update) must meet the 409 too (audit A033).
+            let stored = if !snap && state.config.maven.immutable_releases {
+                state.storage.put_if_absent(&key, body.clone()).await
+            } else {
+                state.storage.put(&key, &body).await.map(|()| true)
+            };
+            match stored {
+                Ok(true) => {}
+                Ok(false) => {
+                    return (
+                        StatusCode::CONFLICT,
+                        format!(
+                            "Version {}:{} is immutable (already deployed)",
+                            coords.artifact_id, coords.version
+                        ),
+                    )
+                        .into_response();
+                }
+                Err(e) => {
+                    tracing::error!(error = %e, key = %key, "Failed to store Maven artifact");
+                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                }
             }
 
             compute_and_store_checksums(&state.storage, &key, &body).await;
