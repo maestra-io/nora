@@ -3219,3 +3219,50 @@ async fn one_file_uploaded_through_two_processes_keeps_the_first_bytes() {
         "an uploaded file changed its bytes"
     );
 }
+
+/// R58: the same over a file of a hosted project that an upstream left there (no record of
+/// its own): replacing it is claimed in the store, so of two uploads through two processes one
+/// gets the 409, and the stored file, its digest and its record are the other's. Before, both
+/// replaced it unconditionally and both got 200.
+#[tokio::test]
+async fn one_foreign_file_replaced_through_two_processes_keeps_one_upload() {
+    use crate::registry::nuget::two_process_tests::{bucket, gated_process_with};
+    use sha2::Digest;
+    let bucket = bucket();
+    let file = "race3-1.0.tar.gz";
+    let (a, gate) = gated_process_with(&bucket, "put_from_path", file, |_| {});
+    let b = crate::test_helpers::create_test_context_with_storage_and_config(
+        crate::Storage::from_backend(std::sync::Arc::clone(&bucket)),
+        |_| {},
+    );
+    let storage = &b.state.storage;
+    let key = super::storage_key("race3", file);
+    super::claim_imported_project(storage, "race3")
+        .await
+        .unwrap();
+    storage.put(&key, b"the upstream's file").await.unwrap();
+    let fields = [("name", "race3"), ("version", "1.0")];
+    let (via_a, via_b) = (pypi_dist(file, b"through A"), pypi_dist(file, b"through B"));
+
+    let app_a = a.app.clone();
+    let upload_a =
+        tokio::spawn(async move { twine_upload(&app_a, &fields, file, &via_a).await.status() });
+    gate.wait_reached().await; // A found the foreign file and has not stored its own yet
+    let via_b_status = twine_upload(&b.app, &fields, file, &via_b).await.status();
+    gate.open();
+    let via_a_status = upload_a.await.unwrap();
+    assert_eq!(
+        [via_a_status, via_b_status],
+        [StatusCode::CONFLICT, StatusCode::OK]
+    );
+    assert_eq!(&storage.get(&key).await.unwrap()[..], &via_b[..]);
+    let digest = hex::encode(sha2::Sha256::digest(&via_b));
+    assert_eq!(
+        &storage.get(&format!("{key}.sha256")).await.unwrap()[..],
+        digest.as_bytes()
+    );
+    assert!(storage
+        .stat(&super::own_file_key("race3", file))
+        .await
+        .is_some());
+}

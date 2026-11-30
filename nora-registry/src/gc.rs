@@ -163,9 +163,6 @@ pub(crate) const GC_DELETING_PREFIX: &str = ".nora-gc-deleting/";
 /// An intent older than this is a crashed sweep's: confirmations ignore it, and a sweep that
 /// took half of it between its intent and its delete keeps the blob.
 const GC_INTENT_TTL_SECS: u64 = 300;
-/// Blobs this close to the grace age are confirmed in storage too: a push checks a blob a
-/// little before a sweep that started earlier judges its age.
-const GC_HANDSHAKE_MARGIN_SECS: u64 = 3600;
 
 /// Keys whose storage confirmation this process wrote, with the time: one write per key per
 /// half grace, which keeps the marker younger than the grace for every sweep that reads it.
@@ -182,16 +179,13 @@ async fn stat_first<'k>(storage: &Storage, keys: &[&'k str]) -> Option<(&'k str,
     None
 }
 
-/// The cross-process half of [`confirm_blob`] for `key`, found with `meta`. Write the
+/// The cross-process half of [`confirm_blob`] for `key`. Write the
 /// confirmation marker first, then look for a sweep's intent, then at the blob again; the
 /// sweep writes its intent first, then reads the marker. On a strongly consistent store one of
 /// the two sees the other: the sweep keeps the blob, or this answers "absent" and the client
-/// uploads the layer or its push is refused. A blob too young for any sweep needs nothing.
-async fn durably_confirmed(storage: &Storage, key: &str, meta: &FileMeta, grace_secs: u64) -> bool {
-    let age = now_unix_secs().saturating_sub(meta.modified);
-    if age.saturating_add(GC_HANDSHAKE_MARGIN_SECS) < grace_secs {
-        return true;
-    }
+/// uploads the layer or its push is refused. A blob of any age is marked: an explicit blob
+/// `DELETE` in another process ignores the age, and refuses a marked blob (R57).
+async fn durably_confirmed(storage: &Storage, key: &str, grace_secs: u64) -> bool {
     let marked = MARKED_BLOBS.lock().get(key).copied();
     if marked.is_some_and(|at| at.elapsed().as_secs() < grace_secs / 2) {
         return true;
@@ -248,9 +242,7 @@ pub(crate) async fn confirm_blob(
         }
     }
     let found = match stat_first(storage, keys).await {
-        Some((key, meta)) if durably_confirmed(storage, key, &meta, gc.grace_secs).await => {
-            Some(meta)
-        }
+        Some((key, meta)) if durably_confirmed(storage, key, gc.grace_secs).await => Some(meta),
         _ => None,
     };
     if found.is_none() {
@@ -6626,6 +6618,29 @@ mod fail_closed_tests {
         outage.age_all(30 * DAY);
         storage.delete(&intent).await.unwrap();
         assert!(confirm().await.is_some(), "no intent");
+    }
+
+    /// R57: a blob confirmed to a client while far younger than the grace is confirmed in
+    /// storage too, so an explicit blob `DELETE` in another process (its memory holds no
+    /// confirmation) keeps it. Before, only a blob near the grace age was marked: the age-based
+    /// sweep spares a young one anyway, but a `DELETE` ignores the age and deleted it.
+    #[tokio::test]
+    async fn a_young_blob_confirmed_here_survives_a_delete_in_another_process() {
+        let (storage, _outage) = outage_storage();
+        let key = "docker/r57/blobs/sha256:young";
+        put_all(&storage, &[key]).await;
+        let gc_on = gc_on();
+        assert!(confirm_blob(&gc_on, &storage, &locks(), &[key])
+            .await
+            .is_some());
+        CONFIRMED_BLOBS.lock().remove(key);
+
+        let ran = std::sync::atomic::AtomicBool::new(false);
+        let delete = async { ran.store(true, std::sync::atomic::Ordering::SeqCst) };
+        let outcome = delete_unless_confirmed(&storage, &[key], gc_on.grace_secs, delete).await;
+        assert!(matches!(outcome, Ok(None)), "{outcome:?}");
+        assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(storage.stat(key).await.is_some());
     }
 
     /// One deleter at a time holds a blob's intent: a second one (a blob `DELETE` here, in
