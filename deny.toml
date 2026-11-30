@@ -37,6 +37,12 @@ ignore = [
     # when object_store drops chrono (then move nora-registry to jiff).
     "RUSTSEC-2026-0542",
     "RUSTSEC-2026-0543",
+    # curve25519-dalek AVX-512 backend miscomputes a scalar multiplication. Not
+    # applicable: 4.x compiles that backend only on a nightly rustc
+    # (`cfg(all(curve25519_dalek_backend = "simd", nightly))` in its backend/mod.rs),
+    # and every build is pinned to stable by rust-toolchain.toml. The fix is 5.1,
+    # which ed25519-dalek 2 (via jsonwebtoken, pgp) cannot take. Remove when they move.
+    "RUSTSEC-2026-0620",
 ]
 
 [licenses]
