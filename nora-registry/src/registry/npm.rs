@@ -4324,8 +4324,18 @@ async fn deprecate_versions(
         };
         rewrites.push((key, old, bytes));
     }
+    // A deprecate that does not commit puts every version document back, so a retry never
+    // starts from a half-applied one (and its `grew` sees the whole growth).
+    let restore = || async {
+        for (key, old, _) in &rewrites {
+            if let Err(e) = state.storage.put(key, old).await {
+                tracing::error!(key = %key, error = %e, "npm deprecate: failed to restore a version document");
+            }
+        }
+    };
     for (key, _, bytes) in &rewrites {
         if state.storage.put(key, bytes).await.is_err() {
+            restore().await;
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
     }
@@ -4333,6 +4343,7 @@ async fn deprecate_versions(
         Ok(bytes) => bytes,
         Err(unassembled) => {
             tracing::error!(registry = "npm", package = %name, reason = %unassembled, "packument not regenerated");
+            restore().await;
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
     };
@@ -4341,17 +4352,14 @@ async fn deprecate_versions(
     let grew = rewrites.iter().any(|(_, old, new)| new.len() > old.len());
     let limit = max_packument(state);
     if grew && limit > 0 && packument.len() > limit {
-        for (key, old, _) in &rewrites {
-            if let Err(e) = state.storage.put(key, old).await {
-                tracing::error!(key = %key, error = %e, "npm deprecate: failed to restore a version document");
-            }
-        }
+        restore().await;
         return packument_too_large(name, packument.len(), limit).into_response();
     }
     if store_assembled_packument(&state.storage, name, &packument)
         .await
         .is_err()
     {
+        restore().await;
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
     let actor = crate::auth::audit_actor(user);

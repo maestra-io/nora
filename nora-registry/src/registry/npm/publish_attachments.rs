@@ -491,3 +491,47 @@ async fn a_deprecate_stores_no_document_or_packument_over_its_limit() {
         doc["versions"]["1.0.0"]
     );
 }
+
+/// Review R29: a deprecate that fails on storage puts every version document back, so a
+/// retry starts from what was committed and its packument bound sees the whole growth.
+#[tokio::test]
+async fn a_failed_deprecate_puts_its_version_documents_back() {
+    let (storage, ops) = crate::test_helpers::op_counting_storage();
+    let ctx = crate::test_helpers::create_test_context_with_storage(storage);
+    for version in ["1.0.0", "1.0.1"] {
+        assert_eq!(
+            publish_sized(&ctx, "dep", version, 0, 0).await,
+            StatusCode::CREATED
+        );
+    }
+    let before = stored(&ctx, "dep").await;
+    let deprecate_both = || {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "name": "dep",
+            "versions": {
+                "1.0.0": { "deprecated": "use 2" },
+                "1.0.1": { "deprecated": "use 2" },
+            },
+        }))
+        .unwrap();
+        send(&ctx.app, Method::PUT, "/npm/dep", Body::from(body))
+    };
+    // A failed version document put, then a failed packument put.
+    for failing in ["1.0.1.json", "metadata.json"] {
+        ops.fail_puts_ending(Some(failing));
+        assert_eq!(
+            deprecate_both().await.status(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{failing}"
+        );
+        assert_eq!(stored(&ctx, "dep").await, before, "{failing}");
+    }
+    ops.fail_puts_ending(None);
+    assert_eq!(deprecate_both().await.status(), StatusCode::OK);
+    let resp = send(&ctx.app, Method::GET, "/npm/dep", "").await;
+    let doc: serde_json::Value =
+        serde_json::from_slice(&crate::test_helpers::body_bytes(resp).await).unwrap();
+    for version in ["1.0.0", "1.0.1"] {
+        assert_eq!(doc["versions"][version]["deprecated"], "use 2", "{doc}");
+    }
+}

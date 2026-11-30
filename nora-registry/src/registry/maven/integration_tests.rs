@@ -55,6 +55,48 @@ async fn test_maven_namespace_scope_enforced() {
     .await;
     assert_ne!(resp.status(), StatusCode::FORBIDDEN);
 }
+
+/// Review R38: a SNAPSHOT version's own `maven-metadata.xml` is in the scope of the artifact it
+/// belongs to, so a publisher scoped to exactly `com/corp/lib` completes a SNAPSHOT deploy.
+#[tokio::test]
+async fn a_publisher_scoped_to_an_artifact_writes_its_snapshot_metadata() {
+    use crate::auth::NamespaceAuthority;
+    use crate::config::ScopeEnforcement;
+    use axum::extract::{Path, State};
+    use axum::Extension;
+
+    let ctx = create_test_context();
+    let scoped = NamespaceAuthority::from_oidc_scope(
+        "ci",
+        &["com/corp/lib".to_string()],
+        ScopeEnforcement::Enforce,
+    );
+    for path in [
+        "com/corp/lib/1.0-SNAPSHOT/lib-1.0-20261118.120000-1.jar",
+        "com/corp/lib/1.0-SNAPSHOT/maven-metadata.xml",
+        "com/corp/lib/1.0-SNAPSHOT/maven-metadata.xml.sha1",
+    ] {
+        let resp = super::upload(
+            State(ctx.state.clone()),
+            Path(path.to_string()),
+            Extension(scoped.clone()),
+            None,
+            Body::from("snapshot"),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::CREATED, "{path}");
+    }
+    // A release version's directory is no artifact of its own.
+    let resp = super::upload(
+        State(ctx.state.clone()),
+        Path("com/corp/lib/1.0/maven-metadata.xml".to_string()),
+        Extension(scoped),
+        None,
+        Body::from("release"),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+}
 use axum::body::Body;
 use axum::http::{header, Method, StatusCode};
 use sha2::Digest;

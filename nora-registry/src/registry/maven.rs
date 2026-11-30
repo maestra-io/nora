@@ -1270,7 +1270,10 @@ async fn upload(
             group_path,
             artifact_id,
             ..
-        } => Some((group_path.as_str(), artifact_id.as_str())),
+        } => Some(
+            snapshot_metadata_owner(group_path, artifact_id)
+                .unwrap_or((group_path.as_str(), artifact_id.as_str())),
+        ),
         MavenPathKind::Opaque => None,
     };
     let maven_namespace = coordinate
@@ -1524,12 +1527,8 @@ fn upload_allowed(state: &AppState, kind: &MavenPathKind) -> bool {
                 maven_name(group_path, artifact_id),
                 format!("{}.{artifact_id}", group_path.replace('/', ".")),
             ];
-            // A SNAPSHOT version's own metadata (`g/a/1.0-SNAPSHOT/maven-metadata.xml`) is
-            // the artifact's: `g:a`.
-            if is_snapshot(artifact_id) {
-                if let Some((group, artifact)) = group_path.rsplit_once('/') {
-                    names.push(maven_name(group, artifact));
-                }
+            if let Some((group, artifact)) = snapshot_metadata_owner(group_path, artifact_id) {
+                names.push(maven_name(group, artifact));
             }
             names
         }
@@ -1543,6 +1542,17 @@ fn upload_allowed(state: &AppState, kind: &MavenPathKind) -> bool {
                 .iter()
                 .any(|pattern| crate::curation::glob_match(pattern, name))
     })
+}
+
+/// A SNAPSHOT version's own metadata (`g/a/1.0-SNAPSHOT/maven-metadata.xml`) belongs to the
+/// artifact `g/a`, as the jar beside it does: its `(group_path, artifact_id)`.
+fn snapshot_metadata_owner<'a>(
+    group_path: &'a str,
+    artifact_id: &str,
+) -> Option<(&'a str, &'a str)> {
+    is_snapshot(artifact_id)
+        .then(|| group_path.rsplit_once('/'))
+        .flatten()
 }
 
 /// `group:artifact`, the name curation and `hosted_groups` match.
