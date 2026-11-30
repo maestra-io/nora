@@ -1384,7 +1384,19 @@ pub fn curation_version(registry: RegistryType, version: &str) -> String {
         RegistryType::PubDart => pub_version_key(version).unwrap_or_else(|| version.to_string()),
         // A Hub commit is hex, served in lower case.
         RegistryType::HuggingFace => version.to_lowercase(),
+        RegistryType::Deb => deb_version_key(version).to_string(),
         _ => version.to_string(),
+    }
+}
+
+/// A Debian version without its epoch: a pool file's name (`tool_2.0-1_amd64.deb`) has
+/// none, so `1:2.0-1` and `2.0-1` name one file and one rule covers both.
+fn deb_version_key(version: &str) -> &str {
+    match version.split_once(':') {
+        Some((epoch, rest)) if !epoch.is_empty() && epoch.bytes().all(|b| b.is_ascii_digit()) => {
+            rest
+        }
+        _ => version,
     }
 }
 
@@ -1392,6 +1404,10 @@ pub fn curation_version(registry: RegistryType, version: &str) -> String {
 /// ([`curation_version`]); a pattern with `*` matches the spelling or the format's normal form
 /// (PyPI: `1.0.*` holds for `1.0-1`, which is `1.0.post1`; NuGet: compared in lowercase).
 fn rule_version_matches(registry: RegistryType, rule: &str, version: &str) -> bool {
+    let (rule, version) = match registry {
+        RegistryType::Deb => (deb_version_key(rule), deb_version_key(version)),
+        _ => (rule, version),
+    };
     if rule.contains('*') {
         let normal = match registry {
             RegistryType::PyPI => pep440_normalized(version),
@@ -2136,6 +2152,7 @@ fn allow_name(registry: RegistryType, name: &str) -> String {
 fn allow_version(registry: RegistryType, version: &str) -> String {
     match registry {
         RegistryType::Nuget => version.to_lowercase(),
+        RegistryType::Deb => deb_version_key(version).to_string(),
         _ => version.to_string(),
     }
 }
@@ -5268,6 +5285,18 @@ mod min_release_age_tests {
         assert_eq!(empty(), (true, true), "a refused entry exempts nothing");
     }
 
+    /// A pool file's name has no epoch (audit A044): a rule or an `allow` entry with one
+    /// covers the version read off the file name, and the reverse.
+    #[test]
+    fn a_deb_version_matches_with_or_without_its_epoch() {
+        assert!(rule_version_matches(RegistryType::Deb, "1:2.0-1", "2.0-1"));
+        assert!(rule_version_matches(RegistryType::Deb, "2.0-1", "1:2.0-1"));
+        assert!(rule_version_matches(RegistryType::Deb, "1:2.*", "2.0-1"));
+        assert!(!rule_version_matches(RegistryType::Deb, "1:2.0-2", "2.0-1"));
+        let entry = AllowEntry::parse(RegistryType::Deb, "tool@1:2.0-1").unwrap();
+        assert!(entry.covers("tool", &allow_version(RegistryType::Deb, "2.0-1")));
+    }
+
     #[test]
     fn test_allow_entry_parses_every_form() {
         use AllowName::{Exact, Prefix};
@@ -6068,6 +6097,9 @@ mod pep440_per_packaging {
             "1.0.0-rc1"
         );
         assert_eq!(curation_version(RegistryType::PyPI, "1.0.0-rc1"), "1rc1");
+        // A pool file's name has no epoch (audit A044): one form for both.
+        assert_eq!(curation_version(RegistryType::Deb, "1:2.0-1"), "2.0-1");
+        assert_eq!(curation_version(RegistryType::Deb, "2.0-1:x"), "2.0-1:x");
         let request = |registry, name: &str, version: &str| FilterRequest {
             registry,
             upstream: None,
