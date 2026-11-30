@@ -1,0 +1,395 @@
+// Copyright (c) 2026 The NORA Authors
+// SPDX-License-Identifier: MIT
+
+//! Audit A099: the cold-miss go zip, cargo crate, gem file, ansible tarball and terraform
+//! provider and module archives go through the spool under single-flight, as Maven's artifacts
+//! do: a body over `stream_threshold_mb` is spooled, served whole and still held by the
+//! quarantine by its digest.
+
+use crate::config::Config;
+use crate::digest_quarantine::QuarantineMode;
+use crate::test_helpers::{body_bytes, create_test_context_with_config, send};
+use axum::http::{Method, StatusCode};
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+/// Over the 1 MiB spool threshold the tests set. Opens as gzip: a terraform
+/// module source must look like an archive.
+fn big() -> Vec<u8> {
+    let mut body = vec![7u8; 3 * 1024 * 1024];
+    body[..2].copy_from_slice(&[0x1f, 0x8b]);
+    body
+}
+
+/// An upstream serving `body` at `at` only.
+async fn upstream(at: &str, body: Vec<u8>) -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(at))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(body))
+        .mount(&server)
+        .await;
+    server
+}
+
+/// One format's cold miss: where the upstream has the artifact, the NORA request for it, the
+/// key it is cached at, the config pointing the format at upstream `uri`, and a storage entry
+/// naming that URL.
+struct Case {
+    upstream: &'static str,
+    request: &'static str,
+    key: &'static str,
+    configure: fn(&mut Config, String),
+    seed: Option<(&'static str, fn(&str) -> String)>,
+}
+
+const CASES: [Case; 6] = [
+    Case {
+        upstream: "/example.com/big/@v/v1.0.0.zip",
+        request: "/go/example.com/big/@v/v1.0.0.zip",
+        key: "go/example.com/big/@v/v1.0.0.zip",
+        configure: |c, uri| c.go.proxy = Some(uri),
+        seed: None,
+    },
+    Case {
+        upstream: "/api/v1/crates/big/1.0.0/download",
+        request: "/cargo/api/v1/crates/big/1.0.0/download",
+        key: "cargo/big/1.0.0/big-1.0.0.crate",
+        configure: |c, uri| c.cargo.proxy = Some(uri),
+        seed: None,
+    },
+    Case {
+        upstream: "/gems/big-1.0.0.gem",
+        request: "/gems/gems/big-1.0.0.gem",
+        key: "gems/gems/big-1.0.0.gem",
+        configure: |c, uri| {
+            c.gems.enabled = true;
+            c.gems.proxy = Some(uri);
+        },
+        seed: None,
+    },
+    Case {
+        upstream: "/download/acme-big-1.0.0.tar.gz",
+        request: "/ansible/download/acme-big-1.0.0.tar.gz",
+        key: "ansible/download/acme-big-1.0.0.tar.gz",
+        configure: |c, uri| {
+            c.ansible.enabled = true;
+            c.ansible.proxy = Some(uri);
+        },
+        seed: None,
+    },
+    Case {
+        upstream: "/big.zip",
+        request:
+            "/terraform/v1/providers/download/acme/big/1.0.0/terraform-provider-big_1.0.0_linux_amd64.zip",
+        key: "terraform/download/acme/big/1.0.0/terraform-provider-big_1.0.0_linux_amd64.zip",
+        configure: |c, uri| {
+            c.terraform.enabled = true;
+            c.terraform.proxy = Some(uri);
+        },
+        seed: Some((
+            "terraform/providers/acme/big/1.0.0/linux_amd64.json",
+            |uri| serde_json::json!({ "_nora_upstream_url": format!("{uri}/big.zip") }).to_string(),
+        )),
+    },
+    Case {
+        upstream: "/m.tar.gz",
+        request: "/terraform/v1/modules/download/acme/big/aws/1.0.0/source",
+        key: "terraform/modules/acme/big/aws/1.0.0/source.tar.gz",
+        configure: |c, uri| {
+            c.terraform.enabled = true;
+            c.terraform.proxy = Some(uri);
+        },
+        seed: Some((
+            "terraform/modules/acme/big/aws/1.0.0/_source_url",
+            |uri| format!("{uri}/m.tar.gz"),
+        )),
+    },
+];
+
+/// Every format: an artifact over the spool threshold is spooled, served whole with its length
+/// and cached under quarantine `off`, and held by its digest under `enforce`. Before, it was
+/// read whole into memory and never reached the spool.
+#[tokio::test]
+async fn artifacts_over_the_threshold_are_spooled_and_still_quarantined() {
+    let big = big();
+    for case in &CASES {
+        let server = upstream(case.upstream, big.clone()).await;
+        for (mode, want) in [
+            (QuarantineMode::Off, StatusCode::OK),
+            (QuarantineMode::Enforce, StatusCode::FORBIDDEN),
+        ] {
+            let (uri, configure) = (server.uri(), case.configure);
+            let ctx = create_test_context_with_config(move |c| {
+                c.server.stream_threshold_mb = 1;
+                c.curation.quarantine = Some(mode);
+                c.curation.quarantine_ttl = Some("3d".to_string());
+                configure(c, uri);
+            });
+            if let Some((key, value)) = case.seed {
+                let value = value(&server.uri());
+                ctx.state.storage.put(key, value.as_bytes()).await.unwrap();
+            }
+            let holders = ctx.state.storage.holders();
+            let resp = send(&ctx.app, Method::GET, case.request, "").await;
+            assert_eq!(resp.status(), want, "{} {want}", case.request);
+            if want == StatusCode::OK {
+                let len = resp.headers().get("content-length").cloned();
+                assert_eq!(len, Some(big.len().into()), "{}", case.request);
+                assert!(body_bytes(resp).await[..] == big[..], "{}", case.request);
+                crate::test_helpers::background_writes_done(&ctx.state.storage, holders).await;
+                let cached = ctx.state.storage.get(case.key).await.unwrap();
+                assert!(cached[..] == big[..], "{} cached", case.request);
+            }
+            let spool = ctx.state.spool.dir(crate::registry::PROXY_SPOOL_SUBDIR);
+            assert!(spool.is_dir(), "{} went through the spool", case.request);
+        }
+    }
+}
+
+/// Concurrent cold misses of one go zip make one upstream request, and each gets the whole body.
+#[tokio::test]
+async fn concurrent_misses_of_a_go_zip_share_one_upstream_fetch() {
+    let big = big();
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/example.com/big/@v/v1.0.0.zip"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(big.clone())
+                .set_delay(std::time::Duration::from_millis(300)),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let uri = server.uri();
+    let ctx = create_test_context_with_config(move |c| {
+        c.server.stream_threshold_mb = 1;
+        c.go.proxy = Some(uri);
+    });
+    let get = || {
+        send(
+            &ctx.app,
+            Method::GET,
+            "/go/example.com/big/@v/v1.0.0.zip",
+            "",
+        )
+    };
+    let answers = futures::future::join_all([get(), get(), get()]).await;
+    for resp in answers {
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(body_bytes(resp).await[..] == big[..]);
+    }
+    server.verify().await;
+}
+
+/// Every format: an artifact over `proxy_max_buffered_mb` is served from the spool but not
+/// cached, because its cache hit would read the copy whole (above the bound such a read was
+/// always under).
+#[tokio::test]
+async fn artifacts_over_the_buffer_cap_are_served_but_not_cached() {
+    let big = big();
+    for case in &CASES {
+        let server = upstream(case.upstream, big.clone()).await;
+        let (uri, configure) = (server.uri(), case.configure);
+        let ctx = create_test_context_with_config(move |c| {
+            c.server.stream_threshold_mb = 1;
+            c.server.proxy_max_buffered_mb = 1;
+            configure(c, uri);
+        });
+        if let Some((key, value)) = case.seed {
+            let value = value(&server.uri());
+            ctx.state.storage.put(key, value.as_bytes()).await.unwrap();
+        }
+        let holders = ctx.state.storage.holders();
+        let resp = send(&ctx.app, Method::GET, case.request, "").await;
+        assert_eq!(resp.status(), StatusCode::OK, "{}", case.request);
+        // Not cached, so not resumable.
+        assert!(
+            resp.headers().get("accept-ranges").is_none(),
+            "{}",
+            case.request
+        );
+        assert!(body_bytes(resp).await[..] == big[..], "{}", case.request);
+        crate::test_helpers::background_writes_done(&ctx.state.storage, holders).await;
+        assert!(
+            ctx.state.storage.stat(case.key).await.is_none(),
+            "{} not cached",
+            case.request
+        );
+    }
+}
+
+/// Cold misses of one crate under two spellings do not share a flight: the upstream answers
+/// `Inflector` and refuses `inflector`, and `Inflector` is served, within a bound, while the
+/// refused spelling's fetch is still in flight. Sharing that flight, it would wait for it and
+/// get its 404.
+#[tokio::test]
+async fn crate_spellings_do_not_share_an_upstream_fetch() {
+    let server = MockServer::start().await;
+    // Signals once the refused spelling's fetch reached the upstream, then holds its answer.
+    let asked = std::sync::Arc::new(tokio::sync::Notify::new());
+    let signal = std::sync::Arc::clone(&asked);
+    Mock::given(method("GET"))
+        .and(path("/api/v1/crates/inflector/1.0.0/download"))
+        .respond_with(move |_: &wiremock::Request| {
+            signal.notify_one();
+            ResponseTemplate::new(404).set_delay(std::time::Duration::from_secs(5))
+        })
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/crates/Inflector/1.0.0/download"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"crate".to_vec()))
+        .mount(&server)
+        .await;
+    let uri = server.uri();
+    let ctx = create_test_context_with_config(move |c| {
+        c.cargo.proxy = Some(uri);
+        // Outlasts the held 404, so the refused fetch ends in it rather than a timeout.
+        c.cargo.proxy_timeout = 30;
+    });
+    let app = ctx.app.clone();
+    let lower = tokio::spawn(async move {
+        send(
+            &app,
+            Method::GET,
+            "/cargo/api/v1/crates/inflector/1.0.0/download",
+            "",
+        )
+        .await
+        .status()
+    });
+    // Started only once the `inflector` fetch is in flight, so a shared flight would join it.
+    tokio::time::timeout(std::time::Duration::from_secs(10), asked.notified())
+        .await
+        .expect("the inflector fetch reached the upstream");
+    let upper = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        send(
+            &ctx.app,
+            Method::GET,
+            "/cargo/api/v1/crates/Inflector/1.0.0/download",
+            "",
+        ),
+    )
+    .await
+    .expect("Inflector did not wait for the inflector fetch");
+    assert!(!lower.is_finished(), "the two fetches overlapped");
+    assert_eq!(upper.status(), StatusCode::OK);
+    assert_eq!(&body_bytes(upper).await[..], b"crate");
+    assert_eq!(lower.await.unwrap(), StatusCode::NOT_FOUND);
+}
+
+/// A Terraform provider file whose download URL changed while a fetch of the old one is in
+/// flight is fetched from the new URL: the two requests do not share a flight, so the old
+/// URL's answer is neither served for the new one nor cached as it.
+#[tokio::test]
+async fn terraform_downloads_of_another_url_do_not_share_an_upstream_fetch() {
+    let server = MockServer::start().await;
+    let asked = std::sync::Arc::new(tokio::sync::Notify::new());
+    let signal = std::sync::Arc::clone(&asked);
+    Mock::given(method("GET"))
+        .and(path("/old.zip"))
+        .respond_with(move |_: &wiremock::Request| {
+            signal.notify_one();
+            ResponseTemplate::new(404).set_delay(std::time::Duration::from_secs(5))
+        })
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/new.zip"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"new".to_vec()))
+        .mount(&server)
+        .await;
+    let uri = server.uri();
+    let ctx = create_test_context_with_config(move |c| {
+        c.terraform.enabled = true;
+        c.terraform.proxy = Some(uri);
+        // Outlasts the held 404, so the old URL's fetch ends in it rather than a timeout.
+        c.terraform.proxy_timeout_dl = 30;
+    });
+    let meta = "terraform/providers/acme/big/1.0.0/linux_amd64.json";
+    let seed = |file: &str| {
+        serde_json::json!({ "_nora_upstream_url": format!("{}/{file}", server.uri()) }).to_string()
+    };
+    let request =
+        "/terraform/v1/providers/download/acme/big/1.0.0/terraform-provider-big_1.0.0_linux_amd64.zip";
+    ctx.state
+        .storage
+        .put(meta, seed("old.zip").as_bytes())
+        .await
+        .unwrap();
+    let app = ctx.app.clone();
+    let old = tokio::spawn(async move { send(&app, Method::GET, request, "").await.status() });
+    tokio::time::timeout(std::time::Duration::from_secs(10), asked.notified())
+        .await
+        .expect("the old URL's fetch reached the upstream");
+    ctx.state
+        .storage
+        .put(meta, seed("new.zip").as_bytes())
+        .await
+        .unwrap();
+    let new = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        send(&ctx.app, Method::GET, request, ""),
+    )
+    .await
+    .expect("the new URL did not wait for the old one's fetch");
+    assert!(!old.is_finished(), "the two fetches overlapped");
+    assert_eq!(new.status(), StatusCode::OK);
+    assert_eq!(&body_bytes(new).await[..], b"new");
+    assert_eq!(old.await.unwrap(), StatusCode::NOT_FOUND);
+}
+
+/// An upstream that answers a zip with `Content-Length: declared` and never sends the body.
+async fn stalled_zip_upstream(declared: u64) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let uri = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((mut conn, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut request = [0u8; 4096];
+                let _ = conn.read(&mut request).await;
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {declared}\r\n\r\n");
+                let _ = conn.write_all(head.as_bytes()).await;
+                // The body never comes; the connection stays open.
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            });
+        }
+    });
+    uri
+}
+
+/// A go zip declared over `go.max_zip_size` is the 413 its limit is, refused on its
+/// Content-Length before any of the body is read (the upstream here never sends it, so a
+/// handler that reads first only times out into 502), also when NORA's own artifact cap is
+/// lower. A zip declared over NORA's cap only is that cap's 507.
+#[tokio::test]
+async fn a_go_zip_over_max_zip_size_is_413_before_it_is_read() {
+    const MIB: u64 = 1024 * 1024;
+    for (declared, max_zip_size, artifact_cap_mb, want) in [
+        (16 * MIB, 4096, 2048, StatusCode::PAYLOAD_TOO_LARGE),
+        (16 * MIB, 2 * MIB, 1, StatusCode::PAYLOAD_TOO_LARGE),
+        (MIB + MIB / 2, 2 * MIB, 1, StatusCode::INSUFFICIENT_STORAGE),
+    ] {
+        let uri = stalled_zip_upstream(declared).await;
+        let ctx = create_test_context_with_config(move |c| {
+            c.server.proxy_max_artifact_mb = artifact_cap_mb;
+            c.go.max_zip_size = max_zip_size;
+            c.go.proxy_timeout_zip = 2;
+            c.go.proxy = Some(uri);
+        });
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            "/go/example.com/big/@v/v1.0.0.zip",
+            "",
+        )
+        .await;
+        assert_eq!(resp.status(), want, "declared {declared}");
+        let spool = ctx.state.spool.dir(crate::registry::PROXY_SPOOL_SUBDIR);
+        assert!(!spool.exists(), "nothing of it was spooled");
+    }
+}

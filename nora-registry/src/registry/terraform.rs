@@ -34,8 +34,8 @@ use crate::activity_log::{ActionType, ActivityEntry};
 use crate::audit::AuditEntry;
 use crate::config::UpstreamAuth;
 use crate::registry::{
-    circuit_open_response, content_url_client, nora_base_url, proxy_fetch, proxy_fetch_text,
-    same_origin, ProxyError, UpstreamMiss,
+    circuit_open_response, content_url_client, nora_base_url, proxy_fetch_artifact_with,
+    proxy_fetch_text, same_origin, spawn_cache_body, ProxyError, UpstreamMiss,
 };
 use crate::registry_type::RegistryType;
 use crate::secrets::expose_opt;
@@ -630,17 +630,22 @@ async fn provider_download_binary(
         Err(status) => return status.into_response(),
     };
 
-    match proxy_fetch(
+    // Spooled above `stream_threshold_mb`, one upstream fetch per key and URL (A099): a
+    // request that resolved another URL for the file does not join this one's body.
+    match proxy_fetch_artifact_with(
+        &state,
         &client,
+        &format!("{storage_key}#{url}"),
+        "terraform",
         &url,
-        Duration::from_secs(state.config.terraform.proxy_timeout_dl),
+        state.config.terraform.proxy_timeout_dl,
         own_origin_auth(&state, &url, &base),
-        &state.circuit_breaker,
         RegistryType::Terraform,
     )
     .await
     {
-        Ok(bytes) => {
+        Ok((data, duty)) => {
+            let fetched = duty.settle();
             state.metrics.record_download("terraform");
             state.metrics.record_cache_miss("terraform");
             state.activity.push(ActivityEntry::new(
@@ -653,8 +658,11 @@ async fn provider_download_binary(
                 .audit
                 .log(AuditEntry::new("proxy_fetch", "proxy", "", "terraform", ""));
 
-            // Immutable cache
-            state.spawn_cache_immutable("terraform", storage_key, Bytes::from(bytes.clone()));
+            // Immutable cache, by the request whose fetch ran.
+            let cacheable = data.fits_whole_read(state.config.server.proxy_max_buffered());
+            if fetched && cacheable {
+                spawn_cache_body(&state, "terraform", storage_key.clone(), data.clone());
+            }
             let (q_mode, q_secs) = crate::digest_quarantine::resolve_global(
                 state.config.curation.terraform.quarantine.as_ref().or(state
                     .config
@@ -669,23 +677,35 @@ async fn provider_download_binary(
                     .as_deref()
                     .or(state.config.curation.quarantine_ttl.as_deref()),
             );
-            if let Some(resp) = crate::digest_quarantine::proxy_gate_dated(
-                &state.digest_store,
-                "terraform",
-                &bytes,
-                &q_mode,
-                q_secs,
-                &url,
-                publish_date,
-            )
-            .await
-            {
-                return resp;
+            if !matches!(q_mode, crate::digest_quarantine::QuarantineMode::Off) {
+                if let Some(resp) = crate::digest_quarantine::proxy_gate_digest(
+                    &state.digest_store,
+                    "terraform",
+                    &data.digest(),
+                    &q_mode,
+                    q_secs,
+                    &url,
+                    publish_date,
+                )
+                .await
+                {
+                    return resp;
+                }
             }
-            with_binary(bytes)
+            data.serve("terraform", &storage_key, |body| {
+                let mut response = with_binary(body);
+                // Not cached: a resume would miss the cache and get the whole body again.
+                if !cacheable {
+                    response.headers_mut().remove(header::ACCEPT_RANGES);
+                }
+                response
+            })
+            .await
         }
         Err(ProxyError::NotFound) => StatusCode::NOT_FOUND.into_response(),
         Err(ProxyError::CircuitOpen(reg)) => circuit_open_response(&reg),
+        // NORA refused the body itself (cap, spool busy, local disk): never upstream's fault.
+        Err(ProxyError::Spool(e)) => e.response("terraform"),
         Err(e) => {
             tracing::debug!(error = ?e, "Terraform binary download error");
             StatusCode::BAD_GATEWAY.into_response()
@@ -1053,18 +1073,34 @@ async fn module_source_download(
         Err(status) => return status.into_response(),
     };
 
-    match proxy_fetch(
+    // Spooled above `stream_threshold_mb`, one upstream fetch per key and URL (A099), as
+    // for a provider file.
+    let fetched = proxy_fetch_artifact_with(
+        &state,
         &client,
+        &format!("{storage_key}#{upstream_url}"),
+        "terraform",
         &upstream_url,
-        Duration::from_secs(state.config.terraform.proxy_timeout_dl),
+        state.config.terraform.proxy_timeout_dl,
         own_origin_auth(&state, &upstream_url, &base),
-        &state.circuit_breaker,
         RegistryType::Terraform,
     )
-    .await
-    {
+    .await;
+    // The magic bytes: a tar's sit at 257..262.
+    let head = match &fetched {
+        Ok((data, _)) => Some(data.head(262).await),
+        Err(_) => None,
+    };
+    match fetched {
         // A web page (a repository's) is no module: not served, not cached as one (#1209).
-        Ok(bytes) if !looks_like_archive(&bytes) => {
+        // Settled first, unreadable or refused: the next request starts a fill of its own
+        // instead of being handed this body.
+        Ok((_, duty)) if !matches!(&head, Some(Ok(head)) if looks_like_archive(head)) => {
+            duty.settle();
+            if let Some(Err(e)) = &head {
+                tracing::warn!(key = %storage_key, error = %e, "terraform: spooled module unreadable");
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
             tracing::warn!(
                 module = %format!("{ns}/{name}/{provider}"),
                 version = %ver,
@@ -1073,7 +1109,8 @@ async fn module_source_download(
             );
             StatusCode::BAD_GATEWAY.into_response()
         }
-        Ok(bytes) => {
+        Ok((data, duty)) => {
+            let fetched = duty.settle();
             state.metrics.record_download("terraform");
             state.metrics.record_cache_miss("terraform");
             state.activity.push(ActivityEntry::new(
@@ -1083,8 +1120,11 @@ async fn module_source_download(
                 "PROXY",
             ));
 
-            // Immutable cache
-            state.spawn_cache_immutable("terraform", storage_key, Bytes::from(bytes.clone()));
+            // Immutable cache, by the request whose fetch ran.
+            let cacheable = data.fits_whole_read(state.config.server.proxy_max_buffered());
+            if fetched && cacheable {
+                spawn_cache_body(&state, "terraform", storage_key.clone(), data.clone());
+            }
             let (q_mode, q_secs) = crate::digest_quarantine::resolve_global(
                 state.config.curation.terraform.quarantine.as_ref().or(state
                     .config
@@ -1099,21 +1139,34 @@ async fn module_source_download(
                     .as_deref()
                     .or(state.config.curation.quarantine_ttl.as_deref()),
             );
-            if let Some(resp) = crate::digest_quarantine::proxy_gate(
-                &state.digest_store,
-                "terraform",
-                &bytes,
-                &q_mode,
-                q_secs,
-                &upstream_url,
-            )
-            .await
-            {
-                return resp;
+            if !matches!(q_mode, crate::digest_quarantine::QuarantineMode::Off) {
+                if let Some(resp) = crate::digest_quarantine::proxy_gate_digest(
+                    &state.digest_store,
+                    "terraform",
+                    &data.digest(),
+                    &q_mode,
+                    q_secs,
+                    &upstream_url,
+                    None,
+                )
+                .await
+                {
+                    return resp;
+                }
             }
-            with_binary(bytes)
+            data.serve("terraform", &storage_key, |body| {
+                let mut response = with_binary(body);
+                // Not cached: a resume would miss the cache and get the whole body again.
+                if !cacheable {
+                    response.headers_mut().remove(header::ACCEPT_RANGES);
+                }
+                response
+            })
+            .await
         }
         Err(ProxyError::NotFound) => StatusCode::NOT_FOUND.into_response(),
+        // NORA refused the body itself (cap, spool busy, local disk): never upstream's fault.
+        Err(ProxyError::Spool(e)) => e.response("terraform"),
         Err(ProxyError::CircuitOpen(reg)) => circuit_open_response(&reg),
         Err(e) => {
             tracing::debug!(error = ?e, "Terraform module source download error");
@@ -2106,7 +2159,7 @@ fn serve_stale_or_bad_gateway(state: &AppState, cached: Option<Bytes>, endpoint:
     StatusCode::BAD_GATEWAY.into_response()
 }
 
-fn with_binary(data: Vec<u8>) -> Response {
+fn with_binary(data: impl IntoResponse) -> Response {
     (
         StatusCode::OK,
         [

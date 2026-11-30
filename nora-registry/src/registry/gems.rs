@@ -19,8 +19,8 @@ use crate::activity_log::{ActionType, ActivityEntry};
 use crate::audit::AuditEntry;
 use crate::config::UpstreamAuth;
 use crate::registry::{
-    circuit_open_response, proxy_fetch, proxy_fetch_conditional, read_validators, write_validators,
-    ProxyError, Revalidation, Validators,
+    circuit_open_response, proxy_fetch, proxy_fetch_artifact, proxy_fetch_conditional,
+    read_validators, spawn_cache_body, write_validators, ProxyError, Revalidation, Validators,
 };
 use crate::registry_type::RegistryType;
 use crate::secrets::expose_opt;
@@ -775,19 +775,36 @@ async fn serve_gem_file(
     };
     let url = format!("{}/{}", proxy_url.trim_end_matches('/'), upstream_path);
 
-    match proxy_fetch(
-        &state.http_client,
+    // Spooled above `stream_threshold_mb`, one upstream fetch per key (A099).
+    match proxy_fetch_artifact(
+        state,
+        &storage_key,
+        "gems",
         &url,
-        Duration::from_secs(state.config.gems.proxy_timeout),
+        state.config.gems.proxy_timeout,
         expose_opt(&state.config.gems.proxy_auth).map(UpstreamAuth::Basic),
-        &state.circuit_breaker,
         RegistryType::Gems,
     )
     .await
     {
-        Ok(bytes) => {
-            // The allowlist's pinned integrity holds before anything is cached.
-            if let Some(response) = pinned(&bytes) {
+        Ok((data, duty)) => {
+            let fetched = duty.settle();
+            let quarantine_on = !matches!(q_mode, crate::digest_quarantine::QuarantineMode::Off);
+            let pins = file == GemFileKind::Gem && state.curation().curation_engine.is_active();
+            let digest = (pins || quarantine_on).then(|| data.digest());
+            // The allowlist's pinned integrity holds before anything is cached, for every
+            // identity of the file.
+            if let Some(response) = digest.as_deref().filter(|_| pins).and_then(|digest| {
+                identities.iter().find_map(|identity| {
+                    crate::curation::verify_integrity_by_hash(
+                        &state.curation().curation_engine,
+                        crate::curation::RegistryType::Gems,
+                        &identity.name,
+                        Some(&identity.version),
+                        digest,
+                    )
+                })
+            }) {
                 return response;
             }
             state.metrics.record_download("gems");
@@ -802,24 +819,33 @@ async fn serve_gem_file(
                 .audit
                 .log(AuditEntry::new("proxy_fetch", "proxy", "", "gems", ""));
 
-            // Immutable cache: put_if_absent
-            state.spawn_cache_immutable("gems", storage_key, Bytes::from(bytes.clone()));
-            if let Some(resp) = crate::digest_quarantine::proxy_gate_dated(
-                &state.digest_store,
-                "gems",
-                &bytes,
-                &q_mode,
-                q_secs,
-                &url,
-                publish_date,
-            )
-            .await
-            {
-                return resp;
+            // Immutable cache: put_if_absent, by the request whose fetch ran.
+            if fetched && data.fits_whole_read(state.config.server.proxy_max_buffered()) {
+                spawn_cache_body(state, "gems", storage_key.clone(), data.clone());
             }
-            with_binary(bytes, "application/octet-stream")
+            if let Some(digest) = digest.as_deref().filter(|_| quarantine_on) {
+                if let Some(resp) = crate::digest_quarantine::proxy_gate_digest(
+                    &state.digest_store,
+                    "gems",
+                    digest,
+                    &q_mode,
+                    q_secs,
+                    &url,
+                    publish_date,
+                )
+                .await
+                {
+                    return resp;
+                }
+            }
+            data.serve("gems", &storage_key, |body| {
+                with_binary(body, "application/octet-stream")
+            })
+            .await
         }
         Err(ProxyError::NotFound) => StatusCode::NOT_FOUND.into_response(),
+        // NORA refused the body itself (cap, spool busy, local disk): never upstream's fault.
+        Err(ProxyError::Spool(e)) => e.response("gems"),
         Err(ProxyError::CircuitOpen(reg)) => circuit_open_response(&reg),
         Err(e) => {
             tracing::debug!(error = ?e, "RubyGems file download error");
@@ -836,7 +862,7 @@ fn upstream_url(state: &AppState) -> Option<String> {
     crate::config::configured_upstream(&state.config.gems.proxy).map(str::to_string)
 }
 
-fn with_binary(data: Vec<u8>, content_type: &'static str) -> Response {
+fn with_binary(data: impl IntoResponse, content_type: &'static str) -> Response {
     (
         StatusCode::OK,
         [

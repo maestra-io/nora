@@ -37,6 +37,8 @@ mod upstream_dates;
 
 // Cross-registry regression suite for namespace isolation on metadata paths (#732).
 #[cfg(test)]
+mod artifact_streaming_tests;
+#[cfg(test)]
 mod ns_isolation_metadata_tests;
 
 pub use ansible::routes as ansible_routes;
@@ -2000,6 +2002,7 @@ fn owned_artifact_fetch(
     scope: BreakerScope<'_>,
     redirects: bool,
     live: Option<LiveTx>,
+    cap: Option<u64>,
 ) -> Result<
     impl std::future::Future<Output = Result<Fetched, ProxyError>> + Send + 'static,
     ProxyError,
@@ -2010,7 +2013,16 @@ fn owned_artifact_fetch(
     Ok(async move {
         let spool = state.spool.as_ref();
         let threshold = state.config.server.stream_threshold();
-        let cap = state.config.server.proxy_max_artifact();
+        // The caller's own `limit` (`go.max_zip_size`) only ever lowers NORA's cap. A body
+        // declared over it is refused as over it, even when NORA's own cap is lower.
+        let limit = cap;
+        let cap = state
+            .config
+            .server
+            .proxy_max_artifact()
+            .into_iter()
+            .chain(limit)
+            .min();
         let timeout = Duration::from_secs(timeout_secs);
         let scope = match &upstream {
             Some(upstream) => BreakerScope::upstream(registry_type, upstream),
@@ -2025,7 +2037,12 @@ fn owned_artifact_fetch(
             auth_header,
             None,
             (
-                move |r| async move {
+                move |r: reqwest::Response| async move {
+                    if let Some(limit) =
+                        limit.filter(|&l| r.content_length().is_some_and(|n| n > l))
+                    {
+                        return Err(ProxyError::Spool(SpoolError::TooLarge(limit)));
+                    }
                     read_or_spool(r, spool, threshold, cap, timeout, live)
                         .await
                         .map(Fetched::Body)
@@ -2269,6 +2286,38 @@ pub(crate) async fn proxy_fetch_artifact_with(
         scope.into(),
         false,
         None,
+        None,
+    )?;
+    run_artifact_fill(state, key, registry, timeout_secs, fetch).await
+}
+
+/// [`proxy_fetch_artifact`] under the caller's byte `cap` as well as NORA's (`go.max_zip_size`).
+/// A body declared over `cap` is refused on its `Content-Length` before any of it is read, as
+/// [`SpoolError::TooLarge`]`(cap)` even when NORA's own cap is lower. Any other body is refused
+/// once its declared length or running count crosses the lower of the two caps, as
+/// `TooLarge` of that lower cap. Go answers 413 only for `TooLarge(go.max_zip_size)`, so it
+/// depends on the first case reporting `cap` itself.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn proxy_fetch_artifact_capped(
+    state: &AppState,
+    key: &str,
+    registry: &'static str,
+    url: &str,
+    timeout_secs: u64,
+    auth: Option<UpstreamAuth<'_>>,
+    scope: impl Into<BreakerScope<'_>>,
+    cap: u64,
+) -> Result<(ProxyBody, CacheDuty), ProxyError> {
+    let fetch = owned_artifact_fetch(
+        state,
+        &state.http_client,
+        url,
+        timeout_secs,
+        auth,
+        scope.into(),
+        false,
+        None,
+        Some(cap),
     )?;
     run_artifact_fill(state, key, registry, timeout_secs, fetch).await
 }
@@ -2463,6 +2512,7 @@ where
         scope.into(),
         false,
         Some(live),
+        None,
     )?;
     let (whole_tx, whole_rx) = tokio::sync::oneshot::channel();
     let (state, key) = (state.clone(), key.to_string());
@@ -2551,7 +2601,19 @@ pub(crate) async fn proxy_fetch_artifact_hop(
     scope: impl Into<BreakerScope<'_>>,
 ) -> Result<ArtifactHop, ProxyError> {
     let scope = scope.into();
-    let fetch = || owned_artifact_fetch(state, client, url, timeout_secs, auth, scope, true, None);
+    let fetch = || {
+        owned_artifact_fetch(
+            state,
+            client,
+            url,
+            timeout_secs,
+            auth,
+            scope,
+            true,
+            None,
+            None,
+        )
+    };
     let hop = |fetched: Fetched, duty: CacheDuty| match fetched {
         Fetched::Body(body) => ArtifactHop::Body(body, duty),
         Fetched::Redirect(next) => ArtifactHop::Redirect(next),
@@ -2640,16 +2702,69 @@ impl ProxyBody {
         }
     }
 
+    /// The first `n` bytes (all of a shorter body), read back from a spool file.
+    pub(crate) async fn head(&self, n: usize) -> std::io::Result<Bytes> {
+        match self {
+            ProxyBody::Mem(b) => Ok(b.slice(..n.min(b.len()))),
+            ProxyBody::File(spool) => {
+                use tokio::io::AsyncReadExt;
+                let mut head = Vec::with_capacity(n);
+                tokio::fs::File::open(&spool.path)
+                    .await?
+                    .take(n as u64)
+                    .read_to_end(&mut head)
+                    .await?;
+                Ok(Bytes::from(head))
+            }
+        }
+    }
+
+    /// Whether a format whose cache hit reads its copy whole may cache this body: only within
+    /// `server.proxy_max_buffered_mb` (`buffered`), the bound that read was always under. A
+    /// larger body is served from the spool and fetched again on the next miss.
+    // ponytail: refetched above the buffer cap; serve these formats' cache hits through
+    // `read_cached_artifact` (streamed above the threshold) to cache those bodies too.
+    pub(crate) fn fits_whole_read(&self, buffered: Option<u64>) -> bool {
+        buffered.is_none_or(|cap| self.len() <= cap)
+    }
+
+    /// The 200 of a cold-miss body: `with` builds it around [`Self::into_body`], and its
+    /// `Content-Length` is set; a spool file that cannot be read back is a 500.
+    pub(crate) async fn serve(
+        self,
+        registry: &str,
+        key: &str,
+        with: impl FnOnce(Body) -> Response,
+    ) -> Response {
+        let len = self.len();
+        match self.into_body(key).await {
+            Ok(body) => {
+                let mut response = with(body);
+                response
+                    .headers_mut()
+                    .insert(header::CONTENT_LENGTH, HeaderValue::from(len));
+                response
+            }
+            Err(e) => {
+                tracing::warn!(registry, key = %key, error = %e, "spooled artifact unreadable");
+                StatusCode::INTERNAL_SERVER_ERROR.into_response()
+            }
+        }
+    }
+
     /// Cache the body at `key`; when `immutable`, only if nothing is stored there
-    /// yet. A spool file goes in through `put_from_path`, pinned to its digest, from a
-    /// hard link (or a copy) of the spool, because the backend consumes its source
-    /// while followers may still be reading the spool. Returns whether it wrote.
+    /// yet. A spool file goes in through `put_from_path` (`put_from_path_if_absent` when
+    /// immutable), pinned to its digest, from a hard link (or a copy) of the spool,
+    /// because the backend consumes its source while followers may still be reading the
+    /// spool. Returns whether it wrote.
     ///
     /// An immutable write runs under the key's publish lock, as an upload of the same
-    /// file does (PyPI `store_file`): whichever comes first wins and the other leaves
-    /// it as is, also for a spool file, whose multipart put cannot be conditional (C53).
-    // ponytail: process-local lock, enough for one replica; a second replica would need
-    // a conditional multipart complete.
+    /// file does (PyPI `store_file`), and is created only while the key is free in the
+    /// store itself: whichever comes first wins and the other leaves it as is, also
+    /// across processes over one bucket. Across processes this holds where the store
+    /// writes conditionally; an object store that answers "not implemented" falls back to
+    /// a checked copy, where a publish landing between the last check and the copy is
+    /// replaced (counted in `nora_storage_conditional_fallback_total`).
     pub(crate) async fn cache(
         &self,
         state: &AppState,
@@ -2683,6 +2798,14 @@ impl ProxyBody {
         let mut guard = TempFileGuard::new(src.clone());
         if tokio::fs::hard_link(&spool.path, &src).await.is_err() {
             tokio::fs::copy(&spool.path, &src).await?;
+        }
+        // Immutable: created only while the key is free in the store itself, as a buffered
+        // body's `put_if_absent` is; the publish lock is this process's alone. `src` may be
+        // consumed either way: the guard removes what is left of it.
+        if immutable {
+            return storage
+                .put_from_path_if_absent(key, &src, &spool.sha256)
+                .await;
         }
         storage
             .put_from_path(key, &src, Some(&spool.sha256))

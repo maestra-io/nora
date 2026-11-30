@@ -23,8 +23,8 @@ use crate::activity_log::{ActionType, ActivityEntry};
 use crate::audit::AuditEntry;
 use crate::config::UpstreamAuth;
 use crate::registry::{
-    circuit_open_response, nora_base_url, proxy_fetch, proxy_fetch_conditional, read_validators,
-    write_validators, ProxyError, Revalidation, Validators,
+    circuit_open_response, nora_base_url, proxy_fetch_artifact, proxy_fetch_conditional,
+    read_validators, spawn_cache_body, write_validators, ProxyError, Revalidation, Validators,
 };
 use crate::registry_type::RegistryType;
 use crate::secrets::expose_opt;
@@ -530,41 +530,20 @@ async fn download_tarball(
         ver
     );
 
-    match proxy_fetch(
-        &state.http_client,
+    // Spooled above `stream_threshold_mb`, one upstream fetch per key (A099).
+    match proxy_fetch_artifact(
+        &state,
+        &storage_key,
+        "ansible",
         &url,
-        Duration::from_secs(state.config.ansible.proxy_timeout),
+        state.config.ansible.proxy_timeout,
         expose_opt(&state.config.ansible.proxy_auth).map(UpstreamAuth::Basic),
-        &state.circuit_breaker,
         RegistryType::Ansible,
     )
     .await
     {
-        Ok(bytes) => {
-            // The allowlist's pinned integrity holds on the first download too, before anything is cached:
-            // the cache-hit branch checks the same rule.
-            if let Some(response) = crate::curation::verify_integrity(
-                &state.curation().curation_engine,
-                crate::curation::RegistryType::Ansible,
-                &format!("{}.{}", ns, name),
-                Some(ver),
-                &bytes,
-            ) {
-                return response;
-            }
-            state.metrics.record_download("ansible");
-            state.metrics.record_cache_miss("ansible");
-            state.activity.push(ActivityEntry::new(
-                ActionType::ProxyFetch,
-                filename,
-                crate::registry_type::RegistryType::Ansible,
-                "PROXY",
-            ));
-            state
-                .audit
-                .log(AuditEntry::new("proxy_fetch", "proxy", "", "ansible", ""));
-
-            state.spawn_cache_immutable("ansible", storage_key, Bytes::from(bytes.clone()));
+        Ok((data, duty)) => {
+            let fetched = duty.settle();
             let (q_mode, q_secs) = crate::digest_quarantine::resolve_global(
                 state.config.curation.ansible.quarantine.as_ref().or(state
                     .config
@@ -579,22 +558,66 @@ async fn download_tarball(
                     .as_deref()
                     .or(state.config.curation.quarantine_ttl.as_deref()),
             );
-            if let Some(resp) = crate::digest_quarantine::proxy_gate_dated(
-                &state.digest_store,
-                "ansible",
-                &bytes,
-                &q_mode,
-                q_secs,
-                &url,
-                publish_date,
-            )
-            .await
-            {
-                return resp;
+            let quarantine_on = !matches!(q_mode, crate::digest_quarantine::QuarantineMode::Off);
+            let engine = &state.curation().curation_engine;
+            let digest = (engine.is_active() || quarantine_on).then(|| data.digest());
+            // The allowlist's pinned integrity holds on the first download too, before anything is cached:
+            // the cache-hit branch checks the same rule.
+            if let Some(response) = digest.as_deref().and_then(|digest| {
+                crate::curation::verify_integrity_by_hash(
+                    engine,
+                    crate::curation::RegistryType::Ansible,
+                    &format!("{}.{}", ns, name),
+                    Some(ver),
+                    digest,
+                )
+            }) {
+                return response;
             }
-            with_binary(bytes)
+            state.metrics.record_download("ansible");
+            state.metrics.record_cache_miss("ansible");
+            state.activity.push(ActivityEntry::new(
+                ActionType::ProxyFetch,
+                filename,
+                crate::registry_type::RegistryType::Ansible,
+                "PROXY",
+            ));
+            state
+                .audit
+                .log(AuditEntry::new("proxy_fetch", "proxy", "", "ansible", ""));
+
+            let cacheable = data.fits_whole_read(state.config.server.proxy_max_buffered());
+            if fetched && cacheable {
+                spawn_cache_body(&state, "ansible", storage_key.clone(), data.clone());
+            }
+            if let Some(digest) = digest.as_deref().filter(|_| quarantine_on) {
+                if let Some(resp) = crate::digest_quarantine::proxy_gate_digest(
+                    &state.digest_store,
+                    "ansible",
+                    digest,
+                    &q_mode,
+                    q_secs,
+                    &url,
+                    publish_date,
+                )
+                .await
+                {
+                    return resp;
+                }
+            }
+            data.serve("ansible", &storage_key, |body| {
+                let mut response = with_binary(body);
+                // Not cached: a resume would miss the cache and get the whole body again.
+                if !cacheable {
+                    response.headers_mut().remove(header::ACCEPT_RANGES);
+                }
+                response
+            })
+            .await
         }
         Err(ProxyError::NotFound) => StatusCode::NOT_FOUND.into_response(),
+        // NORA refused the body itself (cap, spool busy, local disk): never upstream's fault.
+        Err(ProxyError::Spool(e)) => e.response("ansible"),
         Err(ProxyError::CircuitOpen(reg)) => circuit_open_response(&reg),
         Err(e) => {
             tracing::debug!(error = ?e, "Ansible Galaxy download error");
@@ -902,7 +925,7 @@ fn with_json(data: Vec<u8>) -> Response {
         .into_response()
 }
 
-fn with_binary(data: Vec<u8>) -> Response {
+fn with_binary(data: impl IntoResponse) -> Response {
     (
         StatusCode::OK,
         [
