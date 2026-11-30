@@ -105,6 +105,14 @@ index), and checks its holds again, under the lock of the held-version map, agai
 ledgers written while it ran. Once a suite is published, another index's hold of a file it
 serves is dropped.
 
+A date belongs to the file's content, not only to its name: each ledger records the
+stanza's `SHA256` (a hash of the stanza when it has none) next to the date. A stanza
+whose content differs from the one recorded under its `Filename` is a new file, first
+seen now and held for `min_release_age`; a ledger that saw other content under that name
+neither dates it nor, serving that other content, releases its hold. NORA logs
+`deb proxy: pool file content changed under a known Filename` with the repository, suite,
+path and both digests. A ledger written before digests were recorded keeps its dates.
+
 1. `dists/<suite>/InRelease` is fetched under `metadata_ttl` and refused unless one of
    its signatures is unexpired and was made by an unexpired signing key of the
    repository's keyring, and unless its `Suite` or `Codename` is the requested suite

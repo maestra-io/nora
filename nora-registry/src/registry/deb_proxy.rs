@@ -357,6 +357,16 @@ struct Stanza {
     #[serde(default)]
     first_seen: i64,
     text: String,
+    /// The file's content identity: its `SHA256`, else a hash of the stanza. Empty in a
+    /// ledger written before it was recorded (audit A047).
+    #[serde(default)]
+    digest: String,
+}
+
+/// Whether two recorded digests name the same content; an empty one (a ledger from before
+/// digests were recorded) matches any, so an upgrade keeps every date.
+fn same_content(a: &str, b: &str) -> bool {
+    a.is_empty() || b.is_empty() || a == b
 }
 
 fn parse_packages(text: &str) -> Vec<Stanza> {
@@ -376,6 +386,9 @@ fn parse_packages(text: &str) -> Vec<Stanza> {
                 filename: field("Filename")?.to_string(),
                 first_seen: 0,
                 text: block.to_string(),
+                digest: field("SHA256")
+                    .filter(|d| !d.is_empty())
+                    .map_or_else(|| sha256_hex(block.as_bytes()), str::to_ascii_lowercase),
             })
         })
         .collect()
@@ -446,10 +459,33 @@ struct Ledger {
     seen: BTreeMap<String, i64>,
     #[serde(default)]
     retired: Vec<Stanza>,
+    /// The digest of each `seen` file (audit A047).
+    #[serde(default)]
+    digests: BTreeMap<String, String>,
 }
 
-/// Date `current` from `prev` (its `seen`, else its `retired`; a file not seen before:
-/// `now`, or 0 when there is no previous ledger), and keep from `dropped` + `prev.retired` what may still be served.
+impl Ledger {
+    /// The digest recorded for `file`; empty when none is.
+    fn digest(&self, file: &str) -> &str {
+        match self.digests.get(file) {
+            Some(d) => d,
+            None => (self.retired.iter())
+                .find(|r| r.filename == file)
+                .map_or("", |r| &r.digest),
+        }
+    }
+
+    /// When `file` was first seen with content `digest`: new content under a known
+    /// Filename is a new file (audit A047).
+    fn seen_date(&self, file: &str, digest: &str) -> Option<i64> {
+        let t = *self.seen.get(file)?;
+        same_content(self.digest(file), digest).then_some(t)
+    }
+}
+
+/// Date `current` from `prev` (its `seen`, else its `retired`, for the same content; a
+/// file not seen before: `now`, or 0 when there is no previous ledger), and keep from
+/// `dropped` + `prev.retired` what may still be served.
 fn update_ledger(
     prev: Option<&Ledger>,
     current: &mut [Stanza],
@@ -464,13 +500,11 @@ fn update_ledger(
             // A re-listed file NORA had dropped keeps its date: one stale upstream answer
             // must not make a known version new (audit A048).
             Some(p) => p
-                .seen
-                .get(&s.filename)
-                .copied()
+                .seen_date(&s.filename, &s.digest)
                 .or_else(|| {
                     p.retired
                         .iter()
-                        .find(|r| r.filename == s.filename)
+                        .find(|r| r.filename == s.filename && same_content(&r.digest, &s.digest))
                         .map(|r| r.first_seen)
                 })
                 .unwrap_or(now),
@@ -488,8 +522,8 @@ fn update_ledger(
             continue;
         }
         if let Some(p) = prev {
-            if let Some(t) = p.seen.get(&s.filename) {
-                s.first_seen = *t;
+            if let Some(t) = p.seen_date(&s.filename, &s.digest) {
+                s.first_seen = t;
             }
         }
         gone.push(s);
@@ -932,7 +966,9 @@ async fn build_suite(
     let mut plain = BTreeMap::new();
     let mut matures_at: Option<i64> = None;
     let mut young: BTreeMap<String, BTreeMap<String, (String, String, i64)>> = BTreeMap::new();
-    let mut served: HashSet<String> = HashSet::new();
+    // Filename to digest, of what this build serves and of what it holds.
+    let mut served: HashMap<String, String> = HashMap::new();
+    let mut held_digests: HashMap<String, String> = HashMap::new();
     // Upstream copy (when changed) and ledger of each index, written once the holds are.
     let mut ledgers_out = Vec::new();
     // Indexes the upstream did not host this time: their holds stay (audit A049).
@@ -1017,17 +1053,32 @@ async fn build_suite(
         .map_err(|e| BuildError::Internal(e.to_string()))?
         .map_err(BuildError::Refused)?;
         let (mut current_st, dropped) = parsed;
+        if let Some(p) = &prev {
+            for s in &current_st {
+                let old = p.digest(&s.filename);
+                if p.seen.contains_key(&s.filename) && !same_content(old, &s.digest) {
+                    tracing::warn!(
+                        repo,
+                        suite,
+                        path = %s.filename,
+                        old,
+                        new = %s.digest,
+                        "deb proxy: pool file content changed under a known Filename"
+                    );
+                }
+            }
+        }
         let (mut seen, mut retired) =
             update_ledger(prev.as_ref(), &mut current_st, dropped, min_age, now);
         if let Some(age) = min_age {
             // An index's first build dates what it lists 0 ("before NORA") unless another
             // ledger already dates the file; later builds backdate their young files.
             let first = prev.is_none();
-            let wanted: HashSet<String> = current_st
+            let wanted: HashMap<String, String> = current_st
                 .iter()
                 .chain(&retired)
                 .filter(|s| first || now - s.first_seen < age)
-                .map(|s| s.filename.clone())
+                .map(|s| (s.filename.clone(), s.digest.clone()))
                 .collect();
             // This build's earlier indexes, new ones too, date as rewritten, though written
             // only later.
@@ -1085,6 +1136,11 @@ async fn build_suite(
                 )
             })
             .collect();
+        for s in current_st.iter().chain(&retired) {
+            if held.contains_key(&s.filename) {
+                held_digests.insert(s.filename.clone(), s.digest.clone());
+            }
+        }
         tracing::debug!(
             repo,
             suite,
@@ -1095,7 +1151,11 @@ async fn build_suite(
             held = held.len(),
             "deb proxy: index built"
         );
-        served.extend(chosen.iter().map(|s| s.filename.clone()));
+        served.extend(
+            chosen
+                .iter()
+                .map(|s| (s.filename.clone(), s.digest.clone())),
+        );
         let text = packages_text(&chosen);
         let (plain_sha, plain_len, gz) = tokio::task::spawn_blocking(move || {
             gzip(text.as_bytes()).map(|gz| (sha256_hex(text.as_bytes()), text.len() as u64, gz))
@@ -1119,10 +1179,14 @@ async fn build_suite(
             (gz_sha, gz.len() as u64),
         );
         young.insert(format!("{suite}/{comp}/{arch}"), held);
+        let digests = (current_st.iter())
+            .map(|s| (s.filename.clone(), s.digest.clone()))
+            .collect();
         let ledger = Ledger {
             upstream: Some((path.clone(), hash)),
             seen,
             retired,
+            digests,
         };
         ledgers_out.push((ukey, (!unchanged).then_some(data), lkey, ledger));
     }
@@ -1138,6 +1202,7 @@ async fn build_suite(
         repo,
         suite,
         young.clone(),
+        &held_digests,
         &skipped,
         min_age,
         now,
@@ -1162,9 +1227,19 @@ async fn build_suite(
     // The download gate's dated files follow the ledgers this build wrote; only then may
     // the holds they no longer date go.
     forget_dated(state, repo).await;
-    update_young(state, repo, suite, young, &skipped, min_age, now, false)
-        .await
-        .map_err(BuildError::Internal)?;
+    update_young(
+        state,
+        repo,
+        suite,
+        young,
+        &held_digests,
+        &skipped,
+        min_age,
+        now,
+        false,
+    )
+    .await
+    .map_err(BuildError::Internal)?;
     if let Err(e) = dated(state, repo).await {
         tracing::warn!(repo, error = %e, "deb proxy: dated pool files not reloaded");
     }
@@ -1274,11 +1349,12 @@ fn held_until(
 /// The earliest date the ledgers `keys` give each of `files`. A pool file is as old as
 /// its first sighting in any suite, component or architecture: jammy-updates and
 /// jammy-security list one kernel `.deb` days apart, every arch index lists an
-/// `_all.deb`.
+/// `_all.deb`. `files` maps each file to its digest: a ledger that saw other content
+/// under that Filename does not date it (audit A047).
 async fn earliest_seen(
     state: &AppState,
     keys: &[String],
-    files: &HashSet<String>,
+    files: &HashMap<String, String>,
 ) -> Result<HashMap<String, i64>, String> {
     let mut earliest: HashMap<String, i64> = HashMap::new();
     if files.is_empty() {
@@ -1297,14 +1373,16 @@ async fn earliest_seen(
 }
 
 /// Fold the dates `ledger` gives `files` into `earliest`.
-fn merge_dates(earliest: &mut HashMap<String, i64>, ledger: &Ledger, files: &HashSet<String>) {
-    let dates = ledger
-        .seen
-        .iter()
-        .map(|(f, t)| (f, *t))
-        .chain(ledger.retired.iter().map(|s| (&s.filename, s.first_seen)));
-    for (f, t) in dates {
-        if files.contains(f) {
+fn merge_dates(
+    earliest: &mut HashMap<String, i64>,
+    ledger: &Ledger,
+    files: &HashMap<String, String>,
+) {
+    let dates = (ledger.seen.iter())
+        .map(|(f, t)| (f, *t, ledger.digests.get(f).map_or("", String::as_str)))
+        .chain((ledger.retired.iter()).map(|s| (&s.filename, s.first_seen, s.digest.as_str())));
+    for (f, t, digest) in dates {
+        if files.get(f).is_some_and(|d| same_content(d, digest)) {
             let e = earliest.entry(f.clone()).or_insert(t);
             *e = (*e).min(t);
         }
@@ -1313,12 +1391,14 @@ fn merge_dates(earliest: &mut HashMap<String, i64>, ledger: &Ledger, files: &Has
 
 /// Commit a build's holds of `suite`. With `merge` they are only added to the current ones:
 /// the ledgers that drop a hold's date are not written yet, so no hold may go (audit A044).
+/// `digests`: each held file's digest, which a later ledger must match to date it.
 #[allow(clippy::too_many_arguments)]
 async fn update_young(
     state: &AppState,
     repo: &str,
     suite: &str,
     held: BTreeMap<String, BTreeMap<String, (String, String, i64)>>,
+    digests: &HashMap<String, String>,
     skipped: &HashSet<String>,
     min_age: Option<i64>,
     since: i64,
@@ -1345,7 +1425,9 @@ async fn update_young(
         // Ledgers another build wrote after this one read them (a suite's first build
         // dates everything 0): under the lock, so that build's own update has run or
         // will run after this one and clear what it serves.
-        let files: HashSet<String> = held.values().flat_map(|m| m.keys().cloned()).collect();
+        let files: HashMap<String, String> = (held.values().flat_map(|m| m.keys()))
+            .map(|f| (f.clone(), digests.get(f).cloned().unwrap_or_default()))
+            .collect();
         if !files.is_empty() {
             let fresh: Vec<String> = state
                 .storage
@@ -1396,19 +1478,33 @@ async fn cache_young(state: &AppState, repo: &str, young: Option<Young>) {
 
 /// After a suite is published: a file it serves is not held by another index's later
 /// sighting of it, apt finds it in this suite's index. Serving it took a ledger date
-/// older than `min_release_age` and no rule on its name.
+/// older than `min_release_age` and no rule on its name. `served` maps each file to its
+/// digest: a hold on other content under that Filename stays (audit A047).
 async fn clear_served(
     state: &AppState,
     repo: &str,
-    served: &HashSet<String>,
+    served: &HashMap<String, String>,
 ) -> Result<(), String> {
     let key = young_key(repo);
     let lock = state.publish_lock(&key);
     let _g = lock.lock().await;
     let mut young: Young = read_json(state, &key).await?.unwrap_or_default();
     let before: usize = young.values().map(BTreeMap::len).sum();
-    for files in young.values_mut() {
-        files.retain(|f, _| !served.contains(f));
+    for (index, files) in young.iter_mut() {
+        if !files.keys().any(|f| served.contains_key(f)) {
+            continue;
+        }
+        // The held content is the one the hold's own index recorded.
+        let ledger: Option<Ledger> =
+            read_json(state, &format!("{}/ledger/{index}.json", meta(repo))).await?;
+        files.retain(|f, _| {
+            let Some(d) = served.get(f) else {
+                return true;
+            };
+            ledger
+                .as_ref()
+                .is_some_and(|l| !same_content(l.digest(f), d))
+        });
     }
     young.retain(|_, files| !files.is_empty());
     if young.values().map(BTreeMap::len).sum::<usize>() == before {
@@ -1799,6 +1895,7 @@ mod tests {
             filename: format!("pool/main/{name}_{version}_amd64.deb"),
             first_seen: seen,
             text: format!("Package: {name}\nVersion: {version}\nFilename: pool/main/{name}_{version}_amd64.deb"),
+            digest: format!("{name}-{version}"),
         }
     }
 
@@ -1837,6 +1934,7 @@ mod tests {
             upstream: None,
             seen,
             retired: vec![],
+            digests: Default::default(),
         };
         let mut cur = vec![st("a", "2", 0)];
         let (seen, retired) = update_ledger(
@@ -1898,11 +1996,51 @@ mod tests {
             upstream: None,
             seen: [("pool/main/a_1_amd64.deb".to_string(), 1000)].into(),
             retired: vec![st("a", "2", 0)],
+            digests: Default::default(),
         };
         let mut cur = vec![st("a", "2", 0)];
         let (seen, _) = update_ledger(Some(&prev), &mut cur, vec![], Some(3 * DAY), 50 * DAY);
         assert_eq!(seen["pool/main/a_2_amd64.deb"], 0);
         assert_eq!(cur[0].first_seen, 0);
+    }
+
+    /// audit A047: new content under a known Filename is first seen now; a ledger from
+    /// before digests were recorded keeps its dates.
+    #[test]
+    fn new_content_under_a_known_filename_is_new() {
+        let file = "pool/main/a_1_amd64.deb".to_string();
+        let date = |prev: &Ledger| {
+            let mut cur = vec![st("a", "1", 0)];
+            let (seen, _) = update_ledger(Some(prev), &mut cur, vec![], Some(3 * DAY), 50 * DAY);
+            seen[&file]
+        };
+        let mut prev = Ledger {
+            seen: [(file.clone(), 1000)].into(),
+            ..Default::default()
+        };
+        assert_eq!(date(&prev), 1000, "no digest recorded: the date stays");
+        prev.digests = [(file.clone(), "a-1".into())].into();
+        assert_eq!(date(&prev), 1000, "the same content");
+        prev.digests = [(file.clone(), "other".into())].into();
+        assert_eq!(date(&prev), 50 * DAY, "other content");
+        let mut gone = st("a", "1", 7);
+        gone.digest = "other".into();
+        let retired = Ledger {
+            retired: vec![gone],
+            ..Default::default()
+        };
+        assert_eq!(date(&retired), 50 * DAY, "a retired file of other content");
+
+        let pkgs = parse_packages(
+            "Package: a\nVersion: 1\nFilename: f\nSHA256: ABC\n\nPackage: b\nVersion: 1\nFilename: g\nSHA256:\n",
+        );
+        assert_eq!(pkgs[0].digest, "abc");
+        let b = "Package: b\nVersion: 1\nFilename: g\nSHA256:";
+        assert_eq!(
+            pkgs[1].digest,
+            sha256_hex(b.as_bytes()),
+            "no SHA256: the stanza"
+        );
     }
 
     #[test]
@@ -2032,10 +2170,37 @@ mod integration_tests {
         comps: &[(&str, &[(&str, &str)])],
         delay: std::time::Duration,
     ) {
+        let texts: Vec<(&str, String)> = (comps.iter())
+            .map(|(comp, stanzas)| {
+                (
+                    *comp,
+                    stanzas.iter().map(|(n, v)| stanza(n, v) + "\n").collect(),
+                )
+            })
+            .collect();
+        mount_signed(server, key, suite, names, date, &texts, delay).await;
+        for (n, v) in comps.iter().flat_map(|(_, s)| s.iter()) {
+            Mock::given(method("GET"))
+                .and(path(format!("/{}", pool_path(n, v))))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(format!("{n}-{v}")))
+                .mount(server)
+                .await;
+        }
+    }
+
+    /// A signed Release of `suite` with one amd64 `Packages.gz` per component, of `texts`.
+    async fn mount_signed(
+        server: &MockServer,
+        key: &SignedSecretKey,
+        suite: &str,
+        names: &str,
+        date: &str,
+        texts: &[(&str, String)],
+        delay: std::time::Duration,
+    ) {
         let mut sums = String::new();
         let mut files = Vec::new();
-        for (comp, stanzas) in comps {
-            let text: String = stanzas.iter().map(|(n, v)| stanza(n, v) + "\n").collect();
+        for (comp, text) in texts {
             let packages = gz(text.as_bytes());
             sums.push_str(&format!(
                 " {} {} {comp}/binary-amd64/Packages.gz\n {} 0 {comp}/binary-i386/Packages.gz\n",
@@ -2048,7 +2213,7 @@ mod integration_tests {
                 packages,
             ));
         }
-        let comp_names: Vec<&str> = comps.iter().map(|(c, _)| *c).collect();
+        let comp_names: Vec<&str> = texts.iter().map(|(c, _)| *c).collect();
         let release = format!(
             "Origin: Test\n{names}Date: {date}\nArchitectures: amd64 i386\nComponents: {}\nSigned-By: ABCDEF\nSHA256:\n{sums}",
             comp_names.join(" "),
@@ -2076,13 +2241,6 @@ mod integration_tests {
             .await;
         for (at, packages) in files {
             mount(at, packages).await;
-        }
-        for (n, v) in comps.iter().flat_map(|(_, s)| s.iter()) {
-            mount(
-                format!("/{}", pool_path(n, v)),
-                format!("{n}-{v}").into_bytes(),
-            )
-            .await;
         }
     }
 
@@ -2419,6 +2577,7 @@ mod integration_tests {
             upstream: None,
             seen: [("pool/main/a_2_amd64.deb".to_string(), 0)].into(),
             retired: Vec::new(),
+            digests: Default::default(),
         };
         let lkey = super::ledger_key("pool", "updates", "main", "amd64");
         super::put_json(&ctx.state, &lkey, &ledger).await.unwrap();
@@ -2686,6 +2845,7 @@ mod integration_tests {
             upstream: None,
             seen: [(file.to_string(), t)].into(),
             retired: Vec::new(),
+            digests: Default::default(),
         };
         let lkey = |r| super::ledger_key(r, "bookworm", "main", "amd64");
         // `mirror` dates the file; the gate reads `debian`'s holds, then parks on `mirror`'s.
@@ -2830,6 +2990,7 @@ mod integration_tests {
             upstream: None,
             seen: [("pool/main/k_2_amd64.deb".to_string(), old)].into(),
             retired: Vec::new(),
+            digests: Default::default(),
         };
         let updates = super::ledger_key("debian", "updates", "main", "amd64");
         super::put_json(&ctx.state, &updates, &ledger)
@@ -2896,6 +3057,7 @@ mod integration_tests {
             upstream: None,
             seen: [(f.clone(), 0), (corp.clone(), 0)].into(),
             retired: Vec::new(),
+            digests: Default::default(),
         };
         super::put_json(
             state,
@@ -2923,6 +3085,7 @@ mod integration_tests {
             "debian",
             "security",
             held(now),
+            &Default::default(),
             &none,
             age,
             now + 3600,
@@ -2938,6 +3101,7 @@ mod integration_tests {
             "debian",
             "security",
             held(now),
+            &Default::default(),
             &none,
             age,
             now,
@@ -2949,6 +3113,174 @@ mod integration_tests {
         let files = &young["security/main/amd64"];
         assert!(!files.contains_key(&f), "{files:?}");
         assert!(files.contains_key(&corp), "{files:?}");
+    }
+
+    /// Mount `suite`/main listing `(name, version, pool file, content)` with each file's
+    /// SHA256, and the files.
+    async fn mount_content(
+        server: &MockServer,
+        key: &SignedSecretKey,
+        suite: &str,
+        entries: &[(&str, &str, &str, &str)],
+    ) {
+        let text: String = (entries.iter())
+            .map(|(n, v, f, c)| {
+                let sha = super::sha256_hex(c.as_bytes());
+                format!("Package: {n}\nVersion: {v}\nArchitecture: amd64\nFilename: {f}\nSHA256: {sha}\n\n")
+            })
+            .collect();
+        let names = format!("Suite: {suite}\nCodename: bookworm\n");
+        let z = std::time::Duration::ZERO;
+        mount_signed(server, key, suite, &names, DATE, &[("main", text)], z).await;
+        for (_, _, f, c) in entries {
+            Mock::given(method("GET"))
+                .and(path(format!("/{f}")))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(c.as_bytes().to_vec()))
+                .mount(server)
+                .await;
+        }
+    }
+
+    /// A filtered `debian` proxy of `server` with a 3-day hold, rebuilt on every request.
+    fn content_ctx(server: &MockServer, keydir: &tempfile::TempDir) -> TestContext {
+        rule_ctx(server, keydir, |cfg| {
+            cfg.deb.metadata_ttl = 0;
+            cfg.curation.deb.min_release_age = Some("3d".into());
+        })
+    }
+
+    /// The pool files `repo`'s hold set holds.
+    async fn held_files(ctx: &TestContext) -> std::collections::BTreeSet<String> {
+        let young = super::load_young(&ctx.state, "debian").await.unwrap();
+        young.values().flat_map(|m| m.keys().cloned()).collect()
+    }
+
+    /// audit A047: new content under a pool Filename NORA has dated is a new file: it is not
+    /// listed, it is held and its download is refused, cached or not.
+    #[tokio::test]
+    async fn a_new_digest_under_a_known_filename_is_young() {
+        let (key, keydir) = upstream_key();
+        let server = MockServer::start().await;
+        let ctx = content_ctx(&server, &keydir);
+        let [a1, b1, b2, c1, d1] =
+            ["a_1", "b_1", "b_2", "c_1", "d_1"].map(|f| format!("pool/main/{f}_amd64.deb"));
+        let first = [
+            ("a", "1", a1.as_str(), "A-OLD"),
+            ("b", "1", &b1, "B-1"),
+            ("c", "1", &c1, "C-OLD"),
+            ("d", "1", &d1, "D-OLD"),
+        ];
+        mount_content(&server, &key, "bookworm", &first).await;
+        let (_, pkgs) = served(&ctx).await;
+        assert_eq!(pkgs.len(), 4, "everything predates NORA: {pkgs:?}");
+        // d 1 is installed once, so NORA has it cached.
+        let uri = |f: &str| format!("/deb/debian/{f}");
+        assert_eq!(status(&ctx, &uri(&d1)).await, StatusCode::OK);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while (ctx.state.storage.stat(&format!("deb/debian/{d1}")).await).is_none() {
+            assert!(std::time::Instant::now() < deadline, "d 1 never cached");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        // New content under a_1, c_1 and d_1 (a new version, the same one, a new one); a
+        // new version of b at its own path is the control.
+        server.reset().await;
+        let second = [
+            ("a", "2", a1.as_str(), "A-NEW"),
+            ("b", "2", &b2, "B-2"),
+            ("c", "1", &c1, "C-NEW"),
+            ("d", "2", &d1, "D-NEW"),
+        ];
+        mount_content(&server, &key, "bookworm", &second).await;
+        let (_, pkgs) = served(&ctx).await;
+        assert!(pkgs.is_empty(), "nothing new is listed: {pkgs:?}");
+        let held = held_files(&ctx).await;
+        for f in [&a1, &b2, &c1, &d1] {
+            assert!(held.contains(f), "{f} is held: {held:?}");
+            assert_eq!(status(&ctx, &uri(f)).await, StatusCode::FORBIDDEN, "{f}");
+        }
+    }
+
+    /// audit A047: another suite's ledger that dated other content under the Filename
+    /// neither dates the new content nor, serving the old content, releases its hold.
+    #[tokio::test]
+    async fn another_suites_date_of_other_content_keeps_the_hold() {
+        let (key, keydir) = upstream_key();
+        let server = MockServer::start().await;
+        let ctx = content_ctx(&server, &keydir);
+        let k1 = "pool/main/k_1_amd64.deb";
+        // updates has listed the old content for 4 days.
+        let ledger = super::Ledger {
+            upstream: None,
+            seen: [(
+                k1.to_string(),
+                crate::cache_ttl::now_unix() as i64 - 4 * 86_400,
+            )]
+            .into(),
+            retired: Vec::new(),
+            digests: [(k1.to_string(), super::sha256_hex(b"K-OLD"))].into(),
+        };
+        let updates = super::ledger_key("debian", "updates", "main", "amd64");
+        super::put_json(&ctx.state, &updates, &ledger)
+            .await
+            .unwrap();
+        mount_content(&server, &key, "security", &[("k", "1", k1, "K-OLD")]).await;
+        served_in(&ctx, "security", "main").await;
+
+        server.reset().await;
+        mount_content(&server, &key, "security", &[("k", "1", k1, "K-NEW")]).await;
+        let (_, pkgs) = served_in(&ctx, "security", "main").await;
+        assert!(
+            pkgs.is_empty(),
+            "updates' date is not this content's: {pkgs:?}"
+        );
+        mount_content(&server, &key, "updates", &[("k", "1", k1, "K-OLD")]).await;
+        let (_, pkgs) = served_in(&ctx, "updates", "main").await;
+        assert_eq!(
+            pkgs,
+            [("k".into(), "1".into())],
+            "updates serves its old content"
+        );
+        assert!(held_files(&ctx).await.contains(k1));
+        let get = format!("/deb/debian/{k1}");
+        assert_eq!(status(&ctx, &get).await, StatusCode::FORBIDDEN);
+    }
+
+    /// audit A047: a ledger written during the build dates a held file only for the
+    /// content the build holds.
+    #[tokio::test]
+    async fn a_ledger_written_during_the_build_dates_only_the_same_content() {
+        let ctx = create_test_context_with_config(|cfg| {
+            cfg.deb.enabled = true;
+            cfg.curation.deb.min_release_age = Some("3d".into());
+        });
+        let state = &ctx.state;
+        let now = crate::cache_ttl::now_unix() as i64;
+        let f = "pool/main/k_2_amd64.deb".to_string();
+        let ledger = super::Ledger {
+            upstream: None,
+            seen: [(f.clone(), 0)].into(),
+            retired: Vec::new(),
+            digests: [(f.clone(), "old".to_string())].into(),
+        };
+        let lkey = super::ledger_key("debian", "updates", "main", "amd64");
+        super::put_json(state, &lkey, &ledger).await.unwrap();
+        let none = std::collections::HashSet::new();
+        for (digest, kept) in [("new", true), ("old", false)] {
+            let index = "security/main/amd64".to_string();
+            let hold = (f.clone(), ("k".to_string(), "2".to_string(), now));
+            let held = [(index.clone(), [hold].into())].into();
+            let digests = [(f.clone(), digest.to_string())].into();
+            let age = Some(3 * 86_400);
+            super::update_young(
+                state, "debian", "security", held, &digests, &none, age, now, false,
+            )
+            .await
+            .unwrap();
+            let young = super::load_young(state, "debian").await.unwrap();
+            let has = young.get(&index).is_some_and(|m| m.contains_key(&f));
+            assert_eq!(has, kept, "held content {digest}");
+        }
     }
 
     /// A filtered `debian` proxy of `server`, enforcing, with `customize` on top.
@@ -3168,8 +3500,8 @@ mod integration_tests {
         let bad = super::ledger_key("debian", "updates", "main", "amd64");
         state.storage.put(&bad, b"not json").await.unwrap();
         let gone = super::ledger_key("debian", "gone", "main", "amd64");
-        let files: std::collections::HashSet<String> =
-            ["pool/main/k_2_amd64.deb".to_string()].into();
+        let files: std::collections::HashMap<String, String> =
+            [("pool/main/k_2_amd64.deb".to_string(), String::new())].into();
         assert!(super::earliest_seen(state, &[bad], &files).await.is_err());
         assert_eq!(
             super::earliest_seen(state, &[gone], &files).await,
@@ -4031,12 +4363,22 @@ mod integration_tests {
         state.storage.put(&key, b"not json").await.unwrap();
         let none = std::collections::HashSet::new();
         let held = Default::default();
-        assert!(
-            super::update_young(state, "debian", "bookworm", held, &none, None, 0, false)
-                .await
-                .is_err()
-        );
-        assert!(super::clear_served(state, "debian", &none).await.is_err());
+        assert!(super::update_young(
+            state,
+            "debian",
+            "bookworm",
+            held,
+            &Default::default(),
+            &none,
+            None,
+            0,
+            false
+        )
+        .await
+        .is_err());
+        assert!(super::clear_served(state, "debian", &Default::default())
+            .await
+            .is_err());
         assert!(super::load_young(state, "debian").await.is_err());
         let file = "pool/main/a_2_amd64.deb";
         let headers = axum::http::HeaderMap::new();
