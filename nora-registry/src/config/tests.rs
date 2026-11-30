@@ -2794,6 +2794,29 @@ fn test_env_override_docker_proxies_namespaces_field() {
     assert!(u[1].namespaces.is_empty());
     assert_eq!(u[2].prefix.as_deref(), Some("ghcr"));
     assert!(u[2].namespaces.is_empty());
+    assert!(u.iter().all(|u| u.token_hosts.is_empty()));
+}
+
+/// Audit R32: an upstream set through the environment can list the token hosts its realm
+/// needs off its own origin, as the fifth field.
+#[test]
+fn test_env_override_docker_proxies_token_hosts_field() {
+    let _lock = env_lock();
+    std::env::remove_var("NORA_DOCKER_UPSTREAMS");
+    std::env::set_var(
+        "NORA_DOCKER_PROXIES",
+        "https://registry.gitlab.com|user:dummy|||gitlab.com;tok.example:8443,https://quay.io||quay|",
+    );
+    let mut config = Config::default();
+    config.apply_env_overrides().unwrap();
+    std::env::remove_var("NORA_DOCKER_PROXIES");
+    let u = &config.docker.upstreams;
+    assert_eq!(u.len(), 2);
+    assert_eq!(u[0].token_hosts, ["gitlab.com", "tok.example:8443"]);
+    assert!(u[0].namespaces.is_empty());
+    assert_eq!(u[0].prefix, None);
+    assert!(u[1].token_hosts.is_empty());
+    assert_eq!(u[1].prefix.as_deref(), Some("quay"));
 }
 
 #[test]

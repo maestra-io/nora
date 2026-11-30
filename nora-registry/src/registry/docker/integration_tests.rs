@@ -8027,7 +8027,8 @@ mod trust_upstream_dates {
     /// Audit A015: on Docker Hub an index is dated by a tag only when the tag lists each of
     /// its images. An entry labelled as an attestation but on a runnable platform is one of
     /// them, so a tag that does not list it leaves the index, that entry and its layer on
-    /// first-seen. BuildKit's own form (unknown/unknown) is still left out.
+    /// first-seen. BuildKit's own form (unknown/unknown) is still left out, so the tag dates
+    /// the index; that entry and its layer stay on first-seen, as no tag lists them (R34).
     #[tokio::test]
     async fn an_attestation_label_on_a_runnable_platform_is_dated_by_no_tag() {
         for (platform, dated) in [(("linux", "amd64"), false), (("unknown", "unknown"), true)] {
@@ -8093,15 +8094,15 @@ mod trust_upstream_dates {
                 .mount(&server)
                 .await;
             let ctx = walked(&server, "docker.io", None);
-            let expected = if dated {
+            let index_status = if dated {
                 StatusCode::OK
             } else {
                 StatusCode::FORBIDDEN
             };
-            for route in [
-                format!("manifests/{}", sha(&index)),
-                format!("manifests/{}", sha(&image)),
-                format!("blobs/{}", sha(&layer)),
+            for (route, expected) in [
+                (format!("manifests/{}", sha(&index)), index_status),
+                (format!("manifests/{}", sha(&image)), StatusCode::FORBIDDEN),
+                (format!("blobs/{}", sha(&layer)), StatusCode::FORBIDDEN),
             ] {
                 assert_eq!(get(&ctx, &route).await, expected, "{platform:?} {route}");
             }

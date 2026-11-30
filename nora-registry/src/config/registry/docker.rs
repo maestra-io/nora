@@ -115,8 +115,8 @@ pub struct DockerUpstream {
     #[serde(default)]
     pub date_token_file: Option<String>,
     /// Hosts other than the upstream's own origin whose `https` token realm NORA follows for
-    /// it (`host` or `host:port`). A realm elsewhere is refused. `registry-1.docker.io` →
-    /// `auth.docker.io` is built in.
+    /// it (`host` or `host:port`). A realm elsewhere is refused. Every Docker Hub host →
+    /// `auth.docker.io` is built in. `NORA_DOCKER_PROXIES` takes them as a fifth field.
     #[serde(default)]
     pub token_hosts: Vec<String>,
 }
@@ -531,7 +531,7 @@ impl DockerConfig {
                 .split(',')
                 .filter(|s| !s.is_empty())
                 .map(|s| {
-                    let parts: Vec<&str> = s.trim().splitn(4, '|').collect();
+                    let parts: Vec<&str> = s.trim().splitn(5, '|').collect();
                     let auth = parts.get(1).and_then(|a| {
                         if a.is_empty() {
                             None
@@ -546,20 +546,24 @@ impl DockerConfig {
                             Some(p.to_string())
                         }
                     });
-                    // `url|auth|prefix|team-*;team-b`: the fourth field lists `namespaces`.
-                    let namespaces = parts
-                        .get(3)
-                        .map(|n| {
-                            n.split(';')
-                                .filter(|m| !m.is_empty())
-                                .map(str::to_string)
-                                .collect()
-                        })
-                        .unwrap_or_default();
+                    // `url|auth|prefix|team-*;team-b|auth.example;tok.example:8443`: the
+                    // fourth field lists `namespaces`, the fifth `token_hosts`.
+                    let list = |i: usize| -> Vec<String> {
+                        parts
+                            .get(i)
+                            .map(|n| {
+                                n.split(';')
+                                    .filter(|m| !m.is_empty())
+                                    .map(str::to_string)
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    };
+                    let namespaces = list(3);
                     DockerUpstream {
                         trust_upstream_dates: false,
                         date_token_file: None,
-                        token_hosts: Vec::new(),
+                        token_hosts: list(4),
                         url: parts[0].to_string(),
                         auth,
                         auth_env: None,

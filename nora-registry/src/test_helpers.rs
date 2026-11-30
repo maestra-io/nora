@@ -1023,6 +1023,8 @@ struct Faults {
     listings: Vec<String>,
     /// Key suffixes whose `stat` finds nothing, as a HEAD that timed out does.
     stats: Vec<String>,
+    /// Key prefixes whose `stat` finds nothing.
+    stat_prefixes: Vec<String>,
     /// Key suffixes whose delete fails.
     deletes: Vec<String>,
     /// Key suffixes whose pin read fails.
@@ -1104,6 +1106,11 @@ impl StorageOutage {
         self.faults().stats.push(suffix.to_string());
     }
 
+    /// Make `stat` find nothing for the keys starting with `prefix`; listings and reads answer.
+    pub fn fail_stats_under(&self, prefix: &str) {
+        self.faults().stat_prefixes.push(prefix.to_string());
+    }
+
     /// Fail the deletes of the keys ending with `suffix` with a network error.
     pub fn fail_deletes_of(&self, suffix: &str) {
         self.faults().deletes.push(suffix.to_string());
@@ -1170,10 +1177,12 @@ impl StorageOutage {
     }
 
     fn stat_fails(&self, key: &str) -> bool {
-        self.faults()
-            .stats
-            .iter()
-            .any(|s| key.ends_with(s.as_str()))
+        let faults = self.faults();
+        faults.stats.iter().any(|s| key.ends_with(s.as_str()))
+            || faults
+                .stat_prefixes
+                .iter()
+                .any(|p| key.starts_with(p.as_str()))
     }
 
     fn pin_fails(&self, key: &str) -> bool {

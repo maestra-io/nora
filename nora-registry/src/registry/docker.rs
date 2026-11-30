@@ -1136,7 +1136,10 @@ fn quarantine_record_verified(state: &AppState, digest: &str, upstream: &str) {
 /// digest, and the date is the manifest's own first-seen: NORA's first sight of it, or
 /// the registry's publish date under `trust_upstream_dates`, so no child is older than
 /// what names it. Idempotent: a digest recorded later moves back to this date, never forward.
-/// `persist` keeps a move across a restart ([`DigestStore::backdate`]).
+/// `persist` keeps a move across a restart ([`DigestStore::backdate`]). An index's BuildKit
+/// attestations take only NORA's own first sight of it (`attestations`): Docker Hub dates an
+/// index by a tag that lists only its images, so a registry date, or a ledger date that may be
+/// one, is not theirs (audit R34). They are dated by their own fetch.
 ///
 /// [`DigestStore::backdate`]: crate::digest_quarantine::DigestStore::backdate
 fn quarantine_record_referenced(
@@ -1145,8 +1148,17 @@ fn quarantine_record_referenced(
     upstream: &str,
     first_seen: i64,
     persist: bool,
+    attestations: bool,
 ) {
-    for d in named_digests(manifest) {
+    let left_out = if attestations {
+        Vec::new()
+    } else {
+        super::docker_dates::attestation_digests(manifest)
+    };
+    for d in named_digests(manifest)
+        .into_iter()
+        .filter(|d| !left_out.contains(d))
+    {
         state
             .digest_store
             .record("docker", &d, upstream, Some(first_seen));
@@ -1181,7 +1193,7 @@ pub(super) fn quarantine_dated(
             entry = moved;
         }
     }
-    quarantine_record_referenced(state, manifest, upstream, entry.first_seen, true);
+    quarantine_record_referenced(state, manifest, upstream, entry.first_seen, true, false);
     entry
 }
 
@@ -1309,9 +1321,9 @@ fn quarantine_readmit_referenced(
     let cutoff = chrono::Utc::now().timestamp() - crate::digest_quarantine::PRUNE_TTL_SECS;
     match state.digest_store.first_seen("docker", digest) {
         // (a record past the prune line: one this dated in memory, an index's platform)
-        Some(at) => quarantine_record_referenced(state, manifest, ns, at, at >= cutoff),
+        Some(at) => quarantine_record_referenced(state, manifest, ns, at, at >= cutoff, false),
         None if state.digest_store.loaded() => {
-            quarantine_record_referenced(state, manifest, ns, cutoff - 1, false);
+            quarantine_record_referenced(state, manifest, ns, cutoff - 1, false, false);
         }
         None => {}
     }
@@ -3045,16 +3057,19 @@ async fn try_fetch_and_cache(
                             source,
                         ),
                         None => {
+                            let now = chrono::Utc::now().timestamp();
                             let entry =
                                 state
                                     .digest_store
                                     .record("docker", &digest, &upstream.url, None);
+                            // Only an entry this created is NORA's own first sight.
                             quarantine_record_referenced(
                                 state,
                                 &data,
                                 &upstream.url,
                                 entry.first_seen,
                                 true,
+                                entry.first_seen >= now,
                             );
                             entry
                         }
@@ -4776,11 +4791,9 @@ async fn delete_blob(
         None => None,
     };
     let grace = state.config.gc.grace_secs;
-    if crate::gc::recently_confirmed(&key, grace)
-        || crate::gc::recently_confirmed(&legacy_key, grace)
-    {
+    let refused = || {
         tracing::warn!(name = %name, digest = %digest, "blob delete refused: a push confirmed it within gc.grace_secs");
-        return (
+        (
             StatusCode::CONFLICT,
             Json(json!({
                 "errors": [{
@@ -4790,11 +4803,35 @@ async fn delete_blob(
                 }]
             })),
         )
-            .into_response();
+            .into_response()
+    };
+    if crate::gc::recently_confirmed(&key, grace)
+        || crate::gc::recently_confirmed(&legacy_key, grace)
+    {
+        return refused();
     }
     // Both copies go — the namespaced (proxied) one and the bare one a push writes — and the
     // answer is theirs together: deleted if either was there, unknown only if neither was.
-    match delete_copies(&state.storage, &key, &legacy_key).await {
+    let delete = delete_copies(&state.storage, &key, &legacy_key);
+    let deleted = if state.config.gc.enabled {
+        // A push in another process confirms in storage (R37): the sweep's handshake first.
+        let keys: &[&str] = if legacy_key == key {
+            &[&key]
+        } else {
+            &[&key, &legacy_key]
+        };
+        match crate::gc::delete_unless_confirmed(&state.storage, keys, grace, delete).await {
+            Ok(Some(deleted)) => deleted,
+            Ok(None) => return refused(),
+            Err(e) => {
+                tracing::error!(error = %e, key = %key, name = %name, digest = %digest, "blob delete refused: its push confirmations cannot be read");
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
+        }
+    } else {
+        delete.await
+    };
+    match deleted {
         Ok(()) => {
             state.audit.log(AuditEntry::new(
                 "delete",

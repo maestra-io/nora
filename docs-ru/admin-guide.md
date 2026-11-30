@@ -178,7 +178,7 @@ audience = "nora"   # в задании: core.getIDToken('nora') / id_tokens: �
 | `NORA_NPM_METADATA_TTL` | TTL кэша метаданных (секунды) | `300` |
 | `NORA_PYPI_PROXY` | URL PyPI-реестра | `https://pypi.org/simple/` |
 | `NORA_MAVEN_PROXIES` | Список Maven-репозиториев через запятую | `https://repo1.maven.org/maven2` |
-| `NORA_DOCKER_PROXIES` | Docker-реестры (quick start), через запятую `url\|auth\|prefix\|ns1;ns2` — поля после `url` необязательны | `https://registry-1.docker.io` |
+| `NORA_DOCKER_PROXIES` | Docker-реестры (quick start), через запятую `url\|auth\|prefix\|ns1;ns2\|tokhost1;tokhost2` — поля после `url` необязательны, пятое — `token_hosts` | `https://registry-1.docker.io` |
 | `NORA_DOCKER_DEFAULT_ACTION` | Для имён, которые не направлены ни `prefix`, ни `namespaces`, ни хостом реестра: `allow` — цепочка upstreams без `namespaces` по порядку, `deny` — `403 DENIED` | `allow` |
 
 > **Рекомендация для production.** Для Docker-прокси с аутентификацией используйте `config.toml` вместо переменной окружения. Это позволяет хранить учётные данные отдельно (например, в Kubernetes Secret, смонтированном как файл) и упрощает ротацию токенов.

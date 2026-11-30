@@ -529,18 +529,31 @@ fn runnable_digests(manifest: &[u8], digest: &str) -> Vec<String> {
     match doc["manifests"].as_array() {
         Some(listed) => listed
             .iter()
-            // Only BuildKit's form of an attestation (unknown/unknown, which no runtime
-            // selects) is left out: any other entry must be among the tag's images.
-            .filter(|m| {
-                m["annotations"]["vnd.docker.reference.type"].as_str()
-                    != Some("attestation-manifest")
-                    || m["platform"]["os"].as_str() != Some("unknown")
-                    || m["platform"]["architecture"].as_str() != Some("unknown")
-            })
+            .filter(|m| !is_attestation(m))
             .filter_map(|m| m["digest"].as_str().map(str::to_owned))
             .collect(),
         None => vec![digest.to_owned()],
     }
+}
+
+/// The index entries [`runnable_digests`] leaves out. No tag record lists them, so a date a
+/// tag gave the index is not theirs (audit R34): they are dated by their own fetch.
+pub(super) fn attestation_digests(manifest: &[u8]) -> Vec<String> {
+    let doc: serde_json::Value = serde_json::from_slice(manifest).unwrap_or_default();
+    let listed = doc["manifests"].as_array().map_or(&[][..], Vec::as_slice);
+    listed
+        .iter()
+        .filter(|m| is_attestation(m))
+        .filter_map(|m| m["digest"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// Only BuildKit's form of an attestation (unknown/unknown, which no runtime selects): any
+/// other entry must be among the tag's images.
+fn is_attestation(m: &serde_json::Value) -> bool {
+    m["annotations"]["vnd.docker.reference.type"].as_str() == Some("attestation-manifest")
+        && m["platform"]["os"].as_str() == Some("unknown")
+        && m["platform"]["architecture"].as_str() == Some("unknown")
 }
 
 fn hub_api(base: &str) -> &str {
@@ -961,6 +974,8 @@ mod tests {
         .to_string();
         assert_eq!(runnable_digests(index.as_bytes(), D), [P1]);
         assert_eq!(runnable_digests(br#"{"config":{}}"#, D), [D]);
+        assert_eq!(attestation_digests(index.as_bytes()), [P2]);
+        assert!(attestation_digests(br#"{"config":{}}"#).is_empty());
     }
 
     /// An entry labelled as an attestation on a platform a runtime selects (or on none) is
@@ -976,6 +991,7 @@ mod tests {
         ]})
         .to_string();
         assert_eq!(runnable_digests(index.as_bytes(), D), [P1, P2]);
+        assert_eq!(attestation_digests(index.as_bytes()), [D]);
     }
 
     #[test]
