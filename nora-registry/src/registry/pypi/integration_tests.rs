@@ -3178,3 +3178,44 @@ async fn a_fill_writes_its_records_with_the_file_whatever_a_pin_read_answers() {
         "provenance"
     );
 }
+
+/// Audit A033: one file name, other bytes, uploaded through two processes over one bucket
+/// (the two pods of a rolling update) while both are in flight. The process lock does not
+/// reach the other process; the store's create-only write does: one 200, one 409, and the
+/// stored file keeps the bytes first stored.
+#[tokio::test]
+async fn one_file_uploaded_through_two_processes_keeps_the_first_bytes() {
+    use crate::registry::nuget::two_process_tests::{bucket, gated_process_with};
+    let bucket = bucket();
+    let file = "race2-1.0.tar.gz";
+    let (a, gate) = gated_process_with(&bucket, "put_from_path", file, |_| {});
+    let b = crate::test_helpers::create_test_context_with_storage_and_config(
+        crate::Storage::from_backend(std::sync::Arc::clone(&bucket)),
+        |_| {},
+    );
+    let fields = [("name", "race2"), ("version", "1.0")];
+    let (via_a, via_b) = (pypi_dist(file, b"through A"), pypi_dist(file, b"through B"));
+
+    let app_a = a.app.clone();
+    let upload_a =
+        tokio::spawn(async move { twine_upload(&app_a, &fields, file, &via_a).await.status() });
+    gate.wait_reached().await; // A found no file and wrote nothing yet
+    assert_eq!(
+        twine_upload(&b.app, &fields, file, &via_b).await.status(),
+        StatusCode::OK
+    );
+    gate.open();
+    assert_eq!(upload_a.await.unwrap(), StatusCode::CONFLICT);
+
+    let stored = b
+        .state
+        .storage
+        .get(&super::storage_key("race2", file))
+        .await
+        .unwrap();
+    assert_eq!(
+        &stored[..],
+        &via_b[..],
+        "an uploaded file changed its bytes"
+    );
+}

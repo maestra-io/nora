@@ -3613,4 +3613,4 @@ mod imported_memo_tests;
 /// processes, by the store's conditional writes (audit A033).
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
-mod two_process_tests;
+pub(crate) mod two_process_tests;

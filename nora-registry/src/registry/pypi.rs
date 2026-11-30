@@ -1577,7 +1577,14 @@ pub(crate) async fn store_file(
     // Check immutability (same filename = already exists). In a hosted project a file NORA holds
     // without a record is not one of its files — an upstream served it before the import — and
     // the upload replaces it.
-    if storage.stat(&file_key).await.is_some() {
+    let exists = || {
+        Err((
+            StatusCode::CONFLICT,
+            format!("File {filename} already exists"),
+        ))
+    };
+    let foreign = storage.stat(&file_key).await.is_some();
+    if foreign {
         let Some(records) = own_records(storage, project).await else {
             return Err((
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -1585,10 +1592,7 @@ pub(crate) async fn store_file(
             ));
         };
         if records.file(filename) != own::File::Foreign {
-            return Err((
-                StatusCode::CONFLICT,
-                format!("File {filename} already exists"),
-            ));
+            return exists();
         }
     }
 
@@ -1596,13 +1600,31 @@ pub(crate) async fn store_file(
     // could evict the only copy (C22).
     let _ = storage.delete(&proxied_marker_key(&file_key)).await;
 
-    // Store file
-    if let Err(e) = storage.put_from_path(&file_key, src, Some(sha256)).await {
-        tracing::error!(key = %file_key, error = %e, "pypi: failed to store upload");
-        return Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("failed to store {filename}"),
-        ));
+    // Store file. The lock above is this process's only: a new file is created only if
+    // absent in the store itself, so an upload through another process (the other pod of a
+    // rolling update) in the same window is a 409, never a replace (audit A033).
+    // ponytail: replacing a foreign file stays unconditional; two processes replacing the
+    // same one at once would need a compare-and-swap on its version.
+    let stored = if foreign {
+        storage
+            .put_from_path(&file_key, src, Some(sha256))
+            .await
+            .map(|()| true)
+    } else {
+        storage
+            .put_from_path_if_absent(&file_key, src, sha256)
+            .await
+    };
+    match stored {
+        Ok(true) => {}
+        Ok(false) => return exists(),
+        Err(e) => {
+            tracing::error!(key = %file_key, error = %e, "pypi: failed to store upload");
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to store {filename}"),
+            ));
+        }
     }
 
     // Store SHA-256 hash
