@@ -36,9 +36,10 @@ const LAST_USED_KEY: &str = ".nora-tokens/last_used.json";
 /// Ids of the `auth.token_storage` files already imported once, so a token revoked
 /// after the import is not brought back by the next boot.
 const IMPORTED_KEY: &str = ".nora-tokens/legacy_imported.json";
-/// `<REVOKED_PREFIX><16hex>`: an empty object a revoke writes before it deletes the record,
-/// never removed. `nora restore` writes no record that has one (backup.rs), so a revoked token
-/// stays revoked whatever the store held before; `--include-tokens` ignores them.
+/// `<REVOKED_PREFIX><16hex>`: an empty object a revoke writes before it deletes the record.
+/// `nora restore` writes no record that has one (backup.rs), so a revoked token stays revoked
+/// whatever the store held before. `--include-tokens` ignores them, and removes the mark of
+/// each record it writes back, so the next plain restore keeps that token (review R45).
 const REVOKED_PREFIX: &str = ".nora-tokens/revoked/";
 
 /// The revocation mark of the token whose record is `key`, if `key` is a record key.
@@ -56,6 +57,18 @@ async fn marked_revoked(storage: &Storage, key: &str) -> Result<bool, String> {
         Ok(_) => Ok(true),
         Err(StorageError::NotFound) => Ok(false),
         Err(e) => Err(format!("Failed to read {mark}: {e}")),
+    }
+}
+
+/// Remove the revocation mark of the token whose record is `key`: its record was restored
+/// on purpose (`nora restore --include-tokens`).
+pub async fn clear_revoked(storage: &Storage, key: &str) -> Result<(), String> {
+    let Some(mark) = revoked_key(key) else {
+        return Ok(());
+    };
+    match storage.delete(&mark).await {
+        Ok(()) | Err(StorageError::NotFound) => Ok(()),
+        Err(e) => Err(format!("Failed to clear {mark}: {e}")),
     }
 }
 
