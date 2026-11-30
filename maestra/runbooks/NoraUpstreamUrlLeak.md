@@ -81,7 +81,7 @@ Output shape: `<time> {"<registry>":<N>}` per window; `<pod> start=<time> restar
 
 ## Traps
 
-- One leaked response is enough to fire (`increase(...[15m]) > 0`, `for: 5m`, critical). Count and path decide
+- One leaked response is enough to fire (`increase(...[15m]) > 0`, `for: 5m`, high). Count and path decide
   severity, not the alert.
 - The detector matches the hostname anywhere in the body, not the path: one false-positive prefix fires on
   almost every metadata response of that registry.

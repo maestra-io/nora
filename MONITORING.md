@@ -152,12 +152,12 @@ The dashboard includes a `registry` template variable to filter by specific prot
 | `NoraStorageSlow` | p99 of `nora_storage_operation_duration_seconds{operation="stat"}` above 1.5s for 15m, while the store sees more than 0.5 stat/s: the object store itself is slow. Keeps firing 15m after it clears, so a dip of the rate guard does not split one episode | warning |
 | `NoraCircuitBreakerOpen` | `nora_circuit_breaker_state != 0` (open or half-open) for 15m: one upstream fails fast while the cache keeps serving | warning |
 | `NoraCacheLowHitRate` | hit share of `nora_cache_requests_total` below 50% for 15m, while cache lookups are above 0.5/s | warning |
-| `NoraUpstreamUrlLeak` | any `nora_response_upstream_url_leak_total` increase for 5m (NuGet catalog0 `@id`s are not counted) | critical |
+| `NoraUpstreamUrlLeak` | any `nora_response_upstream_url_leak_total` increase for 5m (NuGet catalog0 `@id`s are not counted) | high |
 | `NoraCacheWriteErrors` | any `nora_cache_write_errors_total` increase in 15m | warning |
 | `NoraSpoolFailures` | any `nora_spool_failures_total` increase in 15m | warning |
 | `NoraStorageWriteErrors` | `nora_storage_operations_total{operation=~"put\|copy",status="error"}` increasing for 5m | warning |
-| `NoraStorageUnreachable` | `nora_storage_reachable == 0` for 2m (readiness failing) | critical |
-| `NoraIntegrityFailure` | any `get` with `status=~"integrity_fail\|verify_error"` | critical |
+| `NoraStorageUnreachable` | `nora_storage_reachable == 0` for 2m (readiness failing) | high |
+| `NoraIntegrityFailure` | any `get` with `status=~"integrity_fail\|verify_error"` | high |
 | `NoraGcDockerMarkFailed` | any `nora_gc_docker_mark_failures_total` increase in 1d: GC kept Docker objects it could not prove unused (a manifest that is not a JSON object keeps its repository; a listing or read error keeps all) | warning |
 | `NoraTaskPanic` | any `nora_task_panics_total` increase in 15m (a background task panicked and was restarted) | warning |
 | `NoraQuarantineExceptionUsed` | any `nora_docker_quarantine_exception_used_total` increase in 15m, by listed `digest` and `reason` (the summary shows the reason, which names the image): a break-glass entry of `[docker] quarantine_exceptions` admitted a held image (Maestra fork) | warning |

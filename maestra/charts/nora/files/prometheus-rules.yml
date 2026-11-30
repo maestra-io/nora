@@ -69,7 +69,7 @@ groups:
         expr: sum by (registry) (increase(nora_response_upstream_url_leak_total[15m])) > 0
         for: 5m
         labels:
-          severity: critical
+          severity: high
         annotations:
           summary: "Upstream URL leak detected in NORA {{ $labels.registry }} responses"
           runbook_url: "https://github.com/maestra-io/nora/blob/maestra/main/maestra/runbooks/NoraUpstreamUrlLeak.md"
@@ -117,7 +117,7 @@ groups:
         expr: nora_storage_reachable == 0
         for: 2m
         labels:
-          severity: critical
+          severity: high
         annotations:
           summary: "NORA storage backend unreachable (readiness failing)"
 
@@ -199,7 +199,7 @@ groups:
         expr: increase(nora_storage_operations_total{operation="get",status=~"integrity_fail|verify_error"}[5m]) > 0
         for: 0m
         labels:
-          severity: critical
+          severity: high
         annotations:
           summary: "NORA is refusing to serve an artifact (hash-pin integrity failure)"
           description: >-
