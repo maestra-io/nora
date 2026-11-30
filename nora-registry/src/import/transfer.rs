@@ -317,7 +317,7 @@ pub async fn transfer_artifact(
     if commit_lock.is_some() {
         // A server's gc may have checked the cached copy and be about to delete what was just
         // committed: the next run imports it again, after the eviction.
-        if crate::gc::eviction_pending(storage, key).await {
+        if crate::gc::evicted_under_import(storage, key).await {
             return Outcome::Failed {
                 reason: format!(
                     "{}: a gc pass is evicting {key}; the next run imports it again",

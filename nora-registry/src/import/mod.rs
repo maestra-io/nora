@@ -2571,6 +2571,31 @@ mod integration_tests {
         assert_eq!(storage.get(key).await.unwrap(), own);
     }
 
+    /// An eviction that deleted the committed tarball and dropped its intent before the import
+    /// looked for one is seen by the key being gone: the artifact fails, not reported imported.
+    #[tokio::test]
+    async fn an_import_whose_tarball_an_eviction_deleted_before_its_look_fails() {
+        let (storage, outage) = crate::test_helpers::outage_storage();
+        let key = "npm/corp-lib/tarballs/corp-lib-1.0.0.tgz";
+        outage.park_next_stat_of(crate::gc::GC_DELETING_PREFIX);
+        let own = npm_tgz(&json!({ "name": "corp-lib", "version": "1.0.0" }));
+        let state = tempfile::tempdir().unwrap();
+        let import = tokio::spawn({
+            let storage = storage.clone();
+            let entry = vec![("corp-lib/-/corp-lib-1.0.0.tgz".into(), own)];
+            let state = state.path().to_path_buf();
+            async move { import_npm(&storage, entry, &state).await }
+        });
+        while !outage.stat_parked() {
+            tokio::task::yield_now().await;
+        }
+        // The whole eviction ran between the commit and the import's look.
+        storage.delete(key).await.unwrap();
+        outage.unpark_stat();
+        let res = import.await.unwrap();
+        assert_eq!((res.imported, res.failed), (0, 1), "{res:?}");
+    }
+
     /// A032: an import over a proxy-cached PyPI file drops its provenance marker, so the imported
     /// file is the project's own and gc never evicts it as cache.
     #[tokio::test]

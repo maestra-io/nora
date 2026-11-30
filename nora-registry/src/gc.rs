@@ -1957,6 +1957,13 @@ pub(crate) async fn eviction_pending(storage: &Storage, key: &str) -> bool {
         .is_some_and(|m| now_unix_secs().saturating_sub(m.modified) < GC_INTENT_TTL_SECS)
 }
 
+/// Whether `key`, just committed by `nora import`, is under or past a sweep's eviction: its
+/// intent is fresh, or the key is gone already (a pass that deleted it and dropped its intent
+/// before the import looked).
+pub(crate) async fn evicted_under_import(storage: &Storage, key: &str) -> bool {
+    eviction_pending(storage, key).await || storage.stat(key).await.is_none()
+}
+
 /// Evict `proxy_files` (key, size, mtime) oldest-first until their total is within
 /// `max_bytes`. `what` names the cache in the log line.
 async fn evict_oldest(
