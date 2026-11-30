@@ -422,3 +422,247 @@ async fn a_publish_stores_no_document_or_packument_over_its_limit() {
         StatusCode::OK
     );
 }
+
+/// Review R29: `npm deprecate` keeps both A092 bounds. A message under the document limit is
+/// refused when the version document it lands in would pass `npm.max_document_kb`, and a
+/// deprecate whose messages would grow the packument past `npm.max_packument_mb` is refused
+/// with every version document put back. Clearing the messages is always let through.
+#[tokio::test]
+async fn a_deprecate_stores_no_document_or_packument_over_its_limit() {
+    const KIB: usize = 1024;
+    let ctx = limited(64, 1);
+    let versions: Vec<String> = (0..20).map(|i| format!("1.0.{i}")).collect();
+    for version in &versions {
+        assert_eq!(
+            publish_sized(&ctx, "dep", version, 40 * KIB, 0).await,
+            StatusCode::CREATED,
+            "{version}"
+        );
+    }
+    let before = stored(&ctx, "dep").await;
+    let deprecate_all = |len: usize| {
+        let versions: serde_json::Map<String, serde_json::Value> = versions
+            .iter()
+            .map(|v| {
+                let message = if len == 0 {
+                    String::new()
+                } else {
+                    "d".repeat(len)
+                };
+                (v.clone(), serde_json::json!({ "deprecated": message }))
+            })
+            .collect();
+        let body = serde_json::to_vec(&serde_json::json!({ "name": "dep", "versions": versions }))
+            .unwrap();
+        let app = ctx.app.clone();
+        async move {
+            send(&app, Method::PUT, "/npm/dep", Body::from(body))
+                .await
+                .status()
+        }
+    };
+
+    // (a) A 30 KiB message is under the limit, the 70 KiB version document is not.
+    assert_eq!(
+        deprecate(&ctx, "dep", "1.0.0", 30 * KIB).await,
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+    assert_eq!(stored(&ctx, "dep").await, before);
+
+    // (b) 20 KiB on each of 20 versions: every document is under 64 KiB, the packument
+    // would be past 1 MiB.
+    assert_eq!(deprecate_all(20 * KIB).await, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(stored(&ctx, "dep").await, before);
+
+    // (c) The same message on one version fits, and clearing it is let through.
+    assert_eq!(
+        deprecate(&ctx, "dep", "1.0.0", 20 * KIB).await,
+        StatusCode::OK
+    );
+    assert_ne!(stored(&ctx, "dep").await, before);
+    assert_eq!(deprecate_all(0).await, StatusCode::OK);
+    let resp = send(&ctx.app, Method::GET, "/npm/dep", "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let doc: serde_json::Value =
+        serde_json::from_slice(&crate::test_helpers::body_bytes(resp).await).unwrap();
+    assert!(
+        doc["versions"]["1.0.0"].get("deprecated").is_none(),
+        "{}",
+        doc["versions"]["1.0.0"]
+    );
+}
+
+/// Review R29: a deprecate that fails on storage puts every version document back, so a
+/// retry starts from what was committed and its packument bound sees the whole growth.
+#[tokio::test]
+async fn a_failed_deprecate_puts_its_version_documents_back() {
+    let (storage, ops) = crate::test_helpers::op_counting_storage();
+    let ctx = crate::test_helpers::create_test_context_with_storage(storage);
+    for version in ["1.0.0", "1.0.1"] {
+        assert_eq!(
+            publish_sized(&ctx, "dep", version, 0, 0).await,
+            StatusCode::CREATED
+        );
+    }
+    let before = stored(&ctx, "dep").await;
+    let deprecate_both = || {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "name": "dep",
+            "versions": {
+                "1.0.0": { "deprecated": "use 2" },
+                "1.0.1": { "deprecated": "use 2" },
+            },
+        }))
+        .unwrap();
+        send(&ctx.app, Method::PUT, "/npm/dep", Body::from(body))
+    };
+    // A failed version document put, then a failed packument put.
+    for failing in ["1.0.1.json", "metadata.json"] {
+        ops.fail_puts_ending(Some(failing));
+        assert_eq!(
+            deprecate_both().await.status(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{failing}"
+        );
+        assert_eq!(stored(&ctx, "dep").await, before, "{failing}");
+    }
+    ops.fail_puts_ending(None);
+    assert_eq!(deprecate_both().await.status(), StatusCode::OK);
+    let resp = send(&ctx.app, Method::GET, "/npm/dep", "").await;
+    let doc: serde_json::Value =
+        serde_json::from_slice(&crate::test_helpers::body_bytes(resp).await).unwrap();
+    for version in ["1.0.0", "1.0.1"] {
+        assert_eq!(doc["versions"][version]["deprecated"], "use 2", "{doc}");
+    }
+}
+
+/// Review R29: under a lowered `npm.max_document_kb`, a deprecate that shortens the message of
+/// an oversized version document goes through, also when the message alone is over the limit;
+/// one that lengthens it is still refused.
+#[tokio::test]
+async fn a_deprecate_may_shrink_a_document_over_a_lowered_limit() {
+    const KIB: usize = 1024;
+    let (storage, _) = crate::test_helpers::op_counting_storage();
+    let at = |document_kb: u64| {
+        crate::test_helpers::create_test_context_with_storage_and_config(
+            storage.clone(),
+            move |cfg| cfg.npm.max_document_kb = document_kb,
+        )
+    };
+    let wide = at(128);
+    assert_eq!(
+        publish_sized(&wide, "dep", "1.0.0", 10 * KIB, 0).await,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        deprecate(&wide, "dep", "1.0.0", 90 * KIB).await,
+        StatusCode::OK
+    );
+    let narrow = at(64);
+    assert_eq!(
+        deprecate(&narrow, "dep", "1.0.0", 91 * KIB).await,
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+    assert_eq!(
+        deprecate(&narrow, "dep", "1.0.0", 70 * KIB).await,
+        StatusCode::OK
+    );
+}
+
+/// Review R29: a version document another writer changes while a deprecate runs is neither
+/// overwritten nor rolled back by it: the deprecate answers 409 and leaves that write.
+#[tokio::test]
+async fn a_deprecate_never_overwrites_a_concurrent_write() {
+    let (storage, ops) = crate::test_helpers::op_counting_storage();
+    let ctx = crate::test_helpers::create_test_context_with_storage(storage);
+    for version in ["1.0.0", "1.0.1"] {
+        assert_eq!(
+            publish_sized(&ctx, "dep", version, 0, 0).await,
+            StatusCode::CREATED
+        );
+    }
+    let body = serde_json::to_vec(&serde_json::json!({
+        "name": "dep",
+        "versions": {
+            "1.0.0": { "deprecated": "use 2" },
+            "1.0.1": { "deprecated": "use 2" },
+        },
+    }))
+    .unwrap();
+    let (first, second) = ("npm/dep/versions/1.0.0.json", "npm/dep/versions/1.0.1.json");
+    // The deprecate has written 1.0.0 and waits to write 1.0.1 when the other writer stores
+    // both documents.
+    ops.hold_next_put(second);
+    let app = ctx.app.clone();
+    let answer = tokio::spawn(async move {
+        send(&app, Method::PUT, "/npm/dep", Body::from(body))
+            .await
+            .status()
+    });
+    ops.put_parked().await;
+    let theirs = br#"{"name":"dep","version":"1.0.0","dist":{},"deprecated":"theirs"}"#;
+    for key in [first, second] {
+        ctx.state.storage.put(key, theirs).await.unwrap();
+    }
+    ops.release_put();
+    assert_eq!(answer.await.unwrap(), StatusCode::CONFLICT);
+    for key in [first, second] {
+        assert_eq!(
+            &ctx.state.storage.get(key).await.unwrap()[..],
+            theirs,
+            "{key}"
+        );
+    }
+}
+
+/// Review R29: a packument over a lowered `npm.max_packument_mb` is stored again only by a
+/// deprecate that shrinks it. One that changes nothing (a retry of a deprecate whose rollback
+/// could not complete) is refused.
+#[tokio::test]
+async fn a_deprecate_over_the_packument_limit_must_shrink_it() {
+    const KIB: usize = 1024;
+    let (storage, _) = crate::test_helpers::op_counting_storage();
+    let at = |packument_mb: u64| {
+        crate::test_helpers::create_test_context_with_storage_and_config(
+            storage.clone(),
+            move |cfg| {
+                cfg.npm.max_document_kb = 64;
+                cfg.npm.max_packument_mb = packument_mb;
+            },
+        )
+    };
+    let versions: Vec<String> = (0..20).map(|i| format!("1.0.{i}")).collect();
+    let wide = at(2);
+    for version in &versions {
+        assert_eq!(
+            publish_sized(&wide, "dep", version, 40 * KIB, 0).await,
+            StatusCode::CREATED
+        );
+    }
+    let deprecate_all = |ctx: &TestContext, len: usize| {
+        let messages: serde_json::Map<String, serde_json::Value> = versions
+            .iter()
+            .map(|v| {
+                (
+                    v.clone(),
+                    serde_json::json!({ "deprecated": "d".repeat(len) }),
+                )
+            })
+            .collect();
+        let body = serde_json::to_vec(&serde_json::json!({ "name": "dep", "versions": messages }))
+            .unwrap();
+        let app = ctx.app.clone();
+        async move {
+            send(&app, Method::PUT, "/npm/dep", Body::from(body))
+                .await
+                .status()
+        }
+    };
+    assert_eq!(deprecate_all(&wide, 20 * KIB).await, StatusCode::OK);
+    let narrow = at(1);
+    assert_eq!(
+        deprecate_all(&narrow, 20 * KIB).await,
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+    assert_eq!(deprecate_all(&narrow, 10 * KIB).await, StatusCode::OK);
+}

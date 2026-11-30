@@ -3394,7 +3394,7 @@ async fn handle_publish(
         import_embedded: state.config.npm.import_embedded.contains(&package_name),
         internal: is_internal(&state, &package_name),
         max_document: max_document(&state),
-        max_packument: kib_limit(state.config.npm.max_packument_mb.saturating_mul(1024)),
+        max_packument: max_packument(&state),
     };
     if let Err(e) = publish_versions(
         &state.storage,
@@ -3431,13 +3431,17 @@ async fn handle_publish(
 /// A091: a name an upstream serves belongs to the upstream until it is published here. The
 /// first publish of such a name passes only when it is in `curation.internal_namespaces`;
 /// otherwise it is a 403 (with `curation.mode = "audit"`, a WARN only), and a 503 when the
-/// published versions cannot be listed. A name no upstream serves is anyone's to publish.
+/// published versions cannot be listed. A name no upstream serves is anyone's to publish, and
+/// so is one the operator lists in `npm.import_embedded` (a package published here before).
 async fn claim_publish(
     state: &AppState,
     user: &Option<Extension<AuthenticatedUser>>,
     name: &str,
 ) -> Result<(), Response> {
-    if state.config.npm.route(name).is_none() || is_internal(state, name) {
+    if state.config.npm.route(name).is_none()
+        || is_internal(state, name)
+        || state.config.npm.import_embedded.iter().any(|n| n == name)
+    {
         return Ok(());
     }
     match published_state(&state.storage, name).await {
@@ -3496,6 +3500,27 @@ fn kib_limit(kib: u64) -> usize {
 /// `npm.max_document_kb` in bytes.
 fn max_document(state: &AppState) -> usize {
     kib_limit(state.config.npm.max_document_kb)
+}
+
+/// `npm.max_packument_mb` in bytes.
+fn max_packument(state: &AppState) -> usize {
+    kib_limit(state.config.npm.max_packument_mb.saturating_mul(1024))
+}
+
+/// A092: the 413 for a packument over `max_packument` bytes.
+fn packument_too_large(
+    package_name: &str,
+    size: usize,
+    max_packument: usize,
+) -> (StatusCode, String) {
+    tracing::warn!(package = %package_name, bytes = size, "npm publish refused: packument over npm.max_packument_mb");
+    (
+        StatusCode::PAYLOAD_TOO_LARGE,
+        format!(
+            "the packument of {package_name} would be {size} bytes, over the {} MiB limit (npm.max_packument_mb, NORA_NPM_MAX_PACKUMENT_MB)",
+            max_packument / (1024 * 1024)
+        ),
+    )
 }
 
 /// A092: refuse a document a publish would store when it is over `max_document` bytes.
@@ -3921,14 +3946,10 @@ async fn write_publish(
         }
     };
     if policy.max_packument > 0 && bytes.len() > policy.max_packument {
-        tracing::warn!(package = %package_name, bytes = bytes.len(), "npm publish refused: packument over npm.max_packument_mb");
-        return Err((
-            StatusCode::PAYLOAD_TOO_LARGE,
-            format!(
-                "the packument of {package_name} would be {} bytes, over the {} MiB limit (npm.max_packument_mb, NORA_NPM_MAX_PACKUMENT_MB)",
-                bytes.len(),
-                policy.max_packument / (1024 * 1024)
-            ),
+        return Err(packument_too_large(
+            package_name,
+            bytes.len(),
+            policy.max_packument,
         ));
     }
     if let Err(e) = store_assembled_packument(storage, package_name, &bytes).await {
@@ -4248,23 +4269,17 @@ async fn deprecate_versions(
     let Some(versions) = payload.get("versions").and_then(|v| v.as_object()) else {
         return (StatusCode::BAD_REQUEST, "Missing versions").into_response();
     };
-    // A092: the message lands in a stored version document.
-    for (ver, data) in versions {
-        if let Some(message) = data.get("deprecated") {
-            let what = format!("the deprecation message of {ver}");
-            if let Err(refused) = check_document_size(&what, message, max_document(state)) {
-                return refused.into_response();
-            }
-        }
-    }
     let lock = state.publish_lock(&published_packument_key(name));
     let _guard = lock.lock().await;
+    // Each rewritten version document: (key, stored bytes, its version, new bytes). Nothing
+    // is written until every one is within `max_document`.
+    let mut rewrites = Vec::new();
     for (ver, data) in versions {
         let key = format!("npm/{name}/versions/{ver}.json");
-        let Ok(stored) = state.storage.get(&key).await else {
+        let Ok((old, version)) = state.storage.get_versioned(&key).await else {
             continue;
         };
-        let Ok(mut stored) = serde_json::from_slice::<serde_json::Value>(&stored) else {
+        let Ok(mut stored) = serde_json::from_slice::<serde_json::Value>(&old) else {
             continue;
         };
         let wanted = data
@@ -4289,11 +4304,70 @@ async fn deprecate_versions(
         let Ok(bytes) = serde_json::to_vec(&stored) else {
             continue;
         };
-        if state.storage.put(&key, &bytes).await.is_err() {
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        // A092: the version document the message lands in stays within the bound; one that
+        // does not grow is let through (the way back under a lowered limit).
+        if bytes.len() > old.len() {
+            if let Err(refused) =
+                check_document_size(&format!("version {ver}"), &stored, max_document(state))
+            {
+                return refused.into_response();
+            }
+        }
+        rewrites.push((key, old, version, Bytes::from(bytes)));
+    }
+    // Every write is a compare-and-swap against the version read above, so a write of
+    // another replica in between is never overwritten: the deprecate answers 409 instead.
+    let mut written = 0;
+    for (key, _, version, bytes) in &rewrites {
+        match state
+            .storage
+            .put_if_version(key, bytes.clone(), Some(version))
+            .await
+        {
+            Ok(true) => written += 1,
+            Ok(false) => {
+                restore_deprecated(state, &rewrites[..written]).await;
+                return (
+                    StatusCode::CONFLICT,
+                    format!("{key} changed during the deprecate, retry"),
+                )
+                    .into_response();
+            }
+            Err(_) => {
+                // A failed put may still have stored its bytes (a backend that errs after
+                // publishing): put that one back too, if it holds them.
+                restore_deprecated(state, &rewrites[..=written]).await;
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
         }
     }
-    if regenerate_packument(&state.storage, name).await.is_err() {
+    let packument = match assemble_packument(&state.storage, name).await {
+        Ok(bytes) => bytes,
+        Err(unassembled) => {
+            tracing::error!(registry = "npm", package = %name, reason = %unassembled, "packument not regenerated");
+            restore_deprecated(state, &rewrites).await;
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+    // A092: a packument past `max_packument` is stored only by a deprecate that shrinks it
+    // (the way back under). One that grows any document, or changes none (a retry after a
+    // rollback that could not complete), is refused and its documents put back.
+    let shrinks = rewrites
+        .iter()
+        .all(|(_, old, _, new)| new.len() <= old.len())
+        && rewrites
+            .iter()
+            .any(|(_, old, _, new)| new.len() < old.len());
+    let limit = max_packument(state);
+    if !shrinks && limit > 0 && packument.len() > limit {
+        restore_deprecated(state, &rewrites).await;
+        return packument_too_large(name, packument.len(), limit).into_response();
+    }
+    if store_assembled_packument(&state.storage, name, &packument)
+        .await
+        .is_err()
+    {
+        restore_deprecated(state, &rewrites).await;
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
     let actor = crate::auth::audit_actor(user);
@@ -4301,6 +4375,34 @@ async fn deprecate_versions(
         .audit
         .log(AuditEntry::new("deprecate", actor, name, "npm", ""));
     axum::Json(serde_json::json!({})).into_response()
+}
+
+/// Put back the version documents of a deprecate that does not commit, so a retry does not
+/// start from a half-applied one. Best effort: a document is put back only while it still
+/// holds what the deprecate wrote (a later write of another replica stays), and a put that
+/// fails is logged, so a failed request can leave some of its changes.
+async fn restore_deprecated(state: &AppState, written: &[(String, Bytes, String, Bytes)]) {
+    for (key, old, _, new) in written {
+        let restored = match state.storage.get_versioned(key).await {
+            Ok((current, version)) if current == *new => {
+                state
+                    .storage
+                    .put_if_version(key, old.clone(), Some(&version))
+                    .await
+            }
+            Ok(_) => Ok(false),
+            Err(e) => Err(e),
+        };
+        match restored {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::warn!(key = %key, "npm deprecate: a version document changed since, left as is")
+            }
+            Err(e) => {
+                tracing::error!(key = %key, error = %e, "npm deprecate: failed to restore a version document")
+            }
+        }
+    }
 }
 
 // ============================================================================

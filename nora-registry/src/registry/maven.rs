@@ -1279,19 +1279,15 @@ async fn upload(
     if enforce_namespace_scope(&authority, RegistryType::Maven, &maven_namespace).is_err() {
         return StatusCode::FORBIDDEN.into_response();
     }
+    // A path hosted only as a SNAPSHOT version's own metadata (review R38) is admitted once
+    // its document says it is that.
+    let mut snapshot_owner = None;
     if !upload_allowed(&state, &kind) {
-        let enforce = state.config.maven.hosted_groups_enforcement
-            == crate::config::HostedGroupsEnforcement::Enforce;
-        crate::metrics::MAVEN_UNHOSTED_UPLOADS_TOTAL
-            .with_label_values(&[if enforce { "refused" } else { "warned" }])
-            .inc();
-        tracing::warn!(
-            path = %path,
-            enforce,
-            "[SECURITY] Maven upload outside curation.internal_namespaces and maven.hosted_groups"
-        );
-        if enforce {
-            return (StatusCode::FORBIDDEN, "group not hosted here").into_response();
+        snapshot_owner = hosted_snapshot_owner(&state, &kind);
+        if snapshot_owner.is_none() {
+            if let Some(refused) = unhosted_upload(&state, &path) {
+                return refused;
+            }
         }
     }
     // The body is read only for a caller the coordinate in the URL lets in (A072).
@@ -1301,6 +1297,19 @@ async fn upload(
     };
 
     let key = storage_key(&path);
+    if let Some((group, artifact, version)) = &snapshot_owner {
+        let document = match metadata_document_key(&key) {
+            Some(metadata_key) => state.storage.get(metadata_key).await.ok(),
+            None => Some(body.clone()),
+        };
+        let of_owner =
+            document.is_some_and(|doc| is_version_metadata_of(&doc, group, artifact, version));
+        if !of_owner {
+            if let Some(refused) = unhosted_upload(&state, &path) {
+                return refused;
+            }
+        }
+    }
 
     let artifact_name = path
         .split('/')
@@ -1519,12 +1528,20 @@ fn upload_allowed(state: &AppState, kind: &MavenPathKind) -> bool {
             group_path,
             artifact_id,
             ..
-        } => vec![
-            maven_name(group_path, artifact_id),
-            format!("{}.{artifact_id}", group_path.replace('/', ".")),
-        ],
+        } => {
+            vec![
+                maven_name(group_path, artifact_id),
+                format!("{}.{artifact_id}", group_path.replace('/', ".")),
+            ]
+        }
         MavenPathKind::Opaque => return false,
     };
+    hosted(state, &names)
+}
+
+/// Whether one of `names` is under `curation.internal_namespaces` or `maven.hosted_groups`.
+fn hosted(state: &AppState, names: &[String]) -> bool {
+    let maven = &state.config.maven;
     let engine = &state.curation().curation_engine;
     names.iter().any(|name| {
         crate::curation::is_internal_namespace(engine, crate::curation::RegistryType::Maven, name)
@@ -1533,6 +1550,88 @@ fn upload_allowed(state: &AppState, kind: &MavenPathKind) -> bool {
                 .iter()
                 .any(|pattern| crate::curation::glob_match(pattern, name))
     })
+}
+
+/// Counts and logs an upload outside `curation.internal_namespaces` and `maven.hosted_groups`
+/// (A017); under `enforce`, the 403 that refuses it.
+fn unhosted_upload(state: &AppState, path: &str) -> Option<Response> {
+    let enforce = state.config.maven.hosted_groups_enforcement
+        == crate::config::HostedGroupsEnforcement::Enforce;
+    crate::metrics::MAVEN_UNHOSTED_UPLOADS_TOTAL
+        .with_label_values(&[if enforce { "refused" } else { "warned" }])
+        .inc();
+    tracing::warn!(
+        path = %path,
+        enforce,
+        "[SECURITY] Maven upload outside curation.internal_namespaces and maven.hosted_groups"
+    );
+    enforce.then(|| (StatusCode::FORBIDDEN, "group not hosted here").into_response())
+}
+
+/// For `g/a/1.0-SNAPSHOT/maven-metadata.xml` (and its checksums) whose artifact `g:a` is
+/// hosted: `(g, a, 1.0-SNAPSHOT)`, dotted group. The path alone cannot tell it from the
+/// artifact metadata of an artifact ID ending in `-SNAPSHOT`, so the upload is admitted only
+/// once the metadata document names that version ([`is_version_metadata_of`]).
+fn hosted_snapshot_owner(
+    state: &AppState,
+    kind: &MavenPathKind,
+) -> Option<(String, String, String)> {
+    let MavenPathKind::ArtifactMeta {
+        group_path,
+        artifact_id,
+        ..
+    } = kind
+    else {
+        return None;
+    };
+    let (group, artifact) = group_path.rsplit_once('/')?;
+    (is_snapshot(artifact_id) && hosted(state, &[maven_name(group, artifact)])).then(|| {
+        (
+            group.replace('/', "."),
+            artifact.to_string(),
+            artifact_id.clone(),
+        )
+    })
+}
+
+/// Whether `data` is the version-level `maven-metadata.xml` of `group:artifact:version`.
+fn is_version_metadata_of(data: &[u8], group: &str, artifact: &str, version: &str) -> bool {
+    const FIELDS: [&str; 3] = ["groupId", "artifactId", "version"];
+    let mut reader = Reader::from_reader(data);
+    reader.config_mut().trim_text(true);
+    let (mut depth, mut field) = (0, None);
+    let mut found: [Option<String>; 3] = Default::default();
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(element)) => {
+                depth += 1;
+                field = (depth == 2)
+                    .then(|| {
+                        FIELDS
+                            .iter()
+                            .position(|f| element.local_name().as_ref() == f.as_bytes())
+                    })
+                    .flatten();
+            }
+            Ok(Event::Text(text)) => {
+                if let (Some(i), Ok(text)) = (field, text.decode()) {
+                    found[i] = Some(text.into_owned());
+                }
+            }
+            Ok(Event::End(_)) => {
+                depth -= 1;
+                field = None;
+            }
+            Ok(Event::Eof) => break,
+            Err(_) => return false,
+            _ => {}
+        }
+    }
+    classify_metadata_level(data) == Some(MavenMetadataLevel::Version)
+        && found
+            .iter()
+            .map(Option::as_deref)
+            .eq([Some(group), Some(artifact), Some(version)])
 }
 
 /// `group:artifact`, the name curation and `hosted_groups` match.
