@@ -95,7 +95,9 @@ first time dates everything it lists as 0 ("before NORA"), except a file another
 already dates, so switching the hold on, or a build asking for a new suite, never hides a
 whole distribution and never releases a version another suite still holds. A version that appeared
 upstream while nobody asked NORA for that suite is dated by NORA's next look: it is held
-longer, never shorter. One pool file listed by several suites (Ubuntu's `jammy-updates`
+longer, never shorter. Its own download checks the built suites for a refresh (step 4),
+which looks at the upstream only once a suite's `metadata_ttl` has passed; a file still
+undated after that is judged by `unknown_date`. One pool file listed by several suites (Ubuntu's `jammy-updates`
 and `jammy-security` share a kernel `.deb`, often days apart) is as old as its first
 sighting in any of them: a build dates its young files from every other ledger of the
 repository (other suites, components and architectures: an `_all.deb` is in every arch
@@ -128,10 +130,30 @@ serves is dropped.
    `Acquire-By-Hash: yes`. Translations, Contents and other index files are not served.
    It is signed as `InRelease` and `Release.gpg`. A suite is rebuilt when the upstream
    `InRelease` changes or an age-held version matures.
-4. A `.deb` of a held version is refused (403, curation `enforce`; logged in `audit`),
-   unless a published suite serves that file: apt found it in that suite's index. The
-   allow list (`[curation.deb] allow`) releases a version early. Packages pass the digest
-   quarantine like any proxied file.
+4. A `.deb` download is judged by the file's date, looked up in two passes (a pool can
+   be served through an entry other than the one whose suites list it, such as a
+   `debian-archive-security` beside `debian-security`):
+   1. The requesting repository: its own hold refuses the file (403, curation `enforce`;
+      logged in `audit`) and its own ledger date passes it, whatever other entries hold:
+      a file it dates is in its index or matured there.
+   2. Every other `[deb.proxies]` repository: a hold of one with the same upstream URL
+      refuses the file, else a ledger date of one with the same upstream URL passes it. A
+      hold of a repository on another upstream refuses the file while it is younger than
+      `min_release_age`; past that it dates nothing, since another upstream may serve
+      other bytes under the same pool path.
+
+   A `.deb` of a configured architecture or `_all` that neither pass dates (a version
+   published after NORA's last look at its suite, or a suite NORA never built) first
+   checks every suite NORA has built for a refresh (each under `metadata_ttl`, at once,
+   waiting at most 10 s on one with a previous build), runs both passes again, then is
+   judged by `[curation.deb] unknown_date`: `log` (the default) serves it and logs
+   `[AUDIT] deb: undated pool file` with the repo and path plus
+   `nora_curation_unknown_release_date_total{registry="deb"}`; `hold` refuses it as
+   released now. `.udeb` and other architectures are not judged. The version is read off
+   the file name, which has no epoch: curation compares Debian versions without it, so a
+   rule or `allow` entry for `1:2.0-1` covers `2.0-1`. The allow list
+   (`[curation.deb] allow`) releases a version early, and the bypass token passes a
+   download. Packages pass the digest quarantine like any proxied file.
 5. A version the curation chain refuses by rule in `enforce` (`internal_namespaces`, the
    blocklist, the allowlist) is held whatever its age or `allow` exemption: left out of
    `Packages`, never a stand-in, its `.deb` refused with the rule. Such a hold never
