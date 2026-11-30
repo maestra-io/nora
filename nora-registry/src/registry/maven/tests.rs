@@ -76,6 +76,7 @@ mod central_date {
             .with_writer(move || writer.clone())
             .with_ansi(false)
             .finish();
+        crate::test_helpers::share_callsite_interest();
         let _guard = tracing::subscriber::set_default(subscriber);
         let ctx = crate::test_helpers::create_test_context_with_config(|_| {});
         let started = std::time::Instant::now();
