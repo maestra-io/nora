@@ -155,6 +155,9 @@ pub struct CurationEngine {
     /// line, so a metadata request per CI job does not repeat it (R2-28).
     audit_hidden_logged:
         parking_lot::Mutex<std::collections::HashMap<(RegistryType, String, String), u64>>,
+    /// What was built under this engine's rules (a filtered apt suite): a reload or a
+    /// restart installs a new engine, which builds each anew (review R47).
+    built: parking_lot::Mutex<std::collections::HashSet<String>>,
 }
 
 /// One audit "would be hidden from metadata" line per version per this many seconds.
@@ -170,6 +173,7 @@ impl CurationEngine {
             namespace_filter: None,
             metrics: CurationMetrics::new(),
             audit_hidden_logged: Default::default(),
+            built: Default::default(),
         }
     }
 
@@ -347,6 +351,16 @@ impl CurationEngine {
         }
         logged.insert(key, now);
         true
+    }
+
+    /// Whether `key` was built under this engine's rules.
+    pub fn built(&self, key: &str) -> bool {
+        self.built.lock().contains(key)
+    }
+
+    /// Record that `key` was built under this engine's rules.
+    pub fn note_built(&self, key: &str) {
+        self.built.lock().insert(key.to_string());
     }
 
     /// Set the namespace isolation filter (always active, even in Off mode).
@@ -1754,6 +1768,12 @@ impl BlocklistFilter {
     /// Number of rules loaded.
     pub fn rule_count(&self) -> usize {
         self.rules.len()
+    }
+
+    /// Whether a rule names `registry` or every registry (`*`).
+    pub fn names_registry(&self, registry: RegistryType) -> bool {
+        let name = registry.to_string();
+        (self.rules.iter()).any(|r| r.registry == "*" || r.registry == name)
     }
 
     /// Does this rule cover the request, given a name that already matched?

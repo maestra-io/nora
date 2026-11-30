@@ -141,7 +141,9 @@ its dates.
    upstream checksums, and lists only its own `Packages` / `Packages.gz` with
    `Acquire-By-Hash: yes`. Translations, Contents and other index files are not served.
    It is signed as `InRelease` and `Release.gpg`. A suite is rebuilt when the upstream
-   `InRelease` changes or an age-held version matures.
+   `InRelease` changes, an age-held version matures, or on its first refresh after a
+   curation reload or a restart (rules can change with no new upstream generation; the
+   stored upstream indexes are reused).
 4. A `.deb` download is judged by the file's date, looked up in two passes (a pool can
    be served through an entry other than the one whose suites list it, such as a
    `debian-archive-security` beside `debian-security`):
@@ -161,8 +163,11 @@ its dates.
    judged by `[curation.deb] unknown_date`: `log` (the default) serves it and logs
    `[AUDIT] deb: undated pool file` with the repo and path plus
    `nora_curation_unknown_release_date_total{registry="deb"}`; `hold` refuses it as
-   released now. `.udeb` and other architectures are not judged. The version is read off
-   the file name, which has no epoch: curation compares Debian versions without it, so a
+   released now. `.udeb` and other architectures are not judged by date. Every download
+   that no hold refuses, dated or not, `.udeb` and any architecture included, is judged by
+   the rules on its name and version (`internal_namespaces`, the blocklist, the
+   allowlist), so a rule refuses its `.deb` from the moment it is loaded. The name and
+   version are read off the file name, which has no epoch: curation compares Debian versions without it, so a
    rule or `allow` entry for `1:2.0-1` covers `2.0-1`. The allow list
    (`[curation.deb] allow`) releases a version early, and the bypass token passes a
    download. Packages pass the digest quarantine like any proxied file.
@@ -171,8 +176,10 @@ its dates.
    `Packages`, never a stand-in, its `.deb` refused with the rule. Such a hold never
    matures, so it does not rebuild the suite before `metadata_ttl`. An allowlist with a
    `*` registry and no `deb` entries empties every index; add rules in `audit` first.
-   Without `min_release_age` no `.deb` is judged by name, so these rules beside
-   `[deb.proxies]` are a configuration error.
+   Without `min_release_age` no `.deb` is judged by name: with curation `enforce`, an
+   allowlist or a blocklist rule for `deb` or `*` beside `[deb.proxies]` is a
+   configuration error; `internal_namespaces`, a blocklist naming other registries, or
+   curation `off`/`audit` only warn, and the apt proxy stays transparent.
 
 Storage per repo: the last upstream `Packages` per index, the ledgers, and the built
 `Packages.gz` of the current and previous build (`by-hash/`).
