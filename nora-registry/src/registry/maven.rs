@@ -1270,10 +1270,7 @@ async fn upload(
             group_path,
             artifact_id,
             ..
-        } => Some(
-            snapshot_metadata_owner(group_path, artifact_id)
-                .unwrap_or((group_path.as_str(), artifact_id.as_str())),
-        ),
+        } => Some((group_path.as_str(), artifact_id.as_str())),
         MavenPathKind::Opaque => None,
     };
     let maven_namespace = coordinate
@@ -1545,12 +1542,13 @@ fn upload_allowed(state: &AppState, kind: &MavenPathKind) -> bool {
 }
 
 /// A SNAPSHOT version's own metadata (`g/a/1.0-SNAPSHOT/maven-metadata.xml`) belongs to the
-/// artifact `g/a`, as the jar beside it does: its `(group_path, artifact_id)`. The path alone
-/// cannot tell it from the artifact metadata of an artifact ID ending in `-SNAPSHOT`
-/// (`com/corp/lib-SNAPSHOT/maven-metadata.xml`), which must keep its own coordinate: only a
-/// segment that starts like a version (a digit) is read as one.
-// ponytail: an artifact ID like `1.0-SNAPSHOT` still reads as a version; telling them apart
-// needs the metadata body, which is read only after the scope check (A072).
+/// artifact `g/a`, as the jar beside it does: its `(group_path, artifact_id)`, an extra name
+/// for the hosted check (never for the OIDC scope, which keeps the path's own coordinate).
+/// The path cannot tell it from the artifact metadata of an artifact ID ending in
+/// `-SNAPSHOT` (`com/corp/lib-SNAPSHOT/maven-metadata.xml`): only a segment that starts like
+/// a version (a digit) is read as one.
+// ponytail: an artifact ID like `1.0-SNAPSHOT` still reads as a version here; telling them
+// apart needs the metadata body, which is read only after the checks (A072).
 fn snapshot_metadata_owner<'a>(
     group_path: &'a str,
     artifact_id: &str,

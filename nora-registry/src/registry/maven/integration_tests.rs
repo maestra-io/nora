@@ -56,55 +56,44 @@ async fn test_maven_namespace_scope_enforced() {
     assert_ne!(resp.status(), StatusCode::FORBIDDEN);
 }
 
-/// Review R38: a SNAPSHOT version's own `maven-metadata.xml` is in the scope of the artifact it
-/// belongs to, so a publisher scoped to exactly `com/corp/lib` completes a SNAPSHOT deploy.
+/// Review R38: the OIDC scope of a SNAPSHOT version's own `maven-metadata.xml` is the path's
+/// own coordinate, never widened to the parent: the path can also name an artifact whose ID
+/// ends in `-SNAPSHOT`. A publisher scoped to `com/corp/lib/**` completes a SNAPSHOT deploy,
+/// and a scope on `com/corp` writes no metadata under `com/corp/<x>-SNAPSHOT/`.
 #[tokio::test]
-async fn a_publisher_scoped_to_an_artifact_writes_its_snapshot_metadata() {
+async fn a_snapshot_metadata_write_keeps_the_scope_of_its_path() {
     use crate::auth::NamespaceAuthority;
     use crate::config::ScopeEnforcement;
     use axum::extract::{Path, State};
     use axum::Extension;
 
     let ctx = create_test_context();
-    let scoped = NamespaceAuthority::from_oidc_scope(
-        "ci",
-        &["com/corp/lib".to_string()],
-        ScopeEnforcement::Enforce,
-    );
-    for path in [
-        "com/corp/lib/1.0-SNAPSHOT/lib-1.0-20261118.120000-1.jar",
-        "com/corp/lib/1.0-SNAPSHOT/maven-metadata.xml",
-        "com/corp/lib/1.0-SNAPSHOT/maven-metadata.xml.sha1",
-    ] {
-        let resp = super::upload(
-            State(ctx.state.clone()),
-            Path(path.to_string()),
-            Extension(scoped.clone()),
-            None,
-            Body::from("snapshot"),
-        )
-        .await;
-        assert_eq!(resp.status(), StatusCode::CREATED, "{path}");
-    }
-    // A release version's directory is no artifact of its own, and the metadata of an
-    // artifact ID ending in `-SNAPSHOT` keeps its own coordinate: in scope for exactly that
-    // artifact, out of scope for its group's `com/corp`.
     let scope = |pattern: &str| {
         NamespaceAuthority::from_oidc_scope("ci", &[pattern.to_string()], ScopeEnforcement::Enforce)
     };
-    for (authority, path, status) in [
+    for (pattern, path, status) in [
         (
-            scoped,
-            "com/corp/lib/1.0/maven-metadata.xml",
+            "com/corp/lib/**",
+            "com/corp/lib/1.0-SNAPSHOT/lib-1.0-20261118.120000-1.jar",
+            StatusCode::CREATED,
+        ),
+        (
+            "com/corp/lib/**",
+            "com/corp/lib/1.0-SNAPSHOT/maven-metadata.xml",
+            StatusCode::CREATED,
+        ),
+        (
+            "com/corp",
+            "com/corp/2.0-SNAPSHOT/maven-metadata.xml",
             StatusCode::FORBIDDEN,
         ),
         (
-            scope("com/corp"),
+            "com/corp",
             "com/corp/lib-SNAPSHOT/maven-metadata.xml",
             StatusCode::FORBIDDEN,
         ),
         (
-            scope("com/corp/lib-SNAPSHOT"),
+            "com/corp/lib-SNAPSHOT",
             "com/corp/lib-SNAPSHOT/maven-metadata.xml",
             StatusCode::CREATED,
         ),
@@ -112,12 +101,12 @@ async fn a_publisher_scoped_to_an_artifact_writes_its_snapshot_metadata() {
         let resp = super::upload(
             State(ctx.state.clone()),
             Path(path.to_string()),
-            Extension(authority),
+            Extension(scope(pattern)),
             None,
             Body::from("metadata"),
         )
         .await;
-        assert_eq!(resp.status(), status, "{path}");
+        assert_eq!(resp.status(), status, "{pattern} {path}");
     }
 }
 use axum::body::Body;
@@ -1441,6 +1430,16 @@ async fn a_snapshot_deploy_under_an_exact_or_group_star_hosted_pattern_stores_it
             let resp = send(&ctx.app, Method::PUT, uri, "snapshot").await;
             assert_eq!(resp.status(), StatusCode::CREATED, "{pattern} {uri}");
         }
+        // `com/corp/lib/lib-SNAPSHOT/` names the artifact `com.corp.lib:lib-SNAPSHOT`, not a
+        // version of `com.corp:lib`.
+        let resp = send(
+            &ctx.app,
+            Method::PUT,
+            "/maven2/com/corp/lib/lib-SNAPSHOT/maven-metadata.xml",
+            "artifact",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{pattern}");
     }
 }
 

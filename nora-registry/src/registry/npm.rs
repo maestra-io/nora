@@ -4269,15 +4269,6 @@ async fn deprecate_versions(
     let Some(versions) = payload.get("versions").and_then(|v| v.as_object()) else {
         return (StatusCode::BAD_REQUEST, "Missing versions").into_response();
     };
-    // A092: the message lands in a stored version document.
-    for (ver, data) in versions {
-        if let Some(message) = data.get("deprecated") {
-            let what = format!("the deprecation message of {ver}");
-            if let Err(refused) = check_document_size(&what, message, max_document(state)) {
-                return refused.into_response();
-            }
-        }
-    }
     let lock = state.publish_lock(&published_packument_key(name));
     let _guard = lock.lock().await;
     // Each rewritten version document: (key, stored bytes, its version, new bytes). Nothing
@@ -4313,8 +4304,8 @@ async fn deprecate_versions(
         let Ok(bytes) = serde_json::to_vec(&stored) else {
             continue;
         };
-        // A092: the document the message lands in stays within the bound, not only the
-        // message; one that does not grow is let through (the way back under a lowered limit).
+        // A092: the version document the message lands in stays within the bound; one that
+        // does not grow is let through (the way back under a lowered limit).
         if bytes.len() > old.len() {
             if let Err(refused) =
                 check_document_size(&format!("version {ver}"), &stored, max_document(state))
@@ -4356,13 +4347,17 @@ async fn deprecate_versions(
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
     };
-    // A092: a deprecate that grows the packument past `max_packument` is refused, and its
-    // documents put back; one that only shrinks it is let through (it is the way back under).
-    let grew = rewrites
+    // A092: a packument past `max_packument` is stored only by a deprecate that shrinks it
+    // (the way back under). One that grows any document, or changes none (a retry after a
+    // rollback that could not complete), is refused and its documents put back.
+    let shrinks = rewrites
         .iter()
-        .any(|(_, old, _, new)| new.len() > old.len());
+        .all(|(_, old, _, new)| new.len() <= old.len())
+        && rewrites
+            .iter()
+            .any(|(_, old, _, new)| new.len() < old.len());
     let limit = max_packument(state);
-    if grew && limit > 0 && packument.len() > limit {
+    if !shrinks && limit > 0 && packument.len() > limit {
         restore_deprecated(state, &rewrites).await;
         return packument_too_large(name, packument.len(), limit).into_response();
     }
