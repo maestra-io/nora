@@ -197,12 +197,8 @@ fn warnings_of(run: impl FnOnce()) -> Vec<String> {
             .with_ansi(false)
             .with_writer(sink.clone()),
     );
-    tracing::subscriber::with_default(subscriber, || {
-        // Another test's thread may have cached the callsites as
-        // uninteresting while no subscriber was installed; recount them.
-        tracing::callsite::rebuild_interest_cache();
-        run()
-    });
+    crate::test_helpers::share_callsite_interest();
+    tracing::subscriber::with_default(subscriber, run);
     let out = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
     out.lines()
         .filter(|l| l.contains("WARN"))

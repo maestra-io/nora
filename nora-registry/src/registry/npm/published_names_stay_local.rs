@@ -533,15 +533,42 @@ fn a091_context(up: &MockServer, mode: crate::config::CurationMode) -> TestConte
 const IS_ODD_TGZ: &str = "/npm/is-odd/-/is-odd-3.0.1.tgz";
 
 /// Wait for the background cache write of the proxied `is-odd` tarball and its provenance.
+/// The write holds the package's publish lock from its first poll to its last put, and once
+/// this task yields, the test's current-thread runtime polls the spawned write before it.
 async fn is_odd_cached(ctx: &TestContext) {
+    tokio::task::yield_now().await;
+    let lock = ctx.state.publish_lock(&super::package_lock_key("is-odd"));
+    drop(lock.lock().await);
     let key = super::origin_key("npm/is-odd/tarballs/is-odd-3.0.1.tgz");
-    for _ in 0..250 {
-        if ctx.state.storage.stat(&key).await.is_some() {
-            return;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    panic!("the proxied tarball was never cached");
+    assert!(
+        ctx.state.storage.stat(&key).await.is_some(),
+        "the proxied tarball was not cached"
+    );
+}
+
+/// [`is_odd_cached`] waits for the background write itself, however long it takes: its last
+/// put held for a (virtual) ten seconds is waited out, not given up on.
+#[tokio::test]
+async fn the_cache_wait_lasts_as_long_as_the_background_write() {
+    let up = is_odd_upstream().await;
+    let (storage, ops) = crate::test_helpers::op_counting_storage();
+    let uri = up.uri();
+    let ctx = create_test_context_with_storage_and_config(storage, move |cfg| {
+        cfg.server.trust_upstream_dates = true;
+        cfg.npm.proxy = Some(uri);
+    });
+    ops.hold_next_put(&super::origin_key("npm/is-odd/tarballs/is-odd-3.0.1.tgz"));
+    let resp = send(&ctx.app, Method::GET, IS_ODD_TGZ, Body::empty()).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(&body_bytes(resp).await[..], b"FROM-UPSTREAM");
+    // From here on the clock moves only while every task waits.
+    tokio::time::pause();
+    let release = async {
+        ops.put_parked().await;
+        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+        ops.release_put();
+    };
+    tokio::join!(is_odd_cached(&ctx), release);
 }
 
 /// A091: a Write credential with no namespace scope does not take over a name an upstream

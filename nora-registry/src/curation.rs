@@ -2644,6 +2644,7 @@ mod tests {
         let mut engine = CurationEngine::new(audit_config());
         engine.set_min_release_age(MinReleaseAgeFilter::new(7 * 86400, "7d"));
         let young = Some(crate::cache_ttl::now_unix() as i64);
+        crate::test_helpers::share_callsite_interest();
         tracing::subscriber::with_default(subscriber, || {
             for _ in 0..5 {
                 for (registry, name, version) in [
