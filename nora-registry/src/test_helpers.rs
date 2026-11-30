@@ -2053,6 +2053,21 @@ impl Drop for EgressRecorder {
     }
 }
 
+/// Call before installing a test's own subscriber. While exactly one subscriber is registered,
+/// tracing-core asks only the default of the thread that reaches a callsite first; another
+/// test's thread, with none, then marks the callsite as wanted by nobody and the capture never
+/// sees its events. A second subscriber kept for the whole run (interested in nothing) makes
+/// every callsite ask all registered subscribers.
+pub fn share_callsite_interest() {
+    use tracing_subscriber::layer::SubscriberExt;
+    static KEPT: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+    KEPT.get_or_init(|| {
+        tracing::Dispatch::new(
+            tracing_subscriber::registry().with(tracing_subscriber::filter::LevelFilter::OFF),
+        )
+    });
+}
+
 /// What the current thread logs while a capture runs, as the text the server's `fmt` layer
 /// writes, for tests that prove what an event says.
 #[derive(Clone, Default)]
@@ -2068,10 +2083,8 @@ impl LogCapture {
             .with_ansi(false)
             .with_max_level(tracing::Level::TRACE)
             .finish();
+        share_callsite_interest();
         let guard = tracing::subscriber::set_default(subscriber);
-        // An event another test emitted first, with no subscriber of its own, may have been
-        // registered as wanted by nobody while this one was being set; ask again.
-        tracing::callsite::rebuild_interest_cache();
         (capture, guard)
     }
 
@@ -2096,6 +2109,24 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogCapture {
     fn make_writer(&'a self) -> Self::Writer {
         self.clone()
     }
+}
+
+/// A capture sees an event whose callsite another thread, with no subscriber of its own,
+/// reached first while the capture was the only subscriber registered.
+#[test]
+fn a_capture_sees_an_event_another_thread_reached_first() {
+    fn event() {
+        tracing::warn!("reached first off the capturing thread");
+    }
+    let (logs, _guard) = LogCapture::start();
+    std::thread::spawn(event).join().unwrap();
+    event();
+    assert!(
+        logs.text()
+            .contains("reached first off the capturing thread"),
+        "{}",
+        logs.text()
+    );
 }
 
 /// For each of `needles`, the functions of `source` that contain it on a line

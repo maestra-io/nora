@@ -443,6 +443,7 @@ impl LogSink {
             .with_writer(self.clone())
             .with_max_level(tracing::Level::WARN)
             .finish();
+        crate::test_helpers::share_callsite_interest();
         tracing::subscriber::set_default(subscriber)
     }
     fn text(&self) -> String {

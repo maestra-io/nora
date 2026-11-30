@@ -226,6 +226,7 @@ mod tests {
     }
 
     fn emit(subscriber: impl tracing::Subscriber + Send + Sync) {
+        crate::test_helpers::share_callsite_interest();
         tracing::subscriber::with_default(subscriber, || {
             let url = "https://user:canary-secret@registry.example/v2/x";
             tracing::warn!(url = %url, upstream = ?url, "fetch {url} failed");
