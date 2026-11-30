@@ -1949,12 +1949,17 @@ enum Recheck {
 /// Whether a sweep in another process is evicting `key` now (its intent is younger than the
 /// TTL): `nora import` asks after it commits an npm tarball or PyPI file, and fails the artifact
 /// rather than leave it to a delete that may have passed its checks first. The sweep writes its
-/// intent before those checks, so one of the two sees the other.
+/// intent before those checks, so one of the two sees the other. An intent the store does not
+/// answer for counts as pending: `stat` finds nothing on a failed read too, so a read decides.
 pub(crate) async fn eviction_pending(storage: &Storage, key: &str) -> bool {
-    storage
-        .stat(&format!("{GC_DELETING_PREFIX}{key}"))
-        .await
-        .is_some_and(|m| now_unix_secs().saturating_sub(m.modified) < GC_INTENT_TTL_SECS)
+    let intent = format!("{GC_DELETING_PREFIX}{key}");
+    match storage.stat(&intent).await {
+        Some(m) => now_unix_secs().saturating_sub(m.modified) < GC_INTENT_TTL_SECS,
+        None => !matches!(
+            storage.get(&intent).await,
+            Err(crate::storage::StorageError::NotFound)
+        ),
+    }
 }
 
 /// Whether `key`, just committed by `nora import`, is under or past a sweep's eviction: its
@@ -1992,6 +1997,7 @@ async fn evict_oldest(
     let mut evicted = 0usize;
     let mut failed = 0u64;
     let mut kept = 0usize;
+    let mut unanswered = 0usize;
     let mut bytes_to_free = total_bytes - max_bytes;
 
     for (key, size, _mtime) in &proxy_files {
@@ -2020,15 +2026,15 @@ async fn evict_oldest(
         let current = match still_cached(storage, key, *size).await {
             Recheck::Cached(current) => current,
             recheck => {
-                info!(
-                    "proxy-cache: {} is published, replaced or unanswered, kept",
-                    key
-                );
-                kept += 1;
                 // No longer cache: its bytes leave the total the cap is measured against. An
                 // unanswered one may still be cache, so the others still make up for it.
                 if matches!(recheck, Recheck::NotCache) {
+                    info!("proxy-cache: {} is published or replaced, kept", key);
+                    kept += 1;
                     bytes_to_free = bytes_to_free.saturating_sub(*size);
+                } else {
+                    warn!("proxy-cache: the store did not answer the checks of {key}, it stays");
+                    unanswered += 1;
                 }
                 if handshake {
                     drop_intent(storage, &intent).await;
@@ -2088,12 +2094,13 @@ async fn evict_oldest(
     }
 
     info!(
-        "{} eviction{}: {} files, {} bytes freed, {} published or replaced kept (was {} / cap {})",
+        "{} eviction{}: {} files, {} bytes freed, {} published or replaced kept, {} unanswered kept (was {} / cap {})",
         what,
         if dry_run { " (dry-run)" } else { "" },
         evicted,
         bytes_freed,
         kept,
+        unanswered,
         total_bytes,
         max_bytes
     );
@@ -5323,6 +5330,22 @@ mod tests {
         assert!(eviction_pending(&storage, key).await);
         outage.age_markers(GC_INTENT_TTL_SECS + 1);
         assert!(!eviction_pending(&storage, key).await);
+    }
+
+    /// An intent whose `stat` finds nothing is asked by a read: there, it is pending; absent, it
+    /// is not; unanswered, it is pending.
+    #[tokio::test]
+    async fn test_eviction_pending_counts_an_unanswered_intent() {
+        let (storage, outage) = crate::test_helpers::outage_storage();
+        let key = "npm/a/tarballs/a-1.0.0.tgz";
+        let intent = format!("{GC_DELETING_PREFIX}{key}");
+        outage.fail_stats_of(key);
+        assert!(!eviction_pending(&storage, key).await, "absent");
+        storage.put(&intent, b"0").await.unwrap();
+        assert!(eviction_pending(&storage, key).await, "stat unanswered");
+        storage.delete(&intent).await.unwrap();
+        outage.fail_reads_of(key);
+        assert!(eviction_pending(&storage, key).await, "read unanswered");
     }
 
     /// A032: a candidate kept under the lock leaves the cache, so the bytes eviction must free

@@ -315,16 +315,6 @@ pub async fn transfer_artifact(
     // guard's delete is the cleanup or a harmless NotFound.
     drop(guard);
     if commit_lock.is_some() {
-        // A server's gc may have checked the cached copy and be about to delete what was just
-        // committed: the next run imports it again, after the eviction.
-        if crate::gc::evicted_under_import(storage, key).await {
-            return Outcome::Failed {
-                reason: format!(
-                    "{}: a gc pass is evicting {key}; the next run imports it again",
-                    artifact.path
-                ),
-            };
-        }
         match storage.delete(&crate::registry::npm::origin_key(key)).await {
             Ok(()) | Err(crate::storage::StorageError::NotFound) => {}
             Err(e) => {
@@ -335,6 +325,18 @@ pub async fn transfer_artifact(
                     ),
                 }
             }
+        }
+        // Then the look for a server's gc: a sweep writes its intent before it checks the
+        // provenance record, so either this sees the intent, or the sweep finds no record and
+        // keeps the file. One that passed its checks first deletes what was just committed: the
+        // next run imports it again, after the eviction.
+        if crate::gc::evicted_under_import(storage, key).await {
+            return Outcome::Failed {
+                reason: format!(
+                    "{}: a gc pass is evicting {key}; the next run imports it again",
+                    artifact.path
+                ),
+            };
         }
     }
     // An npm tarball's `.sha256` names the imported bytes, as a fill's names its own.

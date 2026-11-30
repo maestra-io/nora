@@ -2586,14 +2586,73 @@ mod integration_tests {
             let state = state.path().to_path_buf();
             async move { import_npm(&storage, entry, &state).await }
         });
-        while !outage.stat_parked() {
-            tokio::task::yield_now().await;
-        }
+        wait_for_parked_stat(&outage, &import).await;
         // The whole eviction ran between the commit and the import's look.
         storage.delete(key).await.unwrap();
         outage.unpark_stat();
         let res = import.await.unwrap();
         assert_eq!((res.imported, res.failed), (0, 1), "{res:?}");
+    }
+
+    /// Until `import` parks on its look for an eviction intent; fails if it ends first or never
+    /// gets there.
+    async fn wait_for_parked_stat<T>(
+        outage: &crate::test_helpers::StorageOutage,
+        import: &tokio::task::JoinHandle<T>,
+    ) {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !outage.stat_parked() {
+            assert!(!import.is_finished(), "the import ended before its look");
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the import never looked"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
+    /// A gc pass of a server that runs while an import of the cached bytes looks for its intent
+    /// finds the tarball claimed and keeps it: the import drops the cache provenance before it
+    /// looks, so a sweep whose intent it does not see sees no record.
+    #[tokio::test]
+    async fn an_eviction_while_an_import_looks_keeps_the_imported_tarball() {
+        use crate::registry::npm::origin_key;
+        let (storage, outage) = crate::test_helpers::outage_storage();
+        let ctx = crate::test_helpers::create_test_context_with_storage(storage.clone());
+        let key = "npm/corp-lib/tarballs/corp-lib-1.0.0.tgz";
+        let served = npm_tgz(&json!({ "name": "corp-lib", "version": "1.0.0" }));
+        storage.put(key, &served).await.unwrap();
+        let record = format!("npm:http://up\n{}", hex::encode(Sha256::digest(&served)));
+        storage
+            .put(&origin_key(key), record.as_bytes())
+            .await
+            .unwrap();
+        outage.park_next_stat_of(crate::gc::GC_DELETING_PREFIX);
+        let state = tempfile::tempdir().unwrap();
+        let import = tokio::spawn({
+            let storage = storage.clone();
+            let entry = vec![("corp-lib/-/corp-lib-1.0.0.tgz".into(), served.clone())];
+            let state = state.path().to_path_buf();
+            async move { import_npm(&storage, entry, &state).await }
+        });
+        wait_for_parked_stat(&outage, &import).await;
+        // The server's own locks: the import's lock is not one of them.
+        let reload = ctx.state.curation();
+        crate::gc::run_gc(
+            &storage,
+            &crate::PublishLocks::default(),
+            false,
+            0,
+            true,
+            false,
+            1,
+            &reload.curation_engine,
+        )
+        .await;
+        outage.unpark_stat();
+        let res = import.await.unwrap();
+        assert_eq!((res.imported, res.failed), (1, 0), "{res:?}");
+        assert_eq!(storage.get(key).await.unwrap(), served);
     }
 
     /// A032: an import over a proxy-cached PyPI file drops its provenance marker, so the imported

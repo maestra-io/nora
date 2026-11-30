@@ -3018,8 +3018,8 @@ async fn fill_racing_an_upload(same: bool) {
     let storage = ctx.state.storage.clone();
     let holders = storage.holders();
 
-    // The fill has cached the file and parks on its first record.
-    ops.hold_next_put(&format!("{KEY}.sha256"));
+    // The fill has cached the file and parks on its first record, the provenance marker.
+    ops.hold_next_put(&super::proxied_marker_key(KEY));
     let resp = send(&ctx.app, Method::GET, &format!("/simple/vthree/{FILE}"), "").await;
     assert_eq!(resp.status(), StatusCode::OK);
     ops.put_parked().await;
@@ -3030,19 +3030,30 @@ async fn fill_racing_an_upload(same: bool) {
         .unwrap();
     let app = ctx.app.clone();
     let body = upload_whl.clone();
-    let mut upload = tokio::spawn(async move {
+    let upload = tokio::spawn(async move {
         twine_upload(&app, &[("name", "vthree"), ("version", "2.0")], FILE, &body)
             .await
             .status()
     });
-    // Unfixed, the upload is done here; fixed, it waits for the fill's lock.
-    let early = tokio::time::timeout(std::time::Duration::from_millis(500), &mut upload).await;
-    ops.release_put();
-    let status = match early {
-        Ok(done) => done.unwrap(),
-        Err(_) => upload.await.unwrap(),
+    // Unfixed, the upload is done while the fill is parked; fixed, it waits on the file's lock
+    // (a third holder of the lock: the map, the fill, the upload).
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let waiting = || {
+        ctx.state
+            .publish_locks
+            .lock()
+            .get(KEY)
+            .is_some_and(|l| std::sync::Arc::strong_count(l) >= 3)
     };
-    assert_eq!(status, StatusCode::OK);
+    while !upload.is_finished() && !waiting() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the upload never ran"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    ops.release_put();
+    assert_eq!(upload.await.unwrap(), StatusCode::OK);
     background_writes_done(&storage, holders).await;
 
     let own = sha256_hex(&upload_whl);

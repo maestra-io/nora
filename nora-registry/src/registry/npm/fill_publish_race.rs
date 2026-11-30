@@ -57,7 +57,10 @@ struct GatedTarball(Vec<u8>, Arc<Gate>);
 impl Respond for GatedTarball {
     fn respond(&self, _: &Request) -> ResponseTemplate {
         self.1.set(Some(true), None);
-        self.1.wait(|s| s.1);
+        // A gate never opened is no answer the race is about: the status assertion catches it.
+        if !self.1.wait(|s| s.1) {
+            return ResponseTemplate::new(504);
+        }
         ResponseTemplate::new(200).set_body_bytes(self.0.clone())
     }
 }
