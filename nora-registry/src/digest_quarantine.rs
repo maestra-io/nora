@@ -559,6 +559,14 @@ pub fn resolve_global(mode: Option<&QuarantineMode>, ttl: Option<&str>) -> (Quar
     (mode, secs)
 }
 
+/// The first-seen a proxy handler gives [`proxy_gate_dated`]: its release date, only when upstream
+/// dates are trusted (#750). Without trust a handler's date is NORA's cache-age of a metadata file —
+/// when NORA last wrote a listing, not when it first fetched these bytes — and taken as first-seen
+/// it would let a file fetched now pass as mature, so the quarantine keeps its own clock.
+pub fn first_seen_seed(trust_upstream_dates: bool, release_date: Option<i64>) -> Option<i64> {
+    release_date.filter(|_| trust_upstream_dates)
+}
+
 /// Post-fetch / pre-serve quarantine gate for a proxy-fetched artifact.
 ///
 /// Records the artifact's content digest as first-seen, then checks maturity.
@@ -568,37 +576,9 @@ pub fn resolve_global(mode: Option<&QuarantineMode>, ttl: Option<&str>) -> (Quar
 /// lives. A record is pruned 90 days after its first sight ([`PRUNE_TTL_SECS`]): a cache
 /// hit goes through [`cache_gate_digest`], which does not restart the clock of a copy
 /// cached for longer than that.
-#[must_use = "the returned response blocks a quarantined artifact; dropping it serves the artifact"]
-pub async fn proxy_gate(
-    store: &DigestStore,
-    registry: &str,
-    bytes: &[u8],
-    mode: &QuarantineMode,
-    quarantine_secs: i64,
-    upstream: &str,
-) -> Option<Response> {
-    proxy_gate_dated(
-        store,
-        registry,
-        bytes,
-        mode,
-        quarantine_secs,
-        upstream,
-        None,
-    )
-    .await
-}
-
-/// The first-seen a proxy handler gives [`proxy_gate_dated`]: its release date, only when upstream
-/// dates are trusted (#750). Without trust a handler's date is NORA's cache-age of a metadata file —
-/// when NORA last wrote a listing, not when it first fetched these bytes — and taken as first-seen
-/// it would let a file fetched now pass as mature, so the quarantine keeps its own clock.
-pub fn first_seen_seed(trust_upstream_dates: bool, release_date: Option<i64>) -> Option<i64> {
-    release_date.filter(|_| trust_upstream_dates)
-}
-
-/// Like [`proxy_gate`], but seeds the first-seen clock from a trusted upstream
-/// release date (#750). When `trusted_first_seen` is `Some` — only when
+///
+/// Seeds the first-seen clock from a trusted upstream release date (#750). When
+/// `trusted_first_seen` is `Some` — only when
 /// `server.trust_upstream_dates` is set and the registry caches a date — an
 /// artifact whose release date is already older than the TTL matures
 /// immediately, so a provably-old package is not held as "new to this mirror".

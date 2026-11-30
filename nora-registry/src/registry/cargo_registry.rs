@@ -15,7 +15,8 @@ use crate::audit::AuditEntry;
 use crate::auth::{enforce_namespace_scope, NamespaceAuthority};
 use crate::config::UpstreamAuth;
 use crate::registry::{
-    circuit_open_response, method_not_allowed, nora_base_url, proxy_fetch, ProxyError, UpstreamMiss,
+    circuit_open_response, method_not_allowed, nora_base_url, proxy_fetch, proxy_fetch_artifact,
+    spawn_cache_body, ProxyError, UpstreamMiss,
 };
 use crate::registry_type::RegistryType;
 use crate::secrets::expose_opt;
@@ -760,31 +761,44 @@ async fn download(
 
     let url = format!("{}/{}", proxy_url.trim_end_matches('/'), upstream_path);
 
-    match proxy_fetch(
-        &state.http_client,
+    // Spooled above `stream_threshold_mb`, one upstream fetch per key (A099).
+    // One flight per upstream spelling: `Inflector` and `inflector` share the cache key but
+    // not the upstream's answer.
+    match proxy_fetch_artifact(
+        &state,
+        &format!("{key}#{url}"),
+        "cargo",
         &url,
-        Duration::from_secs(state.config.cargo.proxy_timeout),
+        state.config.cargo.proxy_timeout,
         expose_opt(&state.config.cargo.proxy_auth).map(UpstreamAuth::Basic),
-        &state.circuit_breaker,
         RegistryType::Cargo,
     )
     .await
     {
-        Ok(data) => {
+        Ok((data, duty)) => {
+            let fetched = duty.settle();
+            let (q_mode, q_secs) = resolve_cargo_quarantine_config(&state);
+            let quarantine_on = !matches!(q_mode, crate::digest_quarantine::QuarantineMode::Off);
+            let engine = &state.curation().curation_engine;
+            let digest = (engine.is_active() || quarantine_on).then(|| data.digest());
             // The allowlist's pinned integrity holds on the first download too, before anything is cached:
             // the cache-hit branch checks the same rule.
-            if let Some(response) = crate::curation::verify_integrity(
-                &state.curation().curation_engine,
-                crate::curation::RegistryType::Cargo,
-                &crate_name,
-                Some(&version),
-                &data,
-            ) {
+            if let Some(response) = digest.as_deref().and_then(|digest| {
+                crate::curation::verify_integrity_by_hash(
+                    engine,
+                    crate::curation::RegistryType::Cargo,
+                    &crate_name,
+                    Some(&version),
+                    digest,
+                )
+            }) {
                 return response;
             }
             // Create-only (A035): a publish of this version that landed meanwhile is never
-            // replaced by the upstream's bytes.
-            state.spawn_cache_immutable("cargo", key.clone(), Bytes::from(data.clone()));
+            // replaced by the upstream's bytes. Only the request whose fetch ran caches.
+            if fetched && data.fits_whole_read(state.config.server.proxy_max_buffered()) {
+                spawn_cache_body(&state, "cargo", key.clone(), data.clone());
+            }
             state.metrics.record_download("cargo");
             state.metrics.record_cache_miss("cargo");
             state.activity.push(ActivityEntry::new(
@@ -796,38 +810,42 @@ async fn download(
             state
                 .audit
                 .log(AuditEntry::new("proxy_fetch", "proxy", "", "cargo", ""));
-            let (q_mode, q_secs) = resolve_cargo_quarantine_config(&state);
-            if let Some(resp) = crate::digest_quarantine::proxy_gate_dated(
-                &state.digest_store,
-                "cargo",
-                &data,
-                &q_mode,
-                q_secs,
-                &url,
-                crate::digest_quarantine::first_seen_seed(
-                    state.config.server.trust_upstream_dates,
-                    publish_date,
-                ),
-            )
-            .await
-            {
-                return resp;
+            if let Some(digest) = digest.as_deref().filter(|_| quarantine_on) {
+                if let Some(resp) = crate::digest_quarantine::proxy_gate_digest(
+                    &state.digest_store,
+                    "cargo",
+                    digest,
+                    &q_mode,
+                    q_secs,
+                    &url,
+                    crate::digest_quarantine::first_seen_seed(
+                        state.config.server.trust_upstream_dates,
+                        publish_date,
+                    ),
+                )
+                .await
+                {
+                    return resp;
+                }
             }
-            (
-                StatusCode::OK,
-                [
-                    (
-                        header::CONTENT_TYPE,
-                        HeaderValue::from_static("application/x-tar"),
-                    ),
-                    (
-                        header::CACHE_CONTROL,
-                        HeaderValue::from_static("public, max-age=31536000, immutable"),
-                    ),
-                ],
-                data,
-            )
-                .into_response()
+            data.serve("cargo", &key, |body| {
+                (
+                    StatusCode::OK,
+                    [
+                        (
+                            header::CONTENT_TYPE,
+                            HeaderValue::from_static("application/x-tar"),
+                        ),
+                        (
+                            header::CACHE_CONTROL,
+                            HeaderValue::from_static("public, max-age=31536000, immutable"),
+                        ),
+                    ],
+                    body,
+                )
+                    .into_response()
+            })
+            .await
         }
         Err(ProxyError::CircuitOpen(reg)) => circuit_open_response(&reg),
         Err(e) => {

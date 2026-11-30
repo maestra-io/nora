@@ -13,7 +13,10 @@
 use crate::activity_log::{ActionType, ActivityEntry};
 use crate::audit::AuditEntry;
 use crate::config::UpstreamAuth;
-use crate::registry::{circuit_open_response, proxy_fetch, proxy_fetch_text, ProxyError};
+use crate::registry::{
+    circuit_open_response, proxy_fetch_artifact_capped, proxy_fetch_text, CacheDuty, ProxyBody,
+    ProxyError, SpoolError,
+};
 use crate::registry_type::RegistryType;
 use crate::secrets::expose_opt;
 use crate::validation::ends_with_ci;
@@ -554,60 +557,67 @@ async fn handle(
         format_upstream_path(&module_encoded, &file)
     );
 
-    // Use longer timeout for .zip files
-    let timeout = Duration::from_secs(if ends_with_ci(&file, ".zip") {
-        state.config.go.proxy_timeout_zip
-    } else {
-        state.config.go.proxy_timeout
-    });
-
-    // Fetch: binary for .zip, text for everything else
-    let data = if ends_with_ci(&file, ".zip") {
-        proxy_fetch(
-            &state.http_client,
+    let is_zip = ends_with_ci(&file, ".zip");
+    let auth = expose_opt(&state.config.go.proxy_auth).map(UpstreamAuth::Basic);
+    // Fetch: a .zip through the spool under single-flight and `max_zip_size` (refused on its
+    // Content-Length, before any of it is read); the small metadata files as text.
+    let max_zip_size = state.config.go.max_zip_size;
+    let data = if is_zip {
+        proxy_fetch_artifact_capped(
+            &state,
+            &storage_key,
+            "go",
             &upstream_url,
-            timeout,
-            expose_opt(&state.config.go.proxy_auth).map(UpstreamAuth::Basic),
-            &state.circuit_breaker,
+            state.config.go.proxy_timeout_zip,
+            auth,
             RegistryType::Go,
+            max_zip_size,
         )
         .await
     } else {
         proxy_fetch_text(
             &state.http_client,
             &upstream_url,
-            timeout,
-            expose_opt(&state.config.go.proxy_auth).map(UpstreamAuth::Basic),
+            Duration::from_secs(state.config.go.proxy_timeout),
+            auth,
             None,
             &state.circuit_breaker,
             RegistryType::Go,
         )
         .await
-        .map(|s| s.into_bytes())
+        .map(|s| (ProxyBody::Mem(Bytes::from(s)), CacheDuty::owed()))
     };
 
     match data {
-        Ok(bytes) => {
-            // Enforce size limit for .zip
-            if ends_with_ci(&file, ".zip") && bytes.len() as u64 > state.config.go.max_zip_size {
-                tracing::warn!(
-                    module = module_encoded,
-                    size = bytes.len(),
-                    limit = state.config.go.max_zip_size,
-                    "Go module zip exceeds size limit"
-                );
-                return StatusCode::PAYLOAD_TOO_LARGE.into_response();
-            }
+        Ok((data, duty)) => {
+            let fetched = duty.settle();
+            let (q_mode, q_secs) = crate::digest_quarantine::resolve_global(
+                state.config.curation.go.quarantine.as_ref().or(state
+                    .config
+                    .curation
+                    .quarantine
+                    .as_ref()),
+                state.config.curation.go.quarantine_ttl.as_deref().or(state
+                    .config
+                    .curation
+                    .quarantine_ttl
+                    .as_deref()),
+            );
+            let quarantine_on = !matches!(q_mode, crate::digest_quarantine::QuarantineMode::Off);
+            // Hashed once, only when a gate reads it (a spooled body already carries it).
+            let digest = (is_zip
+                && (state.curation().curation_engine.is_active() || quarantine_on))
+                .then(|| data.digest());
 
             // The allowlist's pinned integrity holds on the first download too, before anything
             // is cached: the cache-hit branch checks the same rule.
-            if let Some((ref module_name, ref version)) = go_curation {
-                if let Some(response) = crate::curation::verify_integrity(
+            if let (Some((module_name, version)), Some(digest)) = (&go_curation, &digest) {
+                if let Some(response) = crate::curation::verify_integrity_by_hash(
                     &state.curation().curation_engine,
                     crate::curation::RegistryType::Go,
                     module_name,
                     version.as_deref(),
-                    &bytes,
+                    digest,
                 ) {
                     return response;
                 }
@@ -625,31 +635,25 @@ async fn handle(
                 .audit
                 .log(AuditEntry::new("proxy_fetch", "proxy", "", "go", ""));
 
-            // Background cache: immutable = put_if_absent, mutable = always overwrite
-            if is_immutable {
-                state.spawn_cache_immutable("go", storage_key, Bytes::from(bytes.clone()));
-            } else {
-                state.spawn_cache("go", storage_key, Bytes::from(bytes.clone()));
+            // Background cache: immutable = put_if_absent, mutable = always overwrite. Only the
+            // request whose fetch ran caches; coalesced followers share its body.
+            if fetched && data.fits_whole_read(state.config.server.proxy_max_buffered()) {
+                let (state, key, body) = (state.clone(), storage_key.clone(), data.clone());
+                tokio::spawn(async move {
+                    match body.cache(&state, &key, is_immutable).await {
+                        Ok(true) => state.repo_index.invalidate("go"),
+                        Ok(false) => {}
+                        Err(e) => crate::record_cache_write_error("go", &key, &e),
+                    }
+                });
             }
 
             // Quarantine only the .zip module archive; metadata endpoints pass through.
-            if ends_with_ci(&file, ".zip") {
-                let (q_mode, q_secs) = crate::digest_quarantine::resolve_global(
-                    state.config.curation.go.quarantine.as_ref().or(state
-                        .config
-                        .curation
-                        .quarantine
-                        .as_ref()),
-                    state.config.curation.go.quarantine_ttl.as_deref().or(state
-                        .config
-                        .curation
-                        .quarantine_ttl
-                        .as_deref()),
-                );
-                if let Some(resp) = crate::digest_quarantine::proxy_gate_dated(
+            if let Some(digest) = digest.as_deref().filter(|_| quarantine_on) {
+                if let Some(resp) = crate::digest_quarantine::proxy_gate_digest(
                     &state.digest_store,
                     "go",
-                    &bytes,
+                    digest,
                     &q_mode,
                     q_secs,
                     &upstream_url,
@@ -663,8 +667,22 @@ async fn handle(
                     return resp;
                 }
             }
-            with_content_type(bytes, content_type, is_mutable)
+            data.serve("go", &storage_key, |body| {
+                with_content_type(body, content_type, is_mutable)
+            })
+            .await
         }
+        // A .zip over `max_zip_size` (by its Content-Length or its bytes): not fetched further.
+        Err(ProxyError::Spool(SpoolError::TooLarge(cap))) if is_zip && cap == max_zip_size => {
+            tracing::warn!(
+                module = module_encoded,
+                limit = max_zip_size,
+                "Go module zip exceeds size limit"
+            );
+            StatusCode::PAYLOAD_TOO_LARGE.into_response()
+        }
+        // NORA refused the body itself (cap, spool busy, local disk): never upstream's fault.
+        Err(ProxyError::Spool(e)) if is_zip => e.response("go"),
         Err(e) => {
             // Upstream unreachable — serve the stale cached copy if we have one (graceful).
             // Only the mutable listing endpoints reach here with a cached copy; immutable hits
@@ -1153,7 +1171,11 @@ fn go_cache_fresh(
 /// Build response with Content-Type and Cache-Control headers.
 /// `is_mutable` controls caching: mutable endpoints (@v/list, @latest) get short TTL,
 /// immutable content (.zip, .mod, .info) gets long TTL.
-fn with_content_type(data: Vec<u8>, content_type: &'static str, is_mutable: bool) -> Response {
+fn with_content_type(
+    data: impl IntoResponse,
+    content_type: &'static str,
+    is_mutable: bool,
+) -> Response {
     let cache_control = if is_mutable {
         "public, max-age=60, must-revalidate"
     } else {

@@ -366,7 +366,8 @@ impl ObjectStorage {
             .with_retry(streaming_retry_config())
             // A store-side copy that refuses an existing destination, for
             // `put_from_path_if_absent` (R2's CopyObject precondition header). A store
-            // that ignores the header overwrites, after the HEAD that precedes the copy.
+            // that ignores the header copies over the key: only the HEAD before the
+            // temp upload guards it there, not a check at the copy.
             .with_copy_if_not_exists(S3CopyIfNotExists::Header(
                 "cf-copy-destination-if-none-match".into(),
                 "*".into(),
@@ -748,9 +749,18 @@ impl StorageBackend for ObjectStorage {
             Ok(()) => Ok(true),
             Err(e) if is_cf_edge_error(&e) => Err(map_err(e)),
             Err(object_store::Error::AlreadyExists { .. }) => Ok(false),
+            // Checked again after the upload, so a key published while it ran is kept: what
+            // stays open is the gap between this HEAD and the copy, not the whole upload. A
+            // HEAD that fails is no answer about the key, so nothing is copied over it.
             Err(e @ object_store::Error::NotImplemented { .. }) => {
-                conditional_fallback("put_from_path_if_absent", key, &e);
-                self.copy(&tmp, key, Some(sha256)).await.map(|()| true)
+                match bounded_edge_retry(METADATA_OP_TIMEOUT, || self.store.head(&to)).await {
+                    Ok(_) => Ok(false),
+                    Err(object_store::Error::NotFound { .. }) => {
+                        conditional_fallback("put_from_path_if_absent", key, &e);
+                        self.copy(&tmp, key, Some(sha256)).await.map(|()| true)
+                    }
+                    Err(head) => Err(map_err(head)),
+                }
             }
             Err(e) => Err(map_err(e)),
         };
@@ -1802,7 +1812,11 @@ mod tests {
     /// counted, so a push never fails for it.
     #[tokio::test]
     async fn a_store_without_conditional_writes_writes_and_counts() {
-        let storage = over(NoConditional(object_store::memory::InMemory::new()));
+        let storage = over(NoConditional(
+            object_store::memory::InMemory::new(),
+            None,
+            false,
+        ));
         let count = |op: &str| {
             crate::metrics::STORAGE_CONDITIONAL_FALLBACK
                 .with_label_values(&[op])
@@ -1837,10 +1851,53 @@ mod tests {
         assert!(count("put_from_path_if_absent") > copies);
     }
 
+    /// A store without create-only copies keeps an object another writer published while
+    /// the temp upload ran, instead of copying over it.
+    /// A HEAD that fails after the upload copies nothing: the error is the answer.
+    #[tokio::test]
+    async fn a_store_without_conditional_copies_keeps_a_key_published_during_the_upload() {
+        let key = "cargo/inflector/1.0.0/inflector-1.0.0.crate";
+        for failing_head in [false, true] {
+            let storage = over(NoConditional(
+                object_store::memory::InMemory::new(),
+                Some(Path::from(encode_object_key(key))),
+                failing_head,
+            ));
+            let dir = tempfile::TempDir::new().unwrap();
+            let file = dir.path().join("f");
+            std::fs::write(&file, b"late").unwrap();
+            let wrote = storage.put_from_path_if_absent(key, &file, "dd").await;
+            if failing_head {
+                assert!(wrote.is_err());
+            } else {
+                assert!(!wrote.unwrap());
+            }
+            assert_eq!(&storage.get(key).await.unwrap().0[..], b"published");
+            assert!(storage.list(".nora-uploads/").await.unwrap().is_empty());
+        }
+    }
+
     /// The in-memory store answering "not implemented" for conditional updates and
-    /// create-only copies, as an S3 store configured without them does.
+    /// create-only copies, as an S3 store configured without them does. With a key, an
+    /// upload under `.nora-uploads/` first publishes that key, as a concurrent writer would,
+    /// and with `true` every HEAD of that key fails.
     #[derive(Debug)]
-    struct NoConditional(object_store::memory::InMemory);
+    struct NoConditional(object_store::memory::InMemory, Option<Path>, bool);
+
+    impl NoConditional {
+        async fn publish_during(&self, location: &Path) {
+            if let Some(key) = self
+                .1
+                .as_ref()
+                .filter(|_| location.as_ref().starts_with(".nora-uploads"))
+            {
+                self.0
+                    .put(key, PutPayload::from_static(b"published"))
+                    .await
+                    .unwrap();
+            }
+        }
+    }
 
     impl std::fmt::Display for NoConditional {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1866,6 +1923,7 @@ mod tests {
             if matches!(opts.mode, PutMode::Update(_)) {
                 return Err(not_implemented());
             }
+            self.publish_during(location).await;
             self.0.put_opts(location, payload, opts).await
         }
         async fn put_multipart_opts(
@@ -1873,6 +1931,7 @@ mod tests {
             location: &Path,
             opts: PutMultipartOptions,
         ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.publish_during(location).await;
             self.0.put_multipart_opts(location, opts).await
         }
         async fn get_opts(
@@ -1880,6 +1939,12 @@ mod tests {
             location: &Path,
             options: GetOptions,
         ) -> object_store::Result<object_store::GetResult> {
+            if self.2 && options.head && self.1.as_ref() == Some(location) {
+                return Err(object_store::Error::Generic {
+                    store: "NoConditional",
+                    source: "HEAD failed".into(),
+                });
+            }
             self.0.get_opts(location, options).await
         }
         fn delete_stream(
