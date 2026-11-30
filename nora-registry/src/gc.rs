@@ -338,8 +338,8 @@ async fn confirmed_in_storage(
 
 /// Run `delete`, an explicit delete of the Docker blob copies `keys`, unless a client of any
 /// process was told within the grace that one exists (R37): the sweep's handshake for each
-/// key, then the delete. `Ok(None)` when a copy is confirmed, or the handshake took half the
-/// intent TTL; an error when the store does not answer for a confirmation. Either keeps the
+/// key, then the delete. `Ok(None)` when a copy is confirmed; an error when the store does
+/// not answer for a confirmation, or the handshake took half the intent TTL. Either keeps the
 /// blob. No intent stays.
 pub(crate) async fn delete_unless_confirmed<T>(
     storage: &Storage,
@@ -363,7 +363,11 @@ pub(crate) async fn delete_unless_confirmed<T>(
     }
     let outcome = match handshake {
         Ok(false) if at.elapsed().as_secs() < GC_INTENT_TTL_SECS / 2 => Ok(Some(delete.await)),
-        Ok(_) => Ok(None),
+        Ok(false) => Err(crate::storage::StorageError::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "the delete handshake took half the intent TTL",
+        ))),
+        Ok(true) => Ok(None),
         Err(e) => Err(e),
     };
     for key in &keys[..written] {

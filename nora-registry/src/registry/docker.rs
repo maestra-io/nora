@@ -4824,7 +4824,7 @@ async fn delete_blob(
             Ok(Some(deleted)) => deleted,
             Ok(None) => return refused(),
             Err(e) => {
-                tracing::error!(error = %e, key = %key, name = %name, digest = %digest, "blob delete refused: its push confirmations cannot be read");
+                tracing::error!(error = %e, key = %key, name = %name, digest = %digest, "blob delete refused: the GC handshake did not complete, retry later");
                 return StatusCode::SERVICE_UNAVAILABLE.into_response();
             }
         }
