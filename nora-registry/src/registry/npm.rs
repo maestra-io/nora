@@ -4334,7 +4334,9 @@ async fn deprecate_versions(
                     .into_response();
             }
             Err(_) => {
-                restore_deprecated(state, &rewrites[..written]).await;
+                // A failed put may still have stored its bytes (a backend that errs after
+                // publishing): put that one back too, if it holds them.
+                restore_deprecated(state, &rewrites[..=written]).await;
                 return StatusCode::INTERNAL_SERVER_ERROR.into_response();
             }
         }
@@ -4375,10 +4377,10 @@ async fn deprecate_versions(
     axum::Json(serde_json::json!({})).into_response()
 }
 
-/// Put back the version documents of a deprecate that does not commit, so a retry never
-/// starts from a half-applied one (and its packument bound sees the whole growth). A document
-/// is put back only while it still holds what the deprecate wrote: a later write of another
-/// replica stays.
+/// Put back the version documents of a deprecate that does not commit, so a retry does not
+/// start from a half-applied one. Best effort: a document is put back only while it still
+/// holds what the deprecate wrote (a later write of another replica stays), and a put that
+/// fails is logged, so a failed request can leave some of its changes.
 async fn restore_deprecated(state: &AppState, written: &[(String, Bytes, String, Bytes)]) {
     for (key, old, _, new) in written {
         let restored = match state.storage.get_versioned(key).await {

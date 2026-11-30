@@ -1409,10 +1409,20 @@ async fn an_upload_outside_the_hosted_groups_is_refused_and_the_upstream_stays_s
 
 /// Review R38: a SNAPSHOT version's own `maven-metadata.xml` (and its checksums) is the
 /// artifact's, so an exact `group:artifact` or a `group:*` hosted pattern admits the whole
-/// SNAPSHOT deploy, not only its jar.
+/// SNAPSHOT deploy, not only its jar. The same path can name the artifact metadata of an
+/// artifact ID ending in `-SNAPSHOT`, so only a document that is that version's metadata is
+/// admitted that way, and its checksums only after it.
 #[tokio::test]
 async fn a_snapshot_deploy_under_an_exact_or_group_star_hosted_pattern_stores_its_metadata() {
     use crate::config::HostedGroupsEnforcement;
+    let version_metadata = |version: &str| {
+        format!(
+            "<metadata><groupId>com.corp</groupId><artifactId>lib</artifactId>\
+             <version>{version}</version><versioning><snapshot>\
+             <timestamp>20261118.120000</timestamp><buildNumber>1</buildNumber>\
+             </snapshot></versioning></metadata>"
+        )
+    };
     for pattern in ["com.corp:lib", "com.corp:*"] {
         let ctx = create_test_context_with_config(move |c| {
             c.maven.proxies = vec![crate::config::MavenProxyEntry::Simple(
@@ -1421,25 +1431,56 @@ async fn a_snapshot_deploy_under_an_exact_or_group_star_hosted_pattern_stores_it
             c.maven.hosted_groups = vec![pattern.to_string()];
             c.maven.hosted_groups_enforcement = HostedGroupsEnforcement::Enforce;
         });
-        for uri in [
-            "/maven2/com/corp/lib/1.0-SNAPSHOT/lib-1.0-20261118.120000-1.jar",
-            "/maven2/com/corp/lib/1.0-SNAPSHOT/maven-metadata.xml",
-            "/maven2/com/corp/lib/1.0-SNAPSHOT/maven-metadata.xml.sha1",
-            "/maven2/com/corp/lib/1.0-SNAPSHOT/maven-metadata.xml.md5",
+        let put = |uri: &'static str, body: String| {
+            let app = ctx.app.clone();
+            async move { send(&app, Method::PUT, uri, body).await.status() }
+        };
+        for (uri, body) in [
+            (
+                "/maven2/com/corp/lib/1.0-SNAPSHOT/lib-1.0-20261118.120000-1.jar",
+                "jar".to_string(),
+            ),
+            (
+                "/maven2/com/corp/lib/1.0-SNAPSHOT/maven-metadata.xml",
+                version_metadata("1.0-SNAPSHOT"),
+            ),
+            (
+                "/maven2/com/corp/lib/1.0-SNAPSHOT/maven-metadata.xml.sha1",
+                "0".repeat(40),
+            ),
+            (
+                "/maven2/com/corp/lib/1.0-SNAPSHOT/maven-metadata.xml.md5",
+                "0".repeat(32),
+            ),
         ] {
-            let resp = send(&ctx.app, Method::PUT, uri, "snapshot").await;
-            assert_eq!(resp.status(), StatusCode::CREATED, "{pattern} {uri}");
+            assert_eq!(put(uri, body).await, StatusCode::CREATED, "{pattern} {uri}");
         }
-        // `com/corp/lib/lib-SNAPSHOT/` names the artifact `com.corp.lib:lib-SNAPSHOT`, not a
-        // version of `com.corp:lib`.
-        let resp = send(
-            &ctx.app,
-            Method::PUT,
-            "/maven2/com/corp/lib/lib-SNAPSHOT/maven-metadata.xml",
-            "artifact",
-        )
-        .await;
-        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{pattern}");
+        // Not that version's metadata: a group's or another version's document, a checksum
+        // with no such document stored, and an artifact ID ending in `-SNAPSHOT`.
+        for (uri, body) in [
+            (
+                "/maven2/com/corp/lib/2fa-SNAPSHOT/maven-metadata.xml",
+                "<metadata><plugins/></metadata>".to_string(),
+            ),
+            (
+                "/maven2/com/corp/lib/2fa-SNAPSHOT/maven-metadata.xml",
+                version_metadata("1.0-SNAPSHOT"),
+            ),
+            (
+                "/maven2/com/corp/lib/2fa-SNAPSHOT/maven-metadata.xml.sha1",
+                "0".repeat(40),
+            ),
+            (
+                "/maven2/com/corp/lib/lib-SNAPSHOT/maven-metadata.xml",
+                "artifact".to_string(),
+            ),
+        ] {
+            assert_eq!(
+                put(uri, body).await,
+                StatusCode::FORBIDDEN,
+                "{pattern} {uri}"
+            );
+        }
     }
 }
 
