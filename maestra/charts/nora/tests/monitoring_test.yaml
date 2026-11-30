@@ -98,7 +98,7 @@ tests:
           path: spec.groups[1].rules[0].labels
           value:
             product: platform
-            severity: critical
+            severity: high
       # vmalert templating survives untouched
       - equal:
           path: spec.groups[0].rules[2].annotations.summary
