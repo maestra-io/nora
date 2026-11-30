@@ -966,9 +966,9 @@ async fn build_suite(
     let mut plain = BTreeMap::new();
     let mut matures_at: Option<i64> = None;
     let mut young: BTreeMap<String, BTreeMap<String, (String, String, i64)>> = BTreeMap::new();
-    // Filename to digest, of what this build serves and of what it holds.
+    // Filename to digest of what this build serves; per index, of what it holds.
     let mut served: HashMap<String, String> = HashMap::new();
-    let mut held_digests: HashMap<String, String> = HashMap::new();
+    let mut held_digests: HashMap<String, HashMap<String, String>> = HashMap::new();
     // Upstream copy (when changed) and ledger of each index, written once the holds are.
     let mut ledgers_out = Vec::new();
     // Indexes the upstream did not host this time: their holds stay (audit A049).
@@ -1055,8 +1055,9 @@ async fn build_suite(
         let (mut current_st, dropped) = parsed;
         if let Some(p) = &prev {
             for s in &current_st {
+                // Listed or retired: `digest` is empty for a file the ledger never saw.
                 let old = p.digest(&s.filename);
-                if p.seen.contains_key(&s.filename) && !same_content(old, &s.digest) {
+                if !same_content(old, &s.digest) {
                     tracing::warn!(
                         repo,
                         suite,
@@ -1065,6 +1066,11 @@ async fn build_suite(
                         new = %s.digest,
                         "deb proxy: pool file content changed under a known Filename"
                     );
+                    // The cached copy is the old content: once the hold ends, fetch anew.
+                    let _ = state
+                        .storage
+                        .delete(&format!("deb/{repo}/{}", s.filename))
+                        .await;
                 }
             }
         }
@@ -1138,11 +1144,11 @@ async fn build_suite(
                 )
             })
             .collect();
-        for s in current_st.iter().chain(&retired) {
-            if held.contains_key(&s.filename) {
-                held_digests.insert(s.filename.clone(), s.digest.clone());
-            }
-        }
+        let digests = (current_st.iter().chain(&retired))
+            .filter(|s| held.contains_key(&s.filename))
+            .map(|s| (s.filename.clone(), s.digest.clone()))
+            .collect();
+        held_digests.insert(format!("{suite}/{comp}/{arch}"), digests);
         tracing::debug!(
             repo,
             suite,
@@ -1396,14 +1402,14 @@ fn merge_dates(
 
 /// Commit a build's holds of `suite`. With `merge` they are only added to the current ones:
 /// the ledgers that drop a hold's date are not written yet, so no hold may go (audit A044).
-/// `digests`: each held file's digest, which a later ledger must match to date it.
+/// `digests`: per index, each held file's digest, which a later ledger must match to date it.
 #[allow(clippy::too_many_arguments)]
 async fn update_young(
     state: &AppState,
     repo: &str,
     suite: &str,
     held: BTreeMap<String, BTreeMap<String, (String, String, i64)>>,
-    digests: &HashMap<String, String>,
+    digests: &HashMap<String, HashMap<String, String>>,
     skipped: &HashSet<String>,
     min_age: Option<i64>,
     since: i64,
@@ -1430,10 +1436,7 @@ async fn update_young(
         // Ledgers another build wrote after this one read them (a suite's first build
         // dates everything 0): under the lock, so that build's own update has run or
         // will run after this one and clear what it serves.
-        let files: HashMap<String, String> = (held.values().flat_map(|m| m.keys()))
-            .map(|f| (f.clone(), digests.get(f).cloned().unwrap_or_default()))
-            .collect();
-        if !files.is_empty() {
+        if held.values().any(|m| !m.is_empty()) {
             let fresh: Vec<String> = state
                 .storage
                 .list_with_meta(&format!("{}/ledger/", meta(repo)))
@@ -1444,10 +1447,31 @@ async fn update_young(
                 .filter(|(_, m)| m.modified as i64 >= since - 60)
                 .map(|(k, _)| k)
                 .collect();
-            let earliest = earliest_seen(state, &fresh, &files).await?;
+            let mut ledgers = Vec::new();
+            for key in &fresh {
+                // None: replaced or removed meanwhile: nothing to date from.
+                if let Some(l) = read_json::<Ledger>(state, key).await? {
+                    ledgers.push(l);
+                }
+            }
             let curation = state.curation();
             let engine = &curation.curation_engine;
-            for m in held.values_mut() {
+            for (index, m) in held.iter_mut() {
+                // Each index's holds by their own content: another index may hold other
+                // content under the same Filename.
+                let own = digests.get(index);
+                let files: HashMap<String, String> = (m.keys())
+                    .map(|f| {
+                        (
+                            f.clone(),
+                            own.and_then(|d| d.get(f)).cloned().unwrap_or_default(),
+                        )
+                    })
+                    .collect();
+                let mut earliest = HashMap::new();
+                for l in &ledgers {
+                    merge_dates(&mut earliest, l, &files);
+                }
                 m.retain(|f, (name, version, seen)| {
                     // i64::MAX: only other content was seen under the name, no date.
                     let Some(&t) = earliest.get(f).filter(|&&t| t < i64::MAX) else {
@@ -1503,13 +1527,18 @@ async fn clear_served(
         // The held content is the one the hold's own index recorded.
         let ledger: Option<Ledger> =
             read_json(state, &format!("{}/ledger/{index}.json", meta(repo))).await?;
-        files.retain(|f, _| {
+        files.retain(|f, (_, _, held_seen)| {
             let Some(d) = served.get(f) else {
                 return true;
             };
-            ledger
-                .as_ref()
-                .is_some_and(|l| !same_content(l.digest(f), d))
+            // No ledger, or one from before this hold (it dates the file earlier than the
+            // hold does): the held content is unknown, the hold stays.
+            let Some(l) = &ledger else {
+                return true;
+            };
+            let date = (l.seen.get(f).copied())
+                .or_else(|| (l.retired.iter().find(|r| &r.filename == f)).map(|r| r.first_seen));
+            !(date.is_some_and(|t| t >= *held_seen) && same_content(l.digest(f), d))
         });
     }
     young.retain(|_, files| !files.is_empty());
@@ -3200,6 +3229,8 @@ mod integration_tests {
         mount_content(&server, &key, "bookworm", &second).await;
         let (_, pkgs) = served(&ctx).await;
         assert!(pkgs.is_empty(), "nothing new is listed: {pkgs:?}");
+        let cached = ctx.state.storage.stat(&format!("deb/debian/{d1}")).await;
+        assert!(cached.is_none(), "the old content's cached copy is dropped");
         let held = held_files(&ctx).await;
         for f in [&a1, &b2, &c1, &d1] {
             assert!(held.contains(f), "{f} is held: {held:?}");
@@ -3299,20 +3330,73 @@ mod integration_tests {
         let lkey = super::ledger_key("debian", "updates", "main", "amd64");
         super::put_json(state, &lkey, &ledger).await.unwrap();
         let none = std::collections::HashSet::new();
-        for (digest, kept) in [("new", true), ("old", false)] {
-            let index = "security/main/amd64".to_string();
-            let hold = (f.clone(), ("k".to_string(), "2".to_string(), now));
-            let held = [(index.clone(), [hold].into())].into();
-            let digests = [(f.clone(), digest.to_string())].into();
-            let age = Some(3 * 86_400);
-            super::update_young(
-                state, "debian", "security", held, &digests, &none, age, now, false,
-            )
-            .await
-            .unwrap();
-            let young = super::load_young(state, "debian").await.unwrap();
-            let has = young.get(&index).is_some_and(|m| m.contains_key(&f));
+        // Two indexes hold other content under one Filename: each is judged by its own.
+        let cases = [
+            ("security/main/amd64", "new", true),
+            ("security/contrib/amd64", "old", false),
+        ];
+        let hold = (f.clone(), ("k".to_string(), "2".to_string(), now));
+        let held = (cases.iter())
+            .map(|(index, ..)| (index.to_string(), [hold.clone()].into()))
+            .collect();
+        let digests = (cases.iter())
+            .map(|(index, d, _)| (index.to_string(), [(f.clone(), d.to_string())].into()))
+            .collect();
+        let age = Some(3 * 86_400);
+        super::update_young(
+            state, "debian", "security", held, &digests, &none, age, now, false,
+        )
+        .await
+        .unwrap();
+        let young = super::load_young(state, "debian").await.unwrap();
+        for (index, digest, kept) in cases {
+            let has = young.get(index).is_some_and(|m| m.contains_key(&f));
             assert_eq!(has, kept, "held content {digest}");
+        }
+    }
+
+    /// audit A047: another suite serving a file releases a hold only when the hold's own
+    /// index ledger, written for that hold, records the served content.
+    #[tokio::test]
+    async fn serving_a_file_releases_only_a_hold_of_the_same_content() {
+        let ctx = create_test_context_with_config(|cfg| {
+            cfg.deb.enabled = true;
+            cfg.curation.deb.min_release_age = Some("3d".into());
+        });
+        let state = &ctx.state;
+        let now = crate::cache_ttl::now_unix() as i64;
+        let f = "pool/main/k_2_amd64.deb".to_string();
+        let index = "security/main/amd64";
+        let lkey = super::ledger_key("debian", "security", "main", "amd64");
+        let served = [(f.clone(), "a".to_string())].into();
+        // (ledger of the hold's index: its date and digest, whether the hold stays)
+        let cases = [
+            (None, true),
+            (Some((now - 86_400, "a")), true),
+            (Some((now, "b")), true),
+            (Some((now, "a")), false),
+        ];
+        for (ledger, kept) in cases {
+            let _ = state.storage.delete(&lkey).await;
+            if let Some((t, d)) = ledger {
+                let l = super::Ledger {
+                    seen: [(f.clone(), t)].into(),
+                    digests: [(f.clone(), d.to_string())].into(),
+                    ..Default::default()
+                };
+                super::put_json(state, &lkey, &l).await.unwrap();
+            }
+            let hold = (f.clone(), ("k".to_string(), "2".to_string(), now));
+            let young: super::Young = [(index.to_string(), [hold].into())].into();
+            super::put_json(state, &super::young_key("debian"), &young)
+                .await
+                .unwrap();
+            super::clear_served(state, "debian", &served).await.unwrap();
+            let young: super::Young = super::get_json(state, &super::young_key("debian"))
+                .await
+                .unwrap();
+            let has = young.get(index).is_some_and(|m| m.contains_key(&f));
+            assert_eq!(has, kept, "ledger {ledger:?}");
         }
     }
 

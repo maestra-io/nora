@@ -112,7 +112,10 @@ seen now and held for `min_release_age`, also in an index's first build, which o
 dates what it lists as older than NORA; a ledger that saw other content under that name
 neither dates it nor, serving that other content, releases its hold. NORA logs
 `deb proxy: pool file content changed under a known Filename` with the repository, suite,
-path and both digests. A ledger written before digests were recorded keeps its dates.
+path and both digests, and drops its cached copy of the old content. Another suite serving
+a file releases an index's hold of it only when that index's ledger, written for the
+hold, records the served content. A ledger written before digests were recorded keeps
+its dates.
 
 1. `dists/<suite>/InRelease` is fetched under `metadata_ttl` and refused unless one of
    its signatures is unexpired and was made by an unexpired signing key of the
