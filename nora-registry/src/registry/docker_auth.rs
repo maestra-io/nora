@@ -66,8 +66,7 @@ impl DockerAuth {
                 .iter()
                 .filter(|u| !u.token_hosts.is_empty())
                 .map(|u| {
-                    let hosts = u.token_hosts.iter();
-                    let hosts = hosts.map(|h| h.trim().to_ascii_lowercase()).collect();
+                    let hosts = u.token_hosts.iter().map(|h| token_host(h)).collect();
                     (u.url.trim_end_matches('/').to_string(), hosts)
                 })
                 .collect(),
@@ -253,7 +252,7 @@ fn token_lifetime(json: &serde_json::Value, now: chrono::DateTime<chrono::Utc>) 
 }
 
 /// A realm NORA asks for a token: on the upstream's own origin, or `https` on a listed
-/// token host (`registry-1.docker.io` → `auth.docker.io` built in). Never with a fragment,
+/// token host (any Docker Hub host → `auth.docker.io` built in). Never with a fragment,
 /// which would cut off the query NORA appends.
 fn realm_allowed(realm: &Url, upstream: &Url, token_hosts: &[String]) -> bool {
     if realm.fragment().is_some() {
@@ -269,9 +268,22 @@ fn realm_allowed(realm: &Url, upstream: &Url, token_hosts: &[String]) -> bool {
         Some(port) => format!("{host}:{port}"),
         None => host.to_string(),
     };
-    let builtin =
-        upstream.host_str() == Some("registry-1.docker.io") && authority == "auth.docker.io";
+    // Every name of Docker Hub (`index.docker.io` answers /v2/ too) has the same token server.
+    let builtin = upstream
+        .host_str()
+        .is_some_and(crate::config::is_docker_hub_host)
+        && authority == "auth.docker.io";
     realm.scheme() == "https" && (builtin || token_hosts.contains(&authority))
+}
+
+/// A `token_hosts` entry as [`realm_allowed`] compares it: lowercase, without `:443`, the
+/// default port of the `https` it admits, which a realm's authority never carries.
+fn token_host(entry: &str) -> String {
+    let entry = entry.trim().to_ascii_lowercase();
+    match entry.strip_suffix(":443") {
+        Some(host) => host.to_string(),
+        None => entry,
+    }
 }
 
 impl Default for DockerAuth {
@@ -703,6 +715,47 @@ mod tests {
                 ok,
                 "{upstream} {realm}"
             );
+        }
+    }
+
+    /// Audit R30: every Docker Hub host an upstream may name has the built-in token server,
+    /// and nothing else gets it.
+    #[test]
+    fn every_docker_hub_host_has_the_builtin_token_server() {
+        let url = |u: &str| Url::parse(u).unwrap();
+        let realm = url("https://auth.docker.io/token");
+        for (upstream, ok) in [
+            ("https://registry-1.docker.io", true),
+            ("https://index.docker.io", true),
+            ("https://docker.io", true),
+            ("https://INDEX.docker.io/", true),
+            ("https://mirror.example", false),
+            ("https://docker.io.example", false),
+        ] {
+            assert_eq!(realm_allowed(&realm, &url(upstream), &[]), ok, "{upstream}");
+        }
+    }
+
+    /// Audit R31: a `token_hosts` entry naming the default port of https admits its realm,
+    /// written with or without the port; another port still needs its own entry.
+    #[test]
+    fn a_token_host_with_the_default_port_matches_its_realm() {
+        let url = |u: &str| Url::parse(u).unwrap();
+        let mut entry: crate::config::DockerUpstream =
+            toml::from_str(r#"url = "https://reg.example""#).unwrap();
+        entry.token_hosts = vec![" Tok.Example:443 ".into(), "other.example:8443".into()];
+        let auth = DockerAuth::default().with_token_hosts(&[entry]);
+        let listed = &auth.token_hosts["https://reg.example"];
+        let own = url("https://reg.example");
+        for (realm, ok) in [
+            ("https://tok.example:443/token", true),
+            ("https://tok.example/token", true),
+            ("https://tok.example:8443/token", false),
+            ("http://tok.example/token", false),
+            ("https://other.example:8443/token", true),
+            ("https://other.example/token", false),
+        ] {
+            assert_eq!(realm_allowed(&url(realm), &own, listed), ok, "{realm}");
         }
     }
 

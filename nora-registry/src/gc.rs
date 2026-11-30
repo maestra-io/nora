@@ -15,7 +15,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use prometheus::{
     register_histogram, register_int_counter, register_int_gauge, Histogram, IntCounter, IntGauge,
@@ -205,8 +205,11 @@ async fn durably_confirmed(storage: &Storage, key: &str, meta: &FileMeta, grace_
         warn!("GC: cannot record the confirmation of {key}, answering absent: {e}");
         return false;
     }
-    if let Some(intent) = storage.stat(&format!("{GC_DELETING_PREFIX}{key}")).await {
-        if now_unix_secs().saturating_sub(intent.modified) < GC_INTENT_TTL_SECS {
+    match marker_written(storage, &format!("{GC_DELETING_PREFIX}{key}")).await {
+        Ok(Some(at)) if now_unix_secs().saturating_sub(at) < GC_INTENT_TTL_SECS => return false,
+        Ok(_) => {}
+        Err(e) => {
+            warn!("GC: cannot read the delete intent of {key}, answering absent: {e}");
             return false;
         }
     }
@@ -287,32 +290,162 @@ pub(crate) fn forget_old_confirmations(grace_secs: u64) {
         .retain(|_, at| at.elapsed().as_secs() < grace_secs / 2);
 }
 
-/// The sweep half of the handshake (see [`durably_confirmed`]) for a Docker orphan, called
-/// under its publish lock: whether a client in any process was told within the grace that it
-/// exists. Outside a dry run the intent is written first, and stays for the caller to remove
-/// after its delete.
+/// When the handshake marker `marker` was written: `None` when it is absent, an error when the
+/// store does not answer (R36). `stat` finds nothing on a failed read too, so a read decides,
+/// as in [`eviction_pending`]; one the read finds counts as written now, which keeps the blob
+/// on both sides of the handshake.
+async fn marker_written(
+    storage: &Storage,
+    marker: &str,
+) -> Result<Option<u64>, crate::storage::StorageError> {
+    if let Some(meta) = storage.stat(marker).await {
+        return Ok(Some(meta.modified));
+    }
+    match storage.get(marker).await {
+        Err(crate::storage::StorageError::NotFound) => Ok(None),
+        Err(e) => Err(e),
+        Ok(_) => Ok(Some(now_unix_secs())),
+    }
+}
+
+/// The sweep half of the handshake (see [`durably_confirmed`]) for a Docker blob, called
+/// under its publish lock after the deleter wrote its [`Intent`]: whether a client in any
+/// process was told within the grace that it exists. A confirmation the store does not answer
+/// for is an error, which keeps the blob.
 async fn confirmed_in_storage(
     storage: &Storage,
     key: &str,
     grace_secs: u64,
-    dry_run: bool,
 ) -> Result<bool, crate::storage::StorageError> {
-    if !dry_run {
-        let intent = format!("{GC_DELETING_PREFIX}{key}");
-        storage
-            .put(&intent, now_unix_secs().to_string().as_bytes())
-            .await?;
-    }
-    let marker = storage.stat(&format!("{GC_CONFIRMED_PREFIX}{key}")).await;
-    Ok(marker.is_some_and(|m| now_unix_secs().saturating_sub(m.modified) < grace_secs))
+    let at = marker_written(storage, &format!("{GC_CONFIRMED_PREFIX}{key}")).await?;
+    Ok(at.is_some_and(|at| now_unix_secs().saturating_sub(at) < grace_secs))
 }
 
-/// Remove a sweep's own intent. One that stays is ignored after its TTL and purged once its
-/// blob is gone.
-async fn drop_intent(storage: &Storage, intent: &str) {
-    if let Err(e) = storage.delete(intent).await {
-        warn!("GC: deleting the intent {intent} failed, it expires: {e}");
+/// A deleter's intent on `key` (`<GC_DELETING_PREFIX><key>`): written before its checks and
+/// dropped after its delete. One deleter at a time holds it (a sweep, an eviction or a blob
+/// `DELETE`, in any process): a second one neither overwrites nor drops it while the first
+/// one's delete may be pending, so pushes and imports keep seeing it until that delete ends.
+struct Intent {
+    path: String,
+    body: String,
+    at: Instant,
+}
+
+impl Intent {
+    /// Write it, unless another deleter's intent younger than the TTL is there (`None`). One
+    /// past the TTL (a crashed deleter's, or one from before intents named their writer) is
+    /// taken over by compare-and-swap.
+    async fn write(
+        storage: &Storage,
+        key: &str,
+    ) -> Result<Option<Self>, crate::storage::StorageError> {
+        let path = format!("{GC_DELETING_PREFIX}{key}");
+        let body = format!("{} {}", now_unix_secs(), uuid::Uuid::new_v4());
+        let bytes = || axum::body::Bytes::from(body.clone());
+        let at = Instant::now();
+        if storage.put_if_absent(&path, bytes()).await? {
+            return Ok(Some(Self { path, body, at }));
+        }
+        let (held, version) = match storage.get_versioned(&path).await {
+            Ok(found) => found,
+            Err(crate::storage::StorageError::NotFound) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let written = std::str::from_utf8(&held)
+            .ok()
+            .and_then(|held| held.split(' ').next()?.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        if now_unix_secs().saturating_sub(written) < GC_INTENT_TTL_SECS {
+            return Ok(None);
+        }
+        let taken = storage
+            .put_if_version(&path, bytes(), Some(&version))
+            .await?;
+        Ok(taken.then_some(Self { path, body, at }))
     }
+
+    /// Remove it while it is still this deleter's: within half the TTL nobody else can have
+    /// taken it (the margin is for the clocks of other processes); later it is read first. One
+    /// that stays is ignored after its TTL and purged once its blob is gone.
+    // ponytail: a late drop reads, then deletes; a takeover between the two is still removed.
+    // A conditional delete would close it.
+    async fn drop(self, storage: &Storage) {
+        if self.at.elapsed().as_secs() >= GC_INTENT_TTL_SECS / 2 {
+            match storage.get(&self.path).await {
+                Ok(body) if body.as_ref() == self.body.as_bytes() => {}
+                Ok(_) | Err(crate::storage::StorageError::NotFound) => return,
+                Err(e) => {
+                    warn!("GC: cannot read the intent {}, it expires: {e}", self.path);
+                    return;
+                }
+            }
+        }
+        if let Err(e) = storage.delete(&self.path).await {
+            warn!(
+                "GC: deleting the intent {} failed, it expires: {e}",
+                self.path
+            );
+        }
+    }
+}
+
+/// `delete`, run while the intent written at `at` still holds off pushes and imports: `None`
+/// once three quarters of its TTL are gone, so no request of it is sent near the time those
+/// begin to ignore the intent.
+async fn within_intent<T>(at: Instant, delete: impl std::future::Future<Output = T>) -> Option<T> {
+    let left = Duration::from_secs(GC_INTENT_TTL_SECS * 3 / 4).saturating_sub(at.elapsed());
+    tokio::time::timeout(left, delete).await.ok()
+}
+
+/// The error of a delete that did not run: the caller keeps the blob and may retry.
+fn not_now(what: &str) -> crate::storage::StorageError {
+    crate::storage::StorageError::Io(std::io::Error::other(what.to_string()))
+}
+
+/// Run `delete`, an explicit delete of the Docker blob copies `keys`, unless a client of any
+/// process was told within the grace that one exists (R37): the sweep's handshake for each
+/// key, then the delete. `Ok(None)` when a copy is confirmed; an error when the store does
+/// not answer for a confirmation, or the handshake took half the intent TTL. Either keeps the
+/// blob. No intent stays.
+pub(crate) async fn delete_unless_confirmed<T>(
+    storage: &Storage,
+    keys: &[&str],
+    grace_secs: u64,
+    delete: impl std::future::Future<Output = T>,
+) -> Result<Option<T>, crate::storage::StorageError> {
+    let at = Instant::now();
+    let mut intents = Vec::new();
+    let mut confirmed = Ok(false);
+    for key in keys {
+        match Intent::write(storage, key).await {
+            Ok(Some(intent)) => intents.push(intent),
+            Ok(None) => {
+                confirmed = Err(not_now("another delete of this blob is pending"));
+                break;
+            }
+            Err(e) => {
+                confirmed = Err(e);
+                break;
+            }
+        }
+        confirmed = confirmed_in_storage(storage, key, grace_secs).await;
+        if !matches!(confirmed, Ok(false)) {
+            break;
+        }
+    }
+    let outcome = match confirmed {
+        Ok(false) if at.elapsed().as_secs() < GC_INTENT_TTL_SECS / 2 => within_intent(at, delete)
+            .await
+            .map(Some)
+            .ok_or_else(|| not_now("the blob delete outlasted its intent")),
+        Ok(false) => Err(not_now("the delete handshake took half the intent TTL")),
+        Ok(true) => Ok(None),
+        Err(e) => Err(e),
+    };
+    for intent in intents {
+        intent.drop(storage).await;
+    }
+    outcome
 }
 
 /// Remove the handshake markers nobody reads any more: a confirmation older than the grace or
@@ -539,23 +672,37 @@ pub async fn run_gc(
         // A Docker object a client of another process was told exists (A030): the intent is
         // written first, the confirmation read second (see `durably_confirmed`).
         let docker = key.starts_with("docker/");
-        let intent = format!("{GC_DELETING_PREFIX}{key}");
         let intent_at = Instant::now();
+        let mut intent = None;
         if docker {
-            match confirmed_in_storage(storage, key, grace_secs, dry_run).await {
-                Ok(false) => {}
-                Ok(true) => {
-                    skipped_recent += 1;
-                    if !dry_run {
-                        drop_intent(storage, &intent).await;
+            if !dry_run {
+                match Intent::write(storage, key).await {
+                    Ok(Some(written)) => intent = Some(written),
+                    Ok(None) => {
+                        info!("GC: another delete of {key} is pending, this pass leaves it");
+                        skipped_recent += 1;
+                        continue;
                     }
-                    continue;
+                    Err(e) => {
+                        warn!("GC: cannot record the delete of {key}, it stays: {e}");
+                        delete_failures += 1;
+                        continue;
+                    }
                 }
-                Err(e) => {
-                    warn!("GC: cannot record the delete of {key}, it stays: {e}");
-                    delete_failures += 1;
-                    continue;
+            }
+            let confirmed = confirmed_in_storage(storage, key, grace_secs).await;
+            if !matches!(confirmed, Ok(false)) {
+                match confirmed {
+                    Err(e) => {
+                        warn!("GC: cannot read the confirmation of {key}, it stays: {e}");
+                        delete_failures += 1;
+                    }
+                    _ => skipped_recent += 1,
                 }
+                if let Some(intent) = intent {
+                    intent.drop(storage).await;
+                }
+                continue;
             }
         }
 
@@ -566,14 +713,22 @@ pub async fn run_gc(
         }
         // Confirmations ignore an intent older than its TTL: a sweep that stalled that long
         // keeps the blob rather than delete it unseen.
-        if docker && intent_at.elapsed().as_secs() >= GC_INTENT_TTL_SECS / 2 {
+        if intent.is_some() && intent_at.elapsed().as_secs() >= GC_INTENT_TTL_SECS / 2 {
             warn!("GC: the delete of {key} stalled past half the intent TTL, it stays");
             skipped_recent += 1;
-            drop_intent(storage, &intent).await;
+            if let Some(intent) = intent {
+                intent.drop(storage).await;
+            }
             continue;
         }
 
-        match storage.delete(key).await {
+        let delete = match intent {
+            Some(_) => within_intent(intent_at, storage.delete(key))
+                .await
+                .unwrap_or_else(|| Err(not_now("the delete outlasted its intent"))),
+            None => storage.delete(key).await,
+        };
+        match delete {
             Ok(()) => {
                 deleted += 1;
                 bytes_freed += meta.size;
@@ -584,8 +739,8 @@ pub async fn run_gc(
                 delete_failures += 1;
             }
         }
-        if docker {
-            drop_intent(storage, &intent).await;
+        if let Some(intent) = intent {
+            intent.drop(storage).await;
         }
     }
     GC_DELETE_FAILURES.inc_by(delete_failures);
@@ -2008,19 +2163,24 @@ async fn evict_oldest(
         let _guard = lock.lock().await;
         // A `nora import` in another process takes no lock of this one: the intent, written
         // before the checks, is what it looks for after its commit (see `eviction_pending`).
-        let intent = format!("{GC_DELETING_PREFIX}{key}");
         let handshake = !dry_run && (key.starts_with("npm/") || key.starts_with("pypi/"));
-        if handshake {
-            if let Err(e) = storage
-                .put(&intent, now_unix_secs().to_string().as_bytes())
-                .await
-            {
-                warn!("proxy-cache: cannot record the eviction of {key}, it stays: {e}");
-                failed += 1;
-                continue;
-            }
-        }
         let intent_at = Instant::now();
+        let intent = if handshake {
+            match Intent::write(storage, key).await {
+                Ok(Some(intent)) => Some(intent),
+                Ok(None) => {
+                    info!("proxy-cache: another eviction of {key} is pending, this pass leaves it");
+                    continue;
+                }
+                Err(e) => {
+                    warn!("proxy-cache: cannot record the eviction of {key}, it stays: {e}");
+                    failed += 1;
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
         // Asked again under the lock, so a publish, upload or import that landed after the
         // listing is never what is deleted, nor what a dry run lists.
         let current = match still_cached(storage, key, *size).await {
@@ -2036,8 +2196,8 @@ async fn evict_oldest(
                     warn!("proxy-cache: the store did not answer the checks of {key}, it stays");
                     unanswered += 1;
                 }
-                if handshake {
-                    drop_intent(storage, &intent).await;
+                if let Some(intent) = intent {
+                    intent.drop(storage).await;
                 }
                 continue;
             }
@@ -2045,8 +2205,8 @@ async fn evict_oldest(
         // The cache holds `current` bytes under this key now, not the listed `size`.
         bytes_to_free = bytes_to_free.saturating_add(current).saturating_sub(*size);
         if bytes_freed >= bytes_to_free {
-            if handshake {
-                drop_intent(storage, &intent).await;
+            if let Some(intent) = intent {
+                intent.drop(storage).await;
             }
             break;
         }
@@ -2054,16 +2214,23 @@ async fn evict_oldest(
             info!("[dry-run] proxy-cache evict: {} ({} bytes)", key, current);
         } else {
             // An import that does not see an intent this old may have committed unseen.
-            if handshake && intent_at.elapsed().as_secs() >= GC_INTENT_TTL_SECS / 2 {
+            if intent.is_some() && intent_at.elapsed().as_secs() >= GC_INTENT_TTL_SECS / 2 {
                 warn!(
                     "proxy-cache: the eviction of {key} stalled past half the intent TTL, it stays"
                 );
-                drop_intent(storage, &intent).await;
+                if let Some(intent) = intent {
+                    intent.drop(storage).await;
+                }
                 continue;
             }
             // Only a delete the store confirmed frees anything: a refused one is not counted,
             // so the loop goes on to the next file and the totals say what is really gone.
-            let deleted = storage.delete(key).await;
+            let deleted = match intent {
+                Some(_) => within_intent(intent_at, storage.delete(key))
+                    .await
+                    .unwrap_or_else(|| Err(not_now("the eviction outlasted its intent"))),
+                None => storage.delete(key).await,
+            };
             if deleted.is_ok() {
                 info!("proxy-cache evicted: {} ({} bytes)", key, current);
                 if key.starts_with("npm/") {
@@ -2074,8 +2241,8 @@ async fn evict_oldest(
                 }
             }
             // After the companions too: an import that commits meanwhile still sees it.
-            if handshake {
-                drop_intent(storage, &intent).await;
+            if let Some(intent) = intent {
+                intent.drop(storage).await;
             }
             if let Err(e) = deleted {
                 warn!("proxy-cache: evicting {} failed, it stays: {}", key, e);
@@ -6419,5 +6586,146 @@ mod fail_closed_tests {
         }
         let delete = send(Method::DELETE, blob_uri(&unused), String::new()).await;
         assert_eq!(delete.status(), StatusCode::ACCEPTED);
+    }
+
+    /// R36: a handshake marker the store does not answer for fails closed on both sides. The
+    /// sweep keeps a blob whose confirmation it cannot read (the stat finds nothing, or the
+    /// read fails too) and leaves no intent; a push that cannot read the sweep's live intent
+    /// is told the blob is absent. Before, both read a failed stat as "no marker".
+    #[tokio::test]
+    async fn an_unanswered_handshake_marker_fails_closed() {
+        let (storage, outage) = outage_storage();
+        let key = "docker/r36/blobs/sha256:r36";
+        let (confirmation, intent) = (
+            format!("{GC_CONFIRMED_PREFIX}{key}"),
+            format!("{GC_DELETING_PREFIX}{key}"),
+        );
+        put_all(&storage, &[key]).await;
+        storage.put(&confirmation, b"0").await.unwrap();
+        outage.age_all(30 * DAY);
+        outage.fail_stats_under(GC_CONFIRMED_PREFIX);
+        let result = gc(&storage, 7 * DAY).await;
+        assert_eq!((result.deleted, result.skipped_recent), (0, 1));
+        outage.fail_reads_of(key);
+        assert_eq!(gc(&storage, 7 * DAY).await.deleted, 0);
+        assert!(storage.stat(key).await.is_some());
+        let intents = storage.list_internal(GC_DELETING_PREFIX).await.unwrap();
+        assert!(intents.is_empty(), "{intents:?}");
+
+        outage.end();
+        outage.age_all(30 * DAY);
+        storage.delete(&confirmation).await.unwrap();
+        storage.put(&intent, b"0").await.unwrap();
+        outage.fail_stats_under(GC_DELETING_PREFIX);
+        let (gc_on, locks, keys) = (gc_on(), locks(), [key]);
+        let confirm = || confirm_blob(&gc_on, &storage, &locks, &keys);
+        assert!(confirm().await.is_none(), "intent stat unanswered");
+        outage.fail_reads_of(key);
+        assert!(confirm().await.is_none(), "intent read unanswered");
+        outage.end();
+        outage.age_all(30 * DAY);
+        storage.delete(&intent).await.unwrap();
+        assert!(confirm().await.is_some(), "no intent");
+    }
+
+    /// One deleter at a time holds a blob's intent: a second one (a blob `DELETE` here, in
+    /// another process) neither overwrites nor drops a live one, so the first one's pending
+    /// delete stays seen by pushes; it runs no delete and is told to retry. An intent past
+    /// the TTL is taken over, and its old holder's drop leaves the new holder's in place.
+    #[tokio::test]
+    async fn a_second_deleter_never_takes_or_drops_a_live_intent() {
+        let (storage, _outage) = outage_storage();
+        let key = "docker/one-deleter/blobs/sha256:one";
+        put_all(&storage, &[key]).await;
+        let first = Intent::write(&storage, key).await.unwrap().unwrap();
+        let held = storage.get(&first.path).await.unwrap();
+
+        let ran = std::sync::atomic::AtomicBool::new(false);
+        let delete = async { ran.store(true, std::sync::atomic::Ordering::SeqCst) };
+        let second = delete_unless_confirmed(&storage, &[key], 7 * DAY, delete).await;
+        assert!(second.is_err(), "{second:?}");
+        assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(storage.get(&first.path).await.unwrap(), held);
+        first.drop(&storage).await;
+        assert!(storage
+            .stat(&format!("{GC_DELETING_PREFIX}{key}"))
+            .await
+            .is_none());
+
+        let stale = Intent {
+            path: format!("{GC_DELETING_PREFIX}{key}"),
+            body: "1 crashed".into(),
+            at: Instant::now()
+                .checked_sub(Duration::from_secs(GC_INTENT_TTL_SECS))
+                .unwrap(),
+        };
+        storage
+            .put(&stale.path, stale.body.as_bytes())
+            .await
+            .unwrap();
+        let taken = Intent::write(&storage, key).await.unwrap().unwrap();
+        stale.drop(&storage).await;
+        let left = storage.get(&taken.path).await.unwrap();
+        assert_eq!(left.as_ref(), taken.body.as_bytes());
+        taken.drop(&storage).await;
+        assert!(storage
+            .stat(&format!("{GC_DELETING_PREFIX}{key}"))
+            .await
+            .is_none());
+    }
+
+    /// A delete is cut off once three quarters of its intent's TTL are gone: past that, a push
+    /// may stop honouring the intent soon.
+    #[tokio::test]
+    async fn a_delete_runs_only_while_its_intent_holds() {
+        let spent = Duration::from_secs(GC_INTENT_TTL_SECS * 3 / 4);
+        let late = Instant::now().checked_sub(spent).unwrap();
+        assert_eq!(
+            within_intent(late, std::future::pending::<()>()).await,
+            None
+        );
+        assert_eq!(within_intent(Instant::now(), async { 7 }).await, Some(7));
+    }
+
+    /// R37: a blob `DELETE` in another process than the push's honours the confirmation the
+    /// push wrote to storage, as the sweep does: 409 and the layer stays; 503 while that
+    /// confirmation cannot be read. Once it is past the grace the delete goes through. No
+    /// intent stays. Before, only the deleting process's own memory was asked.
+    #[tokio::test]
+    async fn a_blob_delete_in_another_process_keeps_a_layer_a_push_was_told_exists() {
+        use axum::http::{Method, StatusCode};
+        use sha2::Digest;
+        let (storage, outage) = outage_storage();
+        let layer = b"r37 layer";
+        let digest = format!("sha256:{}", hex::encode(sha2::Sha256::digest(layer)));
+        let key = format!("docker/r37-delete/blobs/{digest}");
+        storage.put(&key, layer).await.unwrap();
+        outage.age_all(30 * DAY);
+        let ctx = crate::test_helpers::create_test_context_with_storage_and_config(
+            storage.clone(),
+            |config| config.gc.enabled = true,
+        );
+        let uri = format!("/v2/r37-delete/blobs/{digest}");
+        let send = |method| crate::test_helpers::send(&ctx.app, method, &uri, "");
+
+        assert_eq!(send(Method::HEAD).await.status(), StatusCode::OK);
+        // The deleting process has its own, empty memory.
+        CONFIRMED_BLOBS.lock().remove(&key);
+        assert_eq!(send(Method::DELETE).await.status(), StatusCode::CONFLICT);
+        assert!(storage.stat(&key).await.is_some());
+
+        outage.fail_stats_under(GC_CONFIRMED_PREFIX);
+        outage.fail_reads_of(&key);
+        let unanswered = send(Method::DELETE).await.status();
+        assert_eq!(unanswered, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(storage.stat(&key).await.is_some());
+
+        outage.end();
+        outage.age_all(30 * DAY);
+        outage.age_markers(8 * DAY);
+        assert_eq!(send(Method::DELETE).await.status(), StatusCode::ACCEPTED);
+        assert!(storage.stat(&key).await.is_none());
+        let intents = storage.list_internal(GC_DELETING_PREFIX).await.unwrap();
+        assert!(intents.is_empty(), "{intents:?}");
     }
 }
