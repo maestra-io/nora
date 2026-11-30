@@ -171,7 +171,10 @@ A ledger or the held-version map (`deb/<repo>/.nora-meta/proxy/young.json`) that
 cannot read or parse is never taken as absent: that would date every listed file "before
 NORA" or drop every hold. The rebuild fails instead, logged at error level with the key (`deb proxy: cannot read a state object`), and the last good build stays
 served; a suite with no build yet answers 500. With the held-version map unreadable and
-not cached, `.deb` downloads of that repository answer 503 (`Retry-After: 30`).
+not cached, `.deb` downloads of that repository answer 503 (`Retry-After: 30`). A suite's
+own `state.json` that cannot be read or parsed is not taken as "no build" either: a build
+without it would have no `Date` to refuse an older generation by. The suite is not
+refreshed, its stored build stays served, and with none stored its files answer 503.
 
 A transient storage error clears on the next refresh. An object that stays unreadable
 freezes that suite (a ledger) or every suite of the repository (`young.json`), and a frozen
