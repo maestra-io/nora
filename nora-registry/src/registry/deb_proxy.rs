@@ -721,7 +721,12 @@ async fn ensure_suite(
     suite: &str,
 ) -> Result<(), Response> {
     let state_key = suite_key(repo, suite, "state.json");
-    let current: Option<SuiteState> = get_json(state, &state_key).await;
+    // An unreadable state is not "no build": a build from it would compare no Date (review
+    // R33). The last build stays served; with none stored, the client retries.
+    let current: Option<SuiteState> = match read_json(state, &state_key).await {
+        Ok(c) => c,
+        Err(_) => return last_build_or_unavailable(state, repo, suite).await,
+    };
     if current.is_some() && !needs_refresh(state, &state_key, &current).await {
         return Ok(());
     }
@@ -753,6 +758,23 @@ async fn ensure_suite(
     }
 }
 
+/// With the suite's state unreadable: its stored build is served as it is, or 503.
+async fn last_build_or_unavailable(
+    state: &AppState,
+    repo: &str,
+    suite: &str,
+) -> Result<(), Response> {
+    if state
+        .storage
+        .stat(&suite_key(repo, suite, "InRelease"))
+        .await
+        .is_some()
+    {
+        return Ok(());
+    }
+    Err(StatusCode::SERVICE_UNAVAILABLE.into_response())
+}
+
 async fn needs_refresh(state: &AppState, state_key: &str, current: &Option<SuiteState>) -> bool {
     let now = crate::cache_ttl::now_unix() as i64;
     let matured = current
@@ -780,7 +802,10 @@ async fn refresh_suite(
         Err(_) if has_build => return Ok(()),
         Err(_) => lock.lock().await,
     };
-    let current: Option<SuiteState> = get_json(state, &state_key).await;
+    let current: Option<SuiteState> = match read_json(state, &state_key).await {
+        Ok(c) => c,
+        Err(_) => return last_build_or_unavailable(state, repo, suite).await,
+    };
     if !needs_refresh(state, &state_key, &current).await {
         return Ok(());
     }
@@ -3872,6 +3897,42 @@ mod integration_tests {
         )
         .await;
         assert_eq!(served(&ctx).await.1, pkgs(&[("a", "4")]));
+    }
+
+    /// review R33: a suite state NORA cannot read is not "no build": an older generation is
+    /// not built over the served one, and with no build stored the client is told to retry.
+    #[tokio::test]
+    async fn an_unreadable_suite_state_keeps_the_generation_guard() {
+        let (key, keydir) = upstream_key();
+        let server = MockServer::start().await;
+        let (storage, outage) = outage_storage();
+        let (dir, uri) = (keydir.path().to_str().unwrap().to_string(), server.uri());
+        let ctx = create_test_context_with_storage_and_config(storage, move |cfg| {
+            cfg.deb.enabled = true;
+            cfg.deb.metadata_ttl = 0;
+            cfg.deb.upstream_keyring_dir = dir;
+            cfg.deb
+                .proxies
+                .insert("debian".into(), RepoProxyEntry::Simple(uri));
+            cfg.curation.mode = CurationMode::Enforce;
+            cfg.curation.deb.min_release_age = Some("0d".into());
+        });
+        publish_dated(&server, &key, &[("a", "2")], DATE).await;
+        assert_eq!(served(&ctx).await.1, pkgs(&[("a", "2")]));
+
+        outage.fail_reads_of("/bookworm/state.json");
+        let older = "Wed, 01 Jan 2020 00:00:00 UTC";
+        publish_dated(&server, &key, &[("a", "1")], older).await;
+        let in_release = "/deb/debian/dists/bookworm/InRelease";
+        assert_eq!(status(&ctx, in_release).await, StatusCode::OK);
+        outage.end();
+        let (release, served_now) = served(&ctx).await;
+        assert_eq!(served_now, pkgs(&[("a", "2")]));
+        assert!(release.contains(&format!("Date: {DATE}\n")), "{release}");
+
+        outage.fail_reads_of("/trixie/state.json");
+        let unbuilt = "/deb/debian/dists/trixie/InRelease";
+        assert_eq!(status(&ctx, unbuilt).await, StatusCode::SERVICE_UNAVAILABLE);
     }
 
     /// review R05: a served Release dated in the future does not refuse the next

@@ -2177,9 +2177,10 @@ pub(crate) fn same_origin(a: &str, b: &str) -> bool {
 /// Such a URL is the upstream's, not the operator's: unless `allow_private` (the registry's
 /// own switch) it never reaches a loopback, private, link-local or metadata address, on the
 /// first request, on a redirect hop or through a name that resolves to one. That client
-/// connects directly (DNS pinned, no outbound proxy, which would resolve names itself) and
-/// reads with `read_timeout_secs`; the switch gives the shared upstream client, private
-/// addresses allowed.
+/// reads with `read_timeout_secs` and connects directly, DNS pinned; with an outbound proxy
+/// set it goes through the proxy, which resolves the name, as every other upstream request
+/// does (review R35), and never to the proxy's own host. The switch gives the shared
+/// upstream client, private addresses allowed.
 pub(crate) fn content_url_client(
     state: &AppState,
     registry: &'static str,
@@ -2197,9 +2198,9 @@ pub(crate) fn content_url_client(
             .get_or_init(|| crate::build_upstream_client(&state.config.tls, true))
             .clone());
     }
-    if crate::import::http::is_blocked_url_host(url, false) {
-        // An IP literal never reaches the guard's resolver: checked here.
-        tracing::warn!(registry, url = %crate::import::http::redact_url(url), "upstream metadata names a file on a loopback/private address, refusing it (the registry's allow_private switch allows it)");
+    let proxy_hosts = crate::outbound_proxy_hosts();
+    if refused_content_host(url, &proxy_hosts) {
+        tracing::warn!(registry, url = %crate::import::http::redact_url(url), "upstream metadata names a file on a loopback/private address or the outbound proxy's host, refusing it (the registry's allow_private switch allows it)");
         return Err(StatusCode::BAD_GATEWAY);
     }
     static GUARDED: std::sync::LazyLock<
@@ -2211,18 +2212,39 @@ pub(crate) fn content_url_client(
     if let Some(client) = clients.get(&read_timeout_secs) {
         return Ok(client.clone());
     }
-    let client = crate::import::http::build_import_client(
-        &state.config.tls,
-        Duration::from_secs(10),
-        Duration::from_secs(read_timeout_secs.max(1)),
-        false,
-    )
-    .map_err(|e| {
-        tracing::error!(registry, error = %e, "no SSRF-guarded client, refusing a download");
-        StatusCode::BAD_GATEWAY
-    })?;
+    let read_timeout = Duration::from_secs(read_timeout_secs.max(1));
+    let client =
+        guarded_content_client(&state.config.tls, read_timeout, proxy_hosts).map_err(|e| {
+            tracing::error!(registry, error = %e, "no SSRF-guarded client, refusing a download");
+            StatusCode::BAD_GATEWAY
+        })?;
     clients.insert(read_timeout_secs, client.clone());
     Ok(client)
+}
+
+/// A file URL [`content_url_client`] refuses: an IP literal never reaches the guard's
+/// resolver, and the resolver lets the outbound proxies' names through.
+fn refused_content_host(url: &str, proxy_hosts: &[String]) -> bool {
+    let host = reqwest::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string));
+    crate::import::http::is_blocked_url_host(url, false)
+        || host.is_some_and(|h| proxy_hosts.iter().any(|p| p.eq_ignore_ascii_case(&h)))
+}
+
+/// The guarded client of [`content_url_client`]: direct and DNS pinned with no outbound proxy
+/// set, else through the proxy (a direct client cannot leave a proxy-only network).
+fn guarded_content_client(
+    tls: &crate::config::TlsConfig,
+    read_timeout: Duration,
+    proxy_hosts: Vec<String>,
+) -> Result<reqwest::Client, String> {
+    if proxy_hosts.is_empty() {
+        crate::import::http::build_import_client(tls, Duration::from_secs(10), read_timeout, false)
+    } else {
+        crate::build_guarded_proxied_client(tls, read_timeout, proxy_hosts)
+            .map_err(|e| e.to_string())
+    }
 }
 
 /// [`proxy_fetch_artifact`] over `client` instead of the shared one (a file URL an
@@ -3631,6 +3653,49 @@ pub(crate) async fn proxy_fetch_conditional(
 mod tests {
     use super::*;
     use crate::registry_type::RegistryType;
+
+    /// review R35: the file URL client under an outbound proxy refuses the proxy's own host
+    /// and private addresses, on the first request and on a redirect hop.
+    #[tokio::test]
+    async fn the_proxied_file_url_client_keeps_the_guard() {
+        use wiremock::matchers::path;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let proxies = vec!["egress-proxy".to_string()];
+        assert!(refused_content_host(
+            "http://EGRESS-PROXY:3128/a.whl",
+            &proxies
+        ));
+        assert!(refused_content_host("http://10.0.0.1/a.whl", &proxies));
+        assert!(!refused_content_host(
+            "https://files.example/a.whl",
+            &proxies
+        ));
+        assert!(!refused_content_host("https://files.example/a.whl", &[]));
+
+        let server = MockServer::start().await;
+        Mock::given(path("/ok"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        let port = server.address().port();
+        for (hop, to) in [
+            ("/private", "http://10.0.0.1/ok".to_string()),
+            ("/loopback", format!("http://localhost:{port}/ok")),
+        ] {
+            Mock::given(path(hop))
+                .respond_with(ResponseTemplate::new(302).insert_header("location", to.as_str()))
+                .mount(&server)
+                .await;
+        }
+        let tls = crate::config::TlsConfig::default();
+        let client = guarded_content_client(&tls, Duration::from_secs(5), proxies).unwrap();
+        let ok = client.get(format!("{}/ok", server.uri())).send().await;
+        assert_eq!(ok.unwrap().status(), 200);
+        for hop in ["/private", "/loopback"] {
+            let refused = client.get(format!("{}{hop}", server.uri())).send().await;
+            assert!(refused.is_err(), "{hop}: {refused:?}");
+        }
+    }
 
     /// A 403 that says it is a rate limit backs off (503 + Retry-After, a breaker
     /// failure); any other 403 stays a refusal (audit A065).

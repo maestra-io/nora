@@ -855,6 +855,20 @@ pub(crate) fn build_upstream_client(tls: &TlsConfig, allow_private: bool) -> req
     )
 }
 
+/// [`build_upstream_client`] refusing private addresses, reading with `read_timeout`, through
+/// the outbound proxies `proxy_hosts` names: the client for a file URL an upstream names when
+/// the only way out may be the proxy (review R35).
+pub(crate) fn build_guarded_proxied_client(
+    tls: &TlsConfig,
+    read_timeout: std::time::Duration,
+    proxy_hosts: Vec<String>,
+) -> reqwest::Result<reqwest::Client> {
+    let redirect = reqwest::redirect::Policy::default();
+    http_client_builder(tls, None, false, redirect, false, proxy_hosts)
+        .read_timeout(read_timeout)
+        .build()
+}
+
 /// The client that follows a redirect only on the origin (scheme, host and port) of the URL
 /// asked, up to reqwest's default ten hops, for a format whose upstream names a private package
 /// in the path: a hop to another origin is handed back unfollowed, so that name and the request
