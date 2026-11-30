@@ -1545,12 +1545,17 @@ fn upload_allowed(state: &AppState, kind: &MavenPathKind) -> bool {
 }
 
 /// A SNAPSHOT version's own metadata (`g/a/1.0-SNAPSHOT/maven-metadata.xml`) belongs to the
-/// artifact `g/a`, as the jar beside it does: its `(group_path, artifact_id)`.
+/// artifact `g/a`, as the jar beside it does: its `(group_path, artifact_id)`. The path alone
+/// cannot tell it from the artifact metadata of an artifact ID ending in `-SNAPSHOT`
+/// (`com/corp/lib-SNAPSHOT/maven-metadata.xml`), which must keep its own coordinate: only a
+/// segment that starts like a version (a digit) is read as one.
+// ponytail: an artifact ID like `1.0-SNAPSHOT` still reads as a version; telling them apart
+// needs the metadata body, which is read only after the scope check (A072).
 fn snapshot_metadata_owner<'a>(
     group_path: &'a str,
     artifact_id: &str,
 ) -> Option<(&'a str, &'a str)> {
-    is_snapshot(artifact_id)
+    (is_snapshot(artifact_id) && artifact_id.starts_with(|c: char| c.is_ascii_digit()))
         .then(|| group_path.rsplit_once('/'))
         .flatten()
 }

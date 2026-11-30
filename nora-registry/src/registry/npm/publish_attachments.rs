@@ -535,3 +535,81 @@ async fn a_failed_deprecate_puts_its_version_documents_back() {
         assert_eq!(doc["versions"][version]["deprecated"], "use 2", "{doc}");
     }
 }
+
+/// Review R29: under a lowered `npm.max_document_kb`, a deprecate that shortens the message of
+/// an oversized version document goes through; one that lengthens it is still refused.
+#[tokio::test]
+async fn a_deprecate_may_shrink_a_document_over_a_lowered_limit() {
+    const KIB: usize = 1024;
+    let (storage, _) = crate::test_helpers::op_counting_storage();
+    let at = |document_kb: u64| {
+        crate::test_helpers::create_test_context_with_storage_and_config(
+            storage.clone(),
+            move |cfg| cfg.npm.max_document_kb = document_kb,
+        )
+    };
+    let wide = at(128);
+    assert_eq!(
+        publish_sized(&wide, "dep", "1.0.0", 50 * KIB, 0).await,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        deprecate(&wide, "dep", "1.0.0", 30 * KIB).await,
+        StatusCode::OK
+    );
+    let narrow = at(64);
+    assert_eq!(
+        deprecate(&narrow, "dep", "1.0.0", 31 * KIB).await,
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+    assert_eq!(
+        deprecate(&narrow, "dep", "1.0.0", 20 * KIB).await,
+        StatusCode::OK
+    );
+}
+
+/// Review R29: a version document another writer changes while a deprecate runs is neither
+/// overwritten nor rolled back by it: the deprecate answers 409 and leaves that write.
+#[tokio::test]
+async fn a_deprecate_never_overwrites_a_concurrent_write() {
+    let (storage, ops) = crate::test_helpers::op_counting_storage();
+    let ctx = crate::test_helpers::create_test_context_with_storage(storage);
+    for version in ["1.0.0", "1.0.1"] {
+        assert_eq!(
+            publish_sized(&ctx, "dep", version, 0, 0).await,
+            StatusCode::CREATED
+        );
+    }
+    let body = serde_json::to_vec(&serde_json::json!({
+        "name": "dep",
+        "versions": {
+            "1.0.0": { "deprecated": "use 2" },
+            "1.0.1": { "deprecated": "use 2" },
+        },
+    }))
+    .unwrap();
+    let (first, second) = ("npm/dep/versions/1.0.0.json", "npm/dep/versions/1.0.1.json");
+    // The deprecate has written 1.0.0 and waits to write 1.0.1 when the other writer stores
+    // both documents.
+    ops.hold_next_put(second);
+    let app = ctx.app.clone();
+    let answer = tokio::spawn(async move {
+        send(&app, Method::PUT, "/npm/dep", Body::from(body))
+            .await
+            .status()
+    });
+    ops.put_parked().await;
+    let theirs = br#"{"name":"dep","version":"1.0.0","dist":{},"deprecated":"theirs"}"#;
+    for key in [first, second] {
+        ctx.state.storage.put(key, theirs).await.unwrap();
+    }
+    ops.release_put();
+    assert_eq!(answer.await.unwrap(), StatusCode::CONFLICT);
+    for key in [first, second] {
+        assert_eq!(
+            &ctx.state.storage.get(key).await.unwrap()[..],
+            theirs,
+            "{key}"
+        );
+    }
+}

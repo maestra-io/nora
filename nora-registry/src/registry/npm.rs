@@ -4280,12 +4280,12 @@ async fn deprecate_versions(
     }
     let lock = state.publish_lock(&published_packument_key(name));
     let _guard = lock.lock().await;
-    // Each rewritten version document: (key, stored bytes, new bytes). Nothing is written
-    // until every one is within `max_document`.
+    // Each rewritten version document: (key, stored bytes, its version, new bytes). Nothing
+    // is written until every one is within `max_document`.
     let mut rewrites = Vec::new();
     for (ver, data) in versions {
         let key = format!("npm/{name}/versions/{ver}.json");
-        let Ok(old) = state.storage.get(&key).await else {
+        let Ok((old, version)) = state.storage.get_versioned(&key).await else {
             continue;
         };
         let Ok(mut stored) = serde_json::from_slice::<serde_json::Value>(&old) else {
@@ -4310,56 +4310,67 @@ async fn deprecate_versions(
         } else {
             obj.insert("deprecated".into(), wanted.into());
         }
+        let Ok(bytes) = serde_json::to_vec(&stored) else {
+            continue;
+        };
         // A092: the document the message lands in stays within the bound, not only the
-        // message (a clear only shrinks it).
-        if !wanted.is_empty() {
+        // message; one that does not grow is let through (the way back under a lowered limit).
+        if bytes.len() > old.len() {
             if let Err(refused) =
                 check_document_size(&format!("version {ver}"), &stored, max_document(state))
             {
                 return refused.into_response();
             }
         }
-        let Ok(bytes) = serde_json::to_vec(&stored) else {
-            continue;
-        };
-        rewrites.push((key, old, bytes));
+        rewrites.push((key, old, version, Bytes::from(bytes)));
     }
-    // A deprecate that does not commit puts every version document back, so a retry never
-    // starts from a half-applied one (and its `grew` sees the whole growth).
-    let restore = || async {
-        for (key, old, _) in &rewrites {
-            if let Err(e) = state.storage.put(key, old).await {
-                tracing::error!(key = %key, error = %e, "npm deprecate: failed to restore a version document");
+    // Every write is a compare-and-swap against the version read above, so a write of
+    // another replica in between is never overwritten: the deprecate answers 409 instead.
+    let mut written = 0;
+    for (key, _, version, bytes) in &rewrites {
+        match state
+            .storage
+            .put_if_version(key, bytes.clone(), Some(version))
+            .await
+        {
+            Ok(true) => written += 1,
+            Ok(false) => {
+                restore_deprecated(state, &rewrites[..written]).await;
+                return (
+                    StatusCode::CONFLICT,
+                    format!("{key} changed during the deprecate, retry"),
+                )
+                    .into_response();
             }
-        }
-    };
-    for (key, _, bytes) in &rewrites {
-        if state.storage.put(key, bytes).await.is_err() {
-            restore().await;
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            Err(_) => {
+                restore_deprecated(state, &rewrites[..written]).await;
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
         }
     }
     let packument = match assemble_packument(&state.storage, name).await {
         Ok(bytes) => bytes,
         Err(unassembled) => {
             tracing::error!(registry = "npm", package = %name, reason = %unassembled, "packument not regenerated");
-            restore().await;
+            restore_deprecated(state, &rewrites).await;
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
     };
     // A092: a deprecate that grows the packument past `max_packument` is refused, and its
     // documents put back; one that only shrinks it is let through (it is the way back under).
-    let grew = rewrites.iter().any(|(_, old, new)| new.len() > old.len());
+    let grew = rewrites
+        .iter()
+        .any(|(_, old, _, new)| new.len() > old.len());
     let limit = max_packument(state);
     if grew && limit > 0 && packument.len() > limit {
-        restore().await;
+        restore_deprecated(state, &rewrites).await;
         return packument_too_large(name, packument.len(), limit).into_response();
     }
     if store_assembled_packument(&state.storage, name, &packument)
         .await
         .is_err()
     {
-        restore().await;
+        restore_deprecated(state, &rewrites).await;
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
     let actor = crate::auth::audit_actor(user);
@@ -4367,6 +4378,34 @@ async fn deprecate_versions(
         .audit
         .log(AuditEntry::new("deprecate", actor, name, "npm", ""));
     axum::Json(serde_json::json!({})).into_response()
+}
+
+/// Put back the version documents of a deprecate that does not commit, so a retry never
+/// starts from a half-applied one (and its packument bound sees the whole growth). A document
+/// is put back only while it still holds what the deprecate wrote: a later write of another
+/// replica stays.
+async fn restore_deprecated(state: &AppState, written: &[(String, Bytes, String, Bytes)]) {
+    for (key, old, _, new) in written {
+        let restored = match state.storage.get_versioned(key).await {
+            Ok((current, version)) if current == *new => {
+                state
+                    .storage
+                    .put_if_version(key, old.clone(), Some(&version))
+                    .await
+            }
+            Ok(_) => Ok(false),
+            Err(e) => Err(e),
+        };
+        match restored {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::warn!(key = %key, "npm deprecate: a version document changed since, left as is")
+            }
+            Err(e) => {
+                tracing::error!(key = %key, error = %e, "npm deprecate: failed to restore a version document")
+            }
+        }
+    }
 }
 
 // ============================================================================

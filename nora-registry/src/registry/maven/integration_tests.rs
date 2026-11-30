@@ -86,16 +86,39 @@ async fn a_publisher_scoped_to_an_artifact_writes_its_snapshot_metadata() {
         .await;
         assert_eq!(resp.status(), StatusCode::CREATED, "{path}");
     }
-    // A release version's directory is no artifact of its own.
-    let resp = super::upload(
-        State(ctx.state.clone()),
-        Path("com/corp/lib/1.0/maven-metadata.xml".to_string()),
-        Extension(scoped),
-        None,
-        Body::from("release"),
-    )
-    .await;
-    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    // A release version's directory is no artifact of its own, and the metadata of an
+    // artifact ID ending in `-SNAPSHOT` keeps its own coordinate: in scope for exactly that
+    // artifact, out of scope for its group's `com/corp`.
+    let scope = |pattern: &str| {
+        NamespaceAuthority::from_oidc_scope("ci", &[pattern.to_string()], ScopeEnforcement::Enforce)
+    };
+    for (authority, path, status) in [
+        (
+            scoped,
+            "com/corp/lib/1.0/maven-metadata.xml",
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            scope("com/corp"),
+            "com/corp/lib-SNAPSHOT/maven-metadata.xml",
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            scope("com/corp/lib-SNAPSHOT"),
+            "com/corp/lib-SNAPSHOT/maven-metadata.xml",
+            StatusCode::CREATED,
+        ),
+    ] {
+        let resp = super::upload(
+            State(ctx.state.clone()),
+            Path(path.to_string()),
+            Extension(authority),
+            None,
+            Body::from("metadata"),
+        )
+        .await;
+        assert_eq!(resp.status(), status, "{path}");
+    }
 }
 use axum::body::Body;
 use axum::http::{header, Method, StatusCode};
