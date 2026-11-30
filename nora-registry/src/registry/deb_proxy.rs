@@ -1095,6 +1095,8 @@ async fn build_suite(
             }
             for s in current_st.iter_mut().chain(retired.iter_mut()) {
                 if let Some(&t) = earliest.get(&s.filename) {
+                    // Only other content seen under the name: a first build dates it now.
+                    let t = t.min(now);
                     if first || t < s.first_seen {
                         s.first_seen = t;
                         if let Some(v) = seen.get_mut(&s.filename) {
@@ -1372,7 +1374,8 @@ async fn earliest_seen(
     Ok(earliest)
 }
 
-/// Fold the dates `ledger` gives `files` into `earliest`.
+/// Fold the dates `ledger` gives `files` into `earliest`. A file the ledger saw only other
+/// content under gets `i64::MAX`: known, so not "before NORA", but not dated by it.
 fn merge_dates(
     earliest: &mut HashMap<String, i64>,
     ledger: &Ledger,
@@ -1382,10 +1385,12 @@ fn merge_dates(
         .map(|(f, t)| (f, *t, ledger.digests.get(f).map_or("", String::as_str)))
         .chain((ledger.retired.iter()).map(|s| (&s.filename, s.first_seen, s.digest.as_str())));
     for (f, t, digest) in dates {
-        if files.get(f).is_some_and(|d| same_content(d, digest)) {
-            let e = earliest.entry(f.clone()).or_insert(t);
-            *e = (*e).min(t);
-        }
+        let Some(d) = files.get(f) else {
+            continue;
+        };
+        let t = if same_content(d, digest) { t } else { i64::MAX };
+        let e = earliest.entry(f.clone()).or_insert(t);
+        *e = (*e).min(t);
     }
 }
 
@@ -1444,7 +1449,8 @@ async fn update_young(
             let engine = &curation.curation_engine;
             for m in held.values_mut() {
                 m.retain(|f, (name, version, seen)| {
-                    let Some(&t) = earliest.get(f) else {
+                    // i64::MAX: only other content was seen under the name, no date.
+                    let Some(&t) = earliest.get(f).filter(|&&t| t < i64::MAX) else {
                         return true;
                     };
                     *seen = (*seen).min(t);
@@ -3244,6 +3250,33 @@ mod integration_tests {
         assert!(held_files(&ctx).await.contains(k1));
         let get = format!("/deb/debian/{k1}");
         assert_eq!(status(&ctx, &get).await, StatusCode::FORBIDDEN);
+    }
+
+    /// audit A047: an index's first build dates what it lists "before NORA", but not new
+    /// content under a Filename another ledger saw with other content.
+    #[tokio::test]
+    async fn a_first_build_holds_other_content_under_a_known_filename() {
+        let (key, keydir) = upstream_key();
+        let server = MockServer::start().await;
+        let ctx = content_ctx(&server, &keydir);
+        let k1 = "pool/main/k_1_amd64.deb";
+        let ledger = super::Ledger {
+            seen: [(k1.to_string(), 0)].into(),
+            digests: [(k1.to_string(), super::sha256_hex(b"K-OLD"))].into(),
+            ..Default::default()
+        };
+        let updates = super::ledger_key("debian", "updates", "main", "amd64");
+        super::put_json(&ctx.state, &updates, &ledger)
+            .await
+            .unwrap();
+        let entries = [
+            ("k", "1", k1, "K-NEW"),
+            ("m", "1", "pool/main/m_1_amd64.deb", "M"),
+        ];
+        mount_content(&server, &key, "security", &entries).await;
+        let (_, pkgs) = served_in(&ctx, "security", "main").await;
+        assert_eq!(pkgs, [("m".into(), "1".into())], "only m predates NORA");
+        assert!(held_files(&ctx).await.contains(k1));
     }
 
     /// audit A047: a ledger written during the build dates a held file only for the

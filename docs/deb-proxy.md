@@ -108,7 +108,8 @@ serves is dropped.
 A date belongs to the file's content, not only to its name: each ledger records the
 stanza's `SHA256` (a hash of the stanza when it has none) next to the date. A stanza
 whose content differs from the one recorded under its `Filename` is a new file, first
-seen now and held for `min_release_age`; a ledger that saw other content under that name
+seen now and held for `min_release_age`, also in an index's first build, which otherwise
+dates what it lists as older than NORA; a ledger that saw other content under that name
 neither dates it nor, serving that other content, releases its hold. NORA logs
 `deb proxy: pool file content changed under a known Filename` with the repository, suite,
 path and both digests. A ledger written before digests were recorded keeps its dates.
