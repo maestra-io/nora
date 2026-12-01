@@ -463,9 +463,16 @@ pub(crate) type DebYoungCache = HashMap<
 >;
 
 /// deb proxy dated pool files: repository → (checked at, its ledger listing as (key, size,
-/// modified) when last read, every pool file those ledgers date).
-pub(crate) type DebDatedCache =
-    HashMap<String, (Instant, Vec<(String, u64, u64)>, Arc<HashSet<String>>)>;
+/// modified) when last read, every pool file those ledgers date, with its stanza's Package and
+/// Version when the file name does not spell them).
+pub(crate) type DebDatedCache = HashMap<
+    String,
+    (
+        Instant,
+        Vec<(String, u64, u64)>,
+        Arc<HashMap<String, Option<(String, String)>>>,
+    ),
+>;
 
 #[derive(Clone)]
 pub struct AppState {

@@ -462,6 +462,10 @@ struct Ledger {
     /// The digest of each `seen` file (audit A047).
     #[serde(default)]
     digests: BTreeMap<String, String>,
+    /// The stanza's Package and Version of each `seen` file whose name does not spell them
+    /// ([`unspelled`]): the download gate judges those, as the index did (review R66).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    stanzas: BTreeMap<String, (String, String)>,
 }
 
 impl Ledger {
@@ -481,6 +485,18 @@ impl Ledger {
         let t = *self.seen.get(file)?;
         same_content(self.digest(file), digest).then_some(t)
     }
+}
+
+/// A stanza's Package and Version when its Filename is not `{Package}_{Version}_{arch}.deb`
+/// (the version without its epoch): Elastic's `elasticsearch-8.19.3-amd64.deb` names neither.
+fn unspelled(s: &Stanza) -> Option<(String, String)> {
+    let (name, version, ..) = pool_package(&s.filename);
+    let bare = s
+        .version
+        .split_once(':')
+        .map_or(s.version.as_str(), |(_, v)| v);
+    let spelled = name == s.name && (version == s.version || version == bare);
+    (!spelled).then(|| (s.name.clone(), s.version.clone()))
 }
 
 /// Date `current` from `prev` (its `seen`, else its `retired`, for the same content; a
@@ -669,7 +685,13 @@ struct SuiteState {
     /// The curation rules of the build ([`crate::curation::CurationEngine::rules_id`]).
     #[serde(default)]
     rules: String,
+    /// [`LEDGER_FORMAT`] of the ledgers the build wrote: an older one is rebuilt.
+    #[serde(default)]
+    ledger_format: u32,
 }
+
+/// 1: ledgers record the stanza of a file its name does not spell (review R66).
+const LEDGER_FORMAT: u32 = 1;
 
 /// Held versions per index: filename → (name, version, first_seen).
 type Young = BTreeMap<String, BTreeMap<String, (String, String, i64)>>;
@@ -916,6 +938,7 @@ async fn build_suite(
         if cur.upstream_sha == upstream_sha
             && cur.matures_at.is_none_or(|t| now < t)
             && cur.rules == engine.rules_id()
+            && cur.ledger_format == LEDGER_FORMAT
         {
             // Unchanged: rewrite the state to restart its TTL.
             return put_json(state, &state_key, cur)
@@ -1196,11 +1219,15 @@ async fn build_suite(
         let digests = (current_st.iter())
             .map(|s| (s.filename.clone(), s.digest.clone()))
             .collect();
+        let stanzas = (current_st.iter())
+            .filter_map(|s| unspelled(s).map(|p| (s.filename.clone(), p)))
+            .collect();
         let ledger = Ledger {
             upstream: Some((path.clone(), hash)),
             seen,
             retired,
             digests,
+            stanzas,
         };
         ledgers_out.push((ukey, (!unchanged).then_some(data), lkey, ledger));
     }
@@ -1311,6 +1338,7 @@ async fn build_suite(
         plain,
         upstream_date: upstream_date.or(served_date),
         rules: engine.rules_id().to_string(),
+        ledger_format: LEDGER_FORMAT,
     };
     put_json(state, &state_key, &new_state)
         .await
@@ -1609,7 +1637,7 @@ async fn forget_dated(state: &AppState, repo: &str) {
 /// build can drop a date as well as add one.
 // ponytail: one in-memory set of every ledgered filename per repository (Ubuntu main +
 // universe is ~10^5 names, a few tens of MiB); an on-disk filename index if that grows.
-async fn dated(state: &AppState, repo: &str) -> Result<Arc<HashSet<String>>, String> {
+async fn dated(state: &AppState, repo: &str) -> Result<Arc<DatedFiles>, String> {
     let fresh = || match state.deb_dated.lock().get(repo) {
         Some((at, _, files)) if at.elapsed() < YOUNG_TTL => Some(files.clone()),
         _ => None,
@@ -1642,13 +1670,31 @@ async fn dated(state: &AppState, repo: &str) -> Result<Arc<HashSet<String>>, Str
             return Ok(files);
         }
     }
-    let mut files = HashSet::new();
+    let mut files = DatedFiles::new();
     for (key, ..) in &listing {
         let Some(ledger) = read_json::<Ledger>(state, key).await? else {
             continue;
         };
-        files.extend(ledger.seen.into_keys());
-        files.extend(ledger.retired.into_iter().map(|s| s.filename));
+        let Ledger {
+            seen,
+            retired,
+            mut stanzas,
+            ..
+        } = ledger;
+        let seen = seen.into_keys().map(|f| {
+            let stanza = stanzas.remove(&f);
+            (f, stanza)
+        });
+        let retired = retired.into_iter().map(|s| {
+            let stanza = unspelled(&s);
+            (s.filename, stanza)
+        });
+        for (f, stanza) in seen.chain(retired) {
+            let known = files.entry(f).or_default();
+            if known.is_none() {
+                *known = stanza;
+            }
+        }
     }
     let files = Arc::new(files);
     state
@@ -1664,11 +1710,16 @@ async fn dated(state: &AppState, repo: &str) -> Result<Arc<HashSet<String>>, Str
 /// A hold: package name, version, first sighting.
 type Hold = (String, String, i64);
 
+/// Every pool file the ledgers date, with its stanza's Package and Version when its name
+/// does not spell them.
+type DatedFiles = HashMap<String, Option<(String, String)>>;
+
 /// What NORA knows of a pool file across every `[deb.proxies]` repository: one pool can be
 /// served through an entry other than the one whose suites list it.
 enum Sighting {
     Held(Hold),
-    Dated,
+    /// With the stanza's Package and Version when the file name does not spell them.
+    Dated(Option<(String, String)>),
     Undated,
 }
 
@@ -1711,8 +1762,9 @@ async fn sighting(
         // And after them, by the same repository: a build drops a hold only once its
         // ledgers no longer date the file, so a date it gave both times was not dropped with
         // a hold read in between, and one it added since was not paired with an older read.
-        if !dating_repos(state, &before, path).await.is_empty() {
-            return Ok((Sighting::Dated, foreign));
+        if let Some(r) = dating_repos(state, &before, path).await.first() {
+            let stanza = (dated(state, r).await.ok()).and_then(|f| f.get(path).cloned().flatten());
+            return Ok((Sighting::Dated(stanza), foreign));
         }
     }
     Ok((Sighting::Undated, foreign))
@@ -1722,7 +1774,7 @@ async fn sighting(
 async fn dating_repos<'a>(state: &AppState, repos: &[&'a str], path: &str) -> Vec<&'a str> {
     let mut found = Vec::new();
     for r in repos {
-        if (dated(state, r).await).is_ok_and(|f| f.contains(path)) {
+        if (dated(state, r).await).is_ok_and(|f| f.contains_key(path)) {
             found.push(*r);
         }
     }
@@ -1892,7 +1944,7 @@ pub(crate) async fn held_gate(
     };
     let own = match found {
         Sighting::Held(hold) => Some(hold),
-        Sighting::Dated | Sighting::Undated => None,
+        Sighting::Dated(_) | Sighting::Undated => None,
     };
     let curation = state.curation();
     let engine = &curation.curation_engine;
@@ -1968,9 +2020,11 @@ pub(crate) async fn package_gate(
     }
     match found {
         Sighting::Held((name, version, first_seen)) => check(&name, version, Some(first_seen)),
-        // Dated and held by no age: the rules on its name and version decide. The file name
-        // has no epoch; curation compares Debian versions without one.
-        Sighting::Dated => check(name, version.to_string(), None),
+        // Dated and held by no age: the rules on its stanza's name and version decide, as
+        // they did for the index (review R66); a file name spelling them has no epoch, and
+        // curation compares Debian versions without one.
+        Sighting::Dated(Some((name, version))) => check(&name, version, None),
+        Sighting::Dated(None) => check(name, version.to_string(), None),
         Sighting::Undated if judged => {
             tracing::warn!(repo, path, "[AUDIT] deb: undated pool file");
             let date = engine.judged_release_date(RegistryType::Deb, true, None);
@@ -2032,6 +2086,7 @@ mod tests {
             seen,
             retired: vec![],
             digests: Default::default(),
+            stanzas: Default::default(),
         };
         let mut cur = vec![st("a", "2", 0)];
         let (seen, retired) = update_ledger(
@@ -2094,6 +2149,7 @@ mod tests {
             seen: [("pool/main/a_1_amd64.deb".to_string(), 1000)].into(),
             retired: vec![st("a", "2", 0)],
             digests: Default::default(),
+            stanzas: Default::default(),
         };
         let mut cur = vec![st("a", "2", 0)];
         let (seen, _) = update_ledger(Some(&prev), &mut cur, vec![], Some(3 * DAY), 50 * DAY);
@@ -2694,6 +2750,7 @@ mod integration_tests {
             seen: [("pool/main/a_2_amd64.deb".to_string(), 0)].into(),
             retired: Vec::new(),
             digests: Default::default(),
+            stanzas: Default::default(),
         };
         let lkey = super::ledger_key("pool", "updates", "main", "amd64");
         super::put_json(&ctx.state, &lkey, &ledger).await.unwrap();
@@ -2962,6 +3019,7 @@ mod integration_tests {
             seen: [(file.to_string(), t)].into(),
             retired: Vec::new(),
             digests: Default::default(),
+            stanzas: Default::default(),
         };
         let lkey = |r| super::ledger_key(r, "bookworm", "main", "amd64");
         // `mirror` dates the file; the gate reads `debian`'s holds, then parks on `mirror`'s.
@@ -3107,6 +3165,7 @@ mod integration_tests {
             seen: [("pool/main/k_2_amd64.deb".to_string(), old)].into(),
             retired: Vec::new(),
             digests: Default::default(),
+            stanzas: Default::default(),
         };
         let updates = super::ledger_key("debian", "updates", "main", "amd64");
         super::put_json(&ctx.state, &updates, &ledger)
@@ -3174,6 +3233,7 @@ mod integration_tests {
             seen: [(f.clone(), 0), (corp.clone(), 0)].into(),
             retired: Vec::new(),
             digests: Default::default(),
+            stanzas: Default::default(),
         };
         super::put_json(
             state,
@@ -3337,6 +3397,7 @@ mod integration_tests {
             .into(),
             retired: Vec::new(),
             digests: [(k1.to_string(), super::sha256_hex(b"K-OLD"))].into(),
+            stanzas: Default::default(),
         };
         let updates = super::ledger_key("debian", "updates", "main", "amd64");
         super::put_json(&ctx.state, &updates, &ledger)
@@ -3407,6 +3468,7 @@ mod integration_tests {
             seen: [(f.clone(), 0)].into(),
             retired: Vec::new(),
             digests: [(f.clone(), "old".to_string())].into(),
+            stanzas: Default::default(),
         };
         let lkey = super::ledger_key("debian", "updates", "main", "amd64");
         super::put_json(state, &lkey, &ledger).await.unwrap();
@@ -3939,6 +4001,133 @@ mod integration_tests {
         ctx.state.deb_young.lock().clear();
         let waits = recheck(c1).await.expect("unreadable holds");
         assert_eq!(waits.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    /// review R68: the download path itself rechecks the holds once the upstream read is
+    /// answered: a hold committed while that read of a dated file is in flight refuses it.
+    #[tokio::test]
+    async fn a_hold_committed_during_the_upstream_read_refuses_the_download() {
+        use crate::registry::npm::fill_publish_race::{Gate, GatedTarball};
+        use std::sync::Arc;
+        let (key, keydir) = upstream_key();
+        let server = MockServer::start().await;
+        publish(&server, &key, &[("a", "1")]).await;
+        let a1 = "pool/main/a_1_amd64.deb";
+        let gate = Arc::new(Gate::default());
+        Mock::given(method("GET"))
+            .and(path(format!("/{a1}")))
+            .respond_with(GatedTarball(b"a-1".to_vec(), Arc::clone(&gate)))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        let ctx = rule_ctx(&server, &keydir, |cfg| {
+            cfg.deb.metadata_ttl = 300;
+            cfg.curation.deb.min_release_age = Some("3d".into());
+        });
+        served(&ctx).await;
+        let app = ctx.app.clone();
+        let download = tokio::spawn(async move {
+            let uri = format!("/deb/debian/{a1}");
+            send(&app, Method::GET, &uri, "").await.status()
+        });
+        // The gate passed (the upstream is asked); the hold lands before it answers.
+        let waiting = Arc::clone(&gate);
+        let asked = tokio::task::spawn_blocking(move || waiting.wait(|s| s.0))
+            .await
+            .unwrap();
+        if asked {
+            let now = crate::cache_ttl::now_unix() as i64;
+            let hold = (a1.to_string(), ("a".to_string(), "1".to_string(), now));
+            let held = [("bookworm/main/amd64".to_string(), [hold].into())].into();
+            let (none, age) = (std::collections::HashSet::new(), Some(3 * 86_400));
+            let d = Default::default();
+            super::update_young(
+                &ctx.state, "debian", "bookworm", held, &d, &none, age, now, true,
+            )
+            .await
+            .unwrap();
+        }
+        gate.set(None, Some(true));
+        assert!(asked, "the upstream was never asked for the file");
+        assert_eq!(download.await.unwrap(), StatusCode::FORBIDDEN);
+    }
+
+    /// review R66: a dated pool file whose name does not spell its stanza (Elastic's
+    /// `elasticsearch-8.19.3-amd64.deb`) is judged by the stanza's Package and Version, as the
+    /// index is: a version the allowlist lists downloads, and a rule loaded later on the
+    /// stanza's name refuses it before any rebuild.
+    #[tokio::test]
+    async fn a_dated_file_is_judged_by_its_stanza_not_its_file_name() {
+        let (key, keydir) = upstream_key();
+        let server = MockServer::start().await;
+        let es = "pool/main/e/elasticsearch/elasticsearch-8.19.3-amd64.deb";
+        let entries = [("elasticsearch", "8.19.3", es, "ES")];
+        mount_content(&server, &key, "bookworm", &entries).await;
+        let rules = tempfile::tempdir().unwrap();
+        let allowlist = rules_file(
+            &rules,
+            "allowlist.json",
+            r#"{"version": 1, "entries": [
+                {"registry": "deb", "name": "elasticsearch", "version": "8.19.3"}]}"#,
+        );
+        let blocklist = rules_file(
+            &rules,
+            "blocklist.json",
+            r#"{"version": 1, "rules": [
+                {"registry": "deb", "name": "elasticsearch", "version": "8.19.3", "reason": "t"}]}"#,
+        );
+        let ctx = rule_ctx(&server, &keydir, |cfg| {
+            cfg.deb.metadata_ttl = 300;
+            cfg.curation.deb.min_release_age = Some("3d".into());
+            cfg.curation.allowlist_path = Some(allowlist);
+        });
+        let (_, listed) = served(&ctx).await;
+        assert_eq!(listed, pkgs(&[("elasticsearch", "8.19.3")]));
+        let get = format!("/deb/debian/{es}");
+        assert_eq!(
+            status(&ctx, &get).await,
+            StatusCode::OK,
+            "listed, so served"
+        );
+
+        let mut cfg = (*ctx.state.config).clone();
+        cfg.curation.blocklist_path = Some(blocklist);
+        let curation_engine = crate::build_curation_engine(&cfg).unwrap();
+        let reloaded = crate::ReloadableConfig {
+            curation_engine,
+            bypass_token: None,
+        };
+        ctx.state.reloadable.store(std::sync::Arc::new(reloaded));
+        assert_eq!(
+            status(&ctx, &get).await,
+            StatusCode::FORBIDDEN,
+            "blocklisted"
+        );
+    }
+
+    /// review R66: only a Filename that is not `{Package}_{Version}_{arch}` (the version
+    /// without its epoch) records its stanza.
+    #[test]
+    fn only_a_file_name_that_does_not_spell_its_stanza_records_it() {
+        let stanza = |name: &str, version: &str, file: &str| super::Stanza {
+            name: name.to_string(),
+            version: version.to_string(),
+            filename: file.to_string(),
+            first_seen: 0,
+            text: String::new(),
+            digest: String::new(),
+        };
+        let cases = [
+            ("a", "1.0-1", "pool/main/a/a_1.0-1_amd64.deb", false),
+            ("a", "2:1.0-1", "pool/main/a/a_1.0-1_all.deb", false),
+            ("a", "1.0-1", "pool/main/a/a_1.0-2_amd64.deb", true),
+            ("es", "8.19.3", "pool/main/e/es/es-8.19.3-amd64.deb", true),
+        ];
+        for (name, version, file, recorded) in cases {
+            let got = super::unspelled(&stanza(name, version, file));
+            let want = recorded.then(|| (name.to_string(), version.to_string()));
+            assert_eq!(got, want, "{file}");
+        }
     }
 
     /// review R47: the rules identity a suite is built under follows the configuration
