@@ -148,12 +148,24 @@ pub(super) async fn get(
     url: &str,
     timeout: Duration,
 ) -> Result<axum::body::Bytes, ProxyError> {
+    get_as(state, registry, upstream, url, timeout, None).await
+}
+
+/// [`get`] with the upstream's own credential, for a date API on the proxied upstream itself.
+pub(super) async fn get_as(
+    state: &AppState,
+    registry: RegistryType,
+    upstream: &str,
+    url: &str,
+    timeout: Duration,
+    auth: Option<crate::config::UpstreamAuth<'_>>,
+) -> Result<axum::body::Bytes, ProxyError> {
     let scope = format!("{}#dates", upstream.trim_end_matches('/'));
     let fetched = super::proxy_fetch_capped_as(
         &state.http_client,
         url,
         timeout,
-        None,
+        auth,
         (
             &state.circuit_breaker,
             BreakerScope::upstream(registry, &scope),

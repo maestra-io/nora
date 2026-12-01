@@ -1953,27 +1953,43 @@ async fn module_publish_date(
     {
         return None;
     }
-    let url = format!(
-        "{}/v1/modules/{ns}/{name}/{system}/{ver}",
-        proxy_url.trim_end_matches('/')
-    );
-    let date = proxy_fetch_text(
-        &state.http_client,
-        &url,
-        Duration::from_secs(state.config.terraform.proxy_timeout),
-        expose_opt(&state.config.terraform.proxy_auth).map(UpstreamAuth::Basic),
-        None,
-        &state.circuit_breaker,
+    // Memoised per version and asked on the `#dates` breaker (`upstream_dates`), so a cache hit
+    // waits on no upstream inside the memo window and a failing detail endpoint never opens
+    // the download breaker (R53). No `published_at` is a miss: judged, as before.
+    let path = format!("v1/modules/{ns}/{name}/{system}/{ver}");
+    let url = format!("{}/{path}", proxy_url.trim_end_matches('/'));
+    let timeout = Duration::from_secs(state.config.terraform.proxy_timeout);
+    let ttl = Duration::from_secs(state.config.terraform.metadata_ttl.max(0) as u64);
+    let fetching = state.clone();
+    let version = ver.to_string();
+    let answer = super::upstream_dates::dates(
+        state,
         RegistryType::Terraform,
+        &path,
+        ttl,
+        &[ver],
+        move || async move {
+            let auth = expose_opt(&fetching.config.terraform.proxy_auth).map(UpstreamAuth::Basic);
+            let body = super::upstream_dates::get_as(
+                &fetching,
+                RegistryType::Terraform,
+                &proxy_url,
+                &url,
+                timeout,
+                auth,
+            )
+            .await
+            .ok()?;
+            let json: serde_json::Value = serde_json::from_slice(&body).ok()?;
+            let date = json
+                .get("published_at")?
+                .as_str()
+                .and_then(crate::curation::parse_iso8601_to_unix)?;
+            Some([(version, date)].into())
+        },
     )
-    .await
-    .ok()
-    .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-    .and_then(|json| {
-        json.get("published_at")?
-            .as_str()
-            .and_then(crate::curation::parse_iso8601_to_unix)
-    });
+    .await;
+    let date = answer.dates.and_then(|dates| dates.get(ver).copied());
     engine
         .judged_release_date_of_copy(
             RegistryType::Terraform,
@@ -5620,6 +5636,51 @@ mod terraform_dates_judged {
             send(&logged.app, Method::GET, MOD_DL, "").await.status(),
             StatusCode::NO_CONTENT
         );
+    }
+
+    /// R53: a module download's date is asked once per version and window, on the date
+    /// breaker: a throttled detail endpoint neither delays every cached answer nor opens the
+    /// breaker the Terraform downloads share.
+    #[tokio::test]
+    async fn a_module_date_is_memoised_on_the_date_breaker() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/modules/acme/young/aws/9.9.9"))
+            .respond_with(ResponseTemplate::new(429))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let upstream = server.uri();
+        let ctx = create_test_context_with_config(move |cfg| {
+            cfg.terraform.enabled = true;
+            cfg.terraform.proxy = Some(upstream);
+            cfg.terraform.proxy_timeout = 2;
+            cfg.server.trust_upstream_dates = true;
+            cfg.curation.mode = crate::config::CurationMode::Enforce;
+            cfg.curation.terraform.min_release_age = Some("3d".into());
+            cfg.circuit_breaker.enabled = true;
+            cfg.circuit_breaker.failure_threshold = 1;
+            cfg.circuit_breaker.reset_timeout = 3600;
+        });
+        let source = format!("{}/young.tar.gz", server.uri());
+        ctx.state
+            .storage
+            .put(MOD_URL_KEY, source.as_bytes())
+            .await
+            .unwrap();
+        for _ in 0..3 {
+            assert_eq!(
+                send(&ctx.app, Method::GET, MOD_DL, "").await.status(),
+                StatusCode::NO_CONTENT
+            );
+        }
+        let cb = &ctx.state.circuit_breaker;
+        assert!(cb.check("terraform").is_ok());
+        let dates = super::super::upstream_dates::breaker_key(
+            crate::registry_type::RegistryType::Terraform,
+            &server.uri(),
+        );
+        assert!(cb.check(&dates).is_err(), "the lookup reports to {dates}");
     }
 
     /// R42: under `log` the write time of NORA's copy dates nothing: an undated provider file
