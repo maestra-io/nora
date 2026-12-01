@@ -65,14 +65,15 @@ async fn marked_revoked(storage: &Storage, key: &str) -> Result<bool, String> {
     }
 }
 
-/// Remove the revocation mark of the token whose record is `key`: its record was restored
-/// on purpose (`nora restore --include-tokens`).
-pub async fn clear_revoked(storage: &Storage, key: &str) -> Result<(), String> {
+/// Remove the revocation mark of the token whose record is `key`: its record is restored on
+/// purpose (`nora restore --include-tokens`). `Ok(true)`: there was one.
+pub async fn clear_revoked(storage: &Storage, key: &str) -> Result<bool, String> {
     let Some(mark) = revoked_key(key) else {
-        return Ok(());
+        return Ok(false);
     };
     match storage.delete(&mark).await {
-        Ok(()) | Err(StorageError::NotFound) => Ok(()),
+        Ok(()) => Ok(true),
+        Err(StorageError::NotFound) => Ok(false),
         Err(e) => Err(format!("Failed to clear {mark}: {e}")),
     }
 }
