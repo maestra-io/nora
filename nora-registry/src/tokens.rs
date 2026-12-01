@@ -70,18 +70,28 @@ pub async fn marked_revoked(storage: &Storage, key: &str) -> Result<bool, String
         return Ok(false);
     };
     match storage.get(&mark).await {
-        Ok(body) if body.as_ref() == LIFTED => Ok(storage.stat(key).await.is_none()),
+        Ok(body) if body.as_ref() == LIFTED => Ok(!record_exists(storage, key).await?),
         Ok(_) => Ok(true),
         Err(StorageError::NotFound) => Ok(false),
         Err(e) => Err(format!("Failed to read {mark}: {e}")),
     }
 }
 
+/// Whether the record `key` is in the store; a store failure is an error, never "no".
+async fn record_exists(storage: &Storage, key: &str) -> Result<bool, String> {
+    match storage.get(key).await {
+        Ok(_) => Ok(true),
+        Err(StorageError::NotFound) => Ok(false),
+        Err(e) => Err(format!("Failed to read {key}: {e}")),
+    }
+}
+
 /// `nora restore --include-tokens`: write the record `key` with `write`, its token's
 /// revocation lifted (review R45). Its mark becomes [`LIFTED`] first, unless a revoke rewrote
-/// it since it was read; a revoke from then on writes a revoked mark again and is seen after
-/// the write, which drops the record. A write that fails leaves the token revoked (the lifted
-/// mark counts while the record is missing). `Ok(false)`: a revoke won.
+/// it since it was read, or the record is still in (a revoke between its mark and its
+/// delete); a revoke from then on finds no record, or writes a revoked mark again that the
+/// check after the write sees, and the record goes. A write that fails leaves the token
+/// revoked (the lifted mark counts while the record is missing). `Ok(false)`: a revoke won.
 pub async fn write_lifted<F>(storage: &Storage, key: &str, write: F) -> Result<bool, String>
 where
     F: std::future::Future<Output = Result<(), String>>,
@@ -93,6 +103,9 @@ where
     match storage.get_versioned(&mark).await {
         Ok((body, _)) if body.as_ref() == LIFTED => {}
         Ok((_, version)) => {
+            if record_exists(storage, key).await? {
+                return Ok(false);
+            }
             let lifted = storage
                 .put_if_version(&mark, Bytes::from_static(LIFTED), Some(&version))
                 .await

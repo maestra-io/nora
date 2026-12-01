@@ -537,10 +537,11 @@ pub async fn restore_backup(
     // the store without the mark the archive holds for it, whatever the order or a failure.
     let writes_tokens = marked || include_tokens;
     if writes_tokens {
+        // A mark the store has (a lifted one) is its own state: kept.
         for (mark, body) in archive_tokens.marks_first(include_tokens) {
             mark_token_restore(storage, &mut unmarked, &progress).await?;
             storage
-                .put(mark, body)
+                .put_if_absent(mark, body.clone().into())
                 .await
                 .map_err(|e| format!("Failed to store {mark}: {e}"))?;
         }
@@ -1744,8 +1745,10 @@ mod tests {
         };
         assert!(tokens::write_lifted(&storage, &key, write).await.unwrap());
         assert!(!tokens::marked_revoked(&storage, &key).await.unwrap());
+        // A revoke: a new mark, then the record goes.
         storage.put(&mark, b"revoked again").await.unwrap();
         assert!(tokens::marked_revoked(&storage, &key).await.unwrap());
+        storage.delete(&key).await.unwrap();
 
         let revoked_meanwhile = async {
             storage.put(&key, b"{}").await.unwrap();
@@ -1756,6 +1759,12 @@ mod tests {
             .await
             .unwrap());
         assert!(storage.stat(&key).await.is_none(), "the record stayed");
+
+        // A revoke between its mark and its delete: the record is still in, and not lifted.
+        storage.put(&key, b"{}").await.unwrap();
+        let rewrite = async { Err::<(), String>("written over a revoke in progress".into()) };
+        assert!(!tokens::write_lifted(&storage, &key, rewrite).await.unwrap());
+        assert_ne!(&storage.get(&mark).await.unwrap()[..], tokens::LIFTED);
     }
 
     /// A plain restore that writes records puts the archive's revocation marks first: a run
