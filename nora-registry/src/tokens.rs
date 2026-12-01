@@ -36,28 +36,15 @@ const LAST_USED_KEY: &str = ".nora-tokens/last_used.json";
 /// Ids of the `auth.token_storage` files already imported once, so a token revoked
 /// after the import is not brought back by the next boot.
 const IMPORTED_KEY: &str = ".nora-tokens/legacy_imported.json";
-/// `<REVOKED_PREFIX><16hex>`: an empty object a revoke writes before it deletes the record.
-/// `nora restore` writes no record that has one (backup.rs), so a revoked token stays revoked
-/// whatever the store held before. `--include-tokens` removes the mark of each record it
-/// writes back, before the write, so the next plain restore keeps that token (review R45).
+/// `<REVOKED_PREFIX><16hex>`: what a revoke writes (a unique body) before it deletes the
+/// record. `nora restore` writes no record that has one (backup.rs), so a revoked token stays
+/// revoked whatever the store held before. `nora restore --include-tokens` turns the mark of
+/// a record it writes back into [`LIFTED`] first; a lifted mark counts only while its record
+/// is missing, so a failed write leaves the token revoked and the next plain restore keeps a
+/// written one (review R45). A later revoke writes a revoked mark again.
 const REVOKED_PREFIX: &str = ".nora-tokens/revoked/";
-/// `<LIFTING_PREFIX><16hex>`: written by `nora restore --include-tokens` before it lifts a
-/// token's revocation mark, removed once the record is in or the mark is back. One left over
-/// (the write and the mark's put back both failed) puts the mark back at the next restore,
-/// unless the record is in (backup.rs).
-const LIFTING_PREFIX: &str = ".nora-tokens/lifting/";
-
-/// The lifting key of the token whose record is `key`, if `key` is a record key.
-pub fn lifting_key(key: &str) -> Option<String> {
-    record_id(key).map(|id| format!("{LIFTING_PREFIX}{id}"))
-}
-
-/// The record key of the token a lifting key is for.
-pub fn lifted_record(key: &str) -> Option<String> {
-    key.strip_prefix(LIFTING_PREFIX)
-        .filter(|id| is_valid_hash_prefix(id))
-        .map(record_key)
-}
+/// The body of a revocation mark that `--include-tokens` lifted.
+pub const LIFTED: &[u8] = b"lifted";
 
 /// Whether `key` is a token's revocation mark.
 pub fn is_revocation_mark(key: &str) -> bool {
@@ -69,29 +56,65 @@ pub fn revoked_key(key: &str) -> Option<String> {
     record_id(key).map(|id| format!("{REVOKED_PREFIX}{id}"))
 }
 
-/// Whether the token whose record is `key` is marked revoked; a store failure is an error,
-/// never "no".
+/// The record key of the token whose revocation mark is `mark`.
+pub fn marked_record(mark: &str) -> Option<String> {
+    mark.strip_prefix(REVOKED_PREFIX)
+        .filter(|id| is_valid_hash_prefix(id))
+        .map(record_key)
+}
+
+/// Whether the token whose record is `key` is marked revoked: a mark, unless it is
+/// [`LIFTED`] and the record is in. A store failure is an error, never "no".
 pub async fn marked_revoked(storage: &Storage, key: &str) -> Result<bool, String> {
     let Some(mark) = revoked_key(key) else {
         return Ok(false);
     };
     match storage.get(&mark).await {
+        Ok(body) if body.as_ref() == LIFTED => Ok(storage.stat(key).await.is_none()),
         Ok(_) => Ok(true),
         Err(StorageError::NotFound) => Ok(false),
         Err(e) => Err(format!("Failed to read {mark}: {e}")),
     }
 }
 
-/// Remove the revocation mark of the token whose record is `key`: its record is restored on
-/// purpose (`nora restore --include-tokens`). `Ok(true)`: there was one.
-pub async fn clear_revoked(storage: &Storage, key: &str) -> Result<bool, String> {
+/// `nora restore --include-tokens`: write the record `key` with `write`, its token's
+/// revocation lifted (review R45). Its mark becomes [`LIFTED`] first, unless a revoke rewrote
+/// it since it was read; a revoke from then on writes a revoked mark again and is seen after
+/// the write, which drops the record. A write that fails leaves the token revoked (the lifted
+/// mark counts while the record is missing). `Ok(false)`: a revoke won.
+pub async fn write_lifted<F>(storage: &Storage, key: &str, write: F) -> Result<bool, String>
+where
+    F: std::future::Future<Output = Result<(), String>>,
+{
     let Some(mark) = revoked_key(key) else {
-        return Ok(false);
+        write.await?;
+        return Ok(true);
     };
-    match storage.delete(&mark).await {
-        Ok(()) => Ok(true),
-        Err(StorageError::NotFound) => Ok(false),
-        Err(e) => Err(format!("Failed to clear {mark}: {e}")),
+    match storage.get_versioned(&mark).await {
+        Ok((body, _)) if body.as_ref() == LIFTED => {}
+        Ok((_, version)) => {
+            let lifted = storage
+                .put_if_version(&mark, Bytes::from_static(LIFTED), Some(&version))
+                .await
+                .map_err(|e| format!("Failed to lift {mark}: {e}"))?;
+            if !lifted {
+                return Ok(false);
+            }
+        }
+        Err(StorageError::NotFound) => {}
+        Err(e) => return Err(format!("Failed to read {mark}: {e}")),
+    }
+    write.await?;
+    match storage.get(&mark).await {
+        Ok(body) if body.as_ref() != LIFTED => {
+            match storage.delete(key).await {
+                Ok(()) | Err(StorageError::NotFound) => {}
+                Err(e) => return Err(format!("Failed to drop revoked {key}: {e}")),
+            }
+            Ok(false)
+        }
+        Ok(_) | Err(StorageError::NotFound) => Ok(true),
+        Err(e) => Err(format!("Failed to read {mark}: {e}")),
     }
 }
 
@@ -738,8 +761,10 @@ impl TokenStore {
             Err(StorageError::NotFound) => return Err(TokenError::NotFound),
             Err(e) => return Err(TokenError::Storage(e.to_string())),
         }
+        // A unique body, so a restore lifting an older mark sees it was rewritten.
+        let body = format!("{:032x}", rand::random::<u128>());
         self.storage
-            .put(&format!("{REVOKED_PREFIX}{hash_prefix}"), b"")
+            .put(&format!("{REVOKED_PREFIX}{hash_prefix}"), body.as_bytes())
             .await
             .map_err(|e| TokenError::Storage(e.to_string()))?;
         // `delete` answers NotFound for a missing record on every backend and a
