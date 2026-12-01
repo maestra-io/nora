@@ -541,16 +541,12 @@ async fn provider_download_binary(
         Err(refusal) => return *refusal,
     };
 
-    // Immutable: if cached, serve directly. get_verified discharges the integrity
-    // witness at serve (compile-time guarantee — see crate::verified).
-    let (cached, read_failure) =
-        crate::registry::cached_read(state.storage.get_verified(&storage_key).await);
-    if let Some(outcome) = cached {
-        use nora_registry::verified::{verified_body, GateOutcome};
-        let data = match outcome {
-            GateOutcome::Verified(blob) => verified_body(blob),
-            GateOutcome::Unpinned(blob) => blob.into_inner(),
-        };
+    // Immutable: if cached, serve directly, pin-checked and with bounded memory: a copy above
+    // `stream_threshold_mb` is streamed with its pin checked as it goes (review R71).
+    let (cached, read_failure) = crate::registry::cached_read(
+        crate::registry::read_bounded(&state, "terraform", &storage_key).await,
+    );
+    if let Some((data, _)) = cached {
         state.metrics.record_download("terraform");
         state.metrics.record_cache_hit("terraform");
         state.activity.push(ActivityEntry::new(
@@ -574,12 +570,12 @@ async fn provider_download_binary(
                 .or(state.config.curation.quarantine_ttl.as_deref()),
         );
         // A digest with no record counts from when its copy was cached (R4-C05).
-        if let Some(resp) = crate::digest_quarantine::cache_gate_dated(
+        if let Some(resp) = crate::digest_quarantine::cache_gate_digest(
             &state.digest_store,
             &state.storage,
             &storage_key,
             "terraform",
-            &data,
+            &data.digest(),
             &q_mode,
             q_secs,
             publish_date,
@@ -595,10 +591,10 @@ async fn provider_download_binary(
         // body cannot be rehashed, so the serve relies on the SHA256SUMS terraform
         // verifies itself (docker did the same in #657). An absent/malformed range
         // falls through to the full 200.
-        if let Some(response) = range_binary(&state, &storage_key, &headers, data.len()).await {
+        if let Some(response) = range_binary(&state, &storage_key, &headers, &data).await {
             return response;
         }
-        return with_binary(data.to_vec());
+        return data.serve(&state, "terraform", &storage_key, internal, with_binary);
     }
 
     // #733: an internal provider's file that is not cached is refused, whatever URL metadata
@@ -659,8 +655,7 @@ async fn provider_download_binary(
                 .log(AuditEntry::new("proxy_fetch", "proxy", "", "terraform", ""));
 
             // Immutable cache, by the request whose fetch ran.
-            let cacheable = data.fits_whole_read(state.config.server.proxy_max_buffered());
-            if fetched && cacheable {
+            if fetched {
                 spawn_cache_body(&state, "terraform", storage_key.clone(), data.clone());
             }
             let (q_mode, q_secs) = crate::digest_quarantine::resolve_global(
@@ -692,15 +687,7 @@ async fn provider_download_binary(
                     return resp;
                 }
             }
-            data.serve("terraform", &storage_key, |body| {
-                let mut response = with_binary(body);
-                // Not cached: a resume would miss the cache and get the whole body again.
-                if !cacheable {
-                    response.headers_mut().remove(header::ACCEPT_RANGES);
-                }
-                response
-            })
-            .await
+            data.serve("terraform", &storage_key, with_binary).await
         }
         Err(ProxyError::NotFound) => StatusCode::NOT_FOUND.into_response(),
         Err(ProxyError::CircuitOpen(reg)) => circuit_open_response(&reg),
@@ -980,16 +967,12 @@ async fn module_source_download(
         Err(refusal) => return *refusal,
     };
 
-    // Immutable: if cached, serve directly. get_verified discharges the integrity
-    // witness at serve (compile-time guarantee — see crate::verified).
-    let (cached, read_failure) =
-        crate::registry::cached_read(state.storage.get_verified(&storage_key).await);
-    if let Some(outcome) = cached {
-        use nora_registry::verified::{verified_body, GateOutcome};
-        let data = match outcome {
-            GateOutcome::Verified(blob) => verified_body(blob),
-            GateOutcome::Unpinned(blob) => blob.into_inner(),
-        };
+    // Immutable: if cached, serve directly, pin-checked and with bounded memory: a copy above
+    // `stream_threshold_mb` is streamed with its pin checked as it goes (review R71).
+    let (cached, read_failure) = crate::registry::cached_read(
+        crate::registry::read_bounded(&state, "terraform", &storage_key).await,
+    );
+    if let Some((data, _)) = cached {
         state.metrics.record_download("terraform");
         state.metrics.record_cache_hit("terraform");
         let (q_mode, q_secs) = crate::digest_quarantine::resolve_global(
@@ -1007,12 +990,12 @@ async fn module_source_download(
                 .or(state.config.curation.quarantine_ttl.as_deref()),
         );
         // A digest with no record counts from when its copy was cached (R4-C05).
-        if let Some(resp) = crate::digest_quarantine::cache_gate_dated(
+        if let Some(resp) = crate::digest_quarantine::cache_gate_digest(
             &state.digest_store,
             &state.storage,
             &storage_key,
             "terraform",
-            &data,
+            &data.digest(),
             &q_mode,
             q_secs,
             None,
@@ -1024,10 +1007,10 @@ async fn module_source_download(
 
         // Resume support for the module archive — same rationale as the provider
         // binary above.
-        if let Some(response) = range_binary(&state, &storage_key, &headers, data.len()).await {
+        if let Some(response) = range_binary(&state, &storage_key, &headers, &data).await {
             return response;
         }
-        return with_binary(data.to_vec());
+        return data.serve(&state, "terraform", &storage_key, internal, with_binary);
     }
 
     if internal {
@@ -1121,8 +1104,7 @@ async fn module_source_download(
             ));
 
             // Immutable cache, by the request whose fetch ran.
-            let cacheable = data.fits_whole_read(state.config.server.proxy_max_buffered());
-            if fetched && cacheable {
+            if fetched {
                 spawn_cache_body(&state, "terraform", storage_key.clone(), data.clone());
             }
             let (q_mode, q_secs) = crate::digest_quarantine::resolve_global(
@@ -1154,15 +1136,7 @@ async fn module_source_download(
                     return resp;
                 }
             }
-            data.serve("terraform", &storage_key, |body| {
-                let mut response = with_binary(body);
-                // Not cached: a resume would miss the cache and get the whole body again.
-                if !cacheable {
-                    response.headers_mut().remove(header::ACCEPT_RANGES);
-                }
-                response
-            })
-            .await
+            data.serve("terraform", &storage_key, with_binary).await
         }
         Err(ProxyError::NotFound) => StatusCode::NOT_FOUND.into_response(),
         // NORA refused the body itself (cap, spool busy, local disk): never upstream's fault.
@@ -2195,24 +2169,27 @@ fn with_binary(data: impl IntoResponse) -> Response {
 }
 
 /// 206/416 counterpart of [`with_binary`]; `None` when there is no usable `Range`.
-async fn range_binary(
-    state: &AppState,
-    storage_key: &str,
-    headers: &axum::http::HeaderMap,
-    size: usize,
-) -> Option<Response> {
-    crate::registry::range::range_response(
+/// Not an `async fn`: a future holding `&CachedArtifact` (its open reader) is not `Send`.
+fn range_binary<'a>(
+    state: &'a AppState,
+    storage_key: &'a str,
+    headers: &'a axum::http::HeaderMap,
+    cached: &crate::registry::CachedArtifact,
+) -> impl std::future::Future<Output = Option<Response>> + Send + 'a {
+    static IMMUTABLE: std::sync::LazyLock<[(header::HeaderName, String); 1]> =
+        std::sync::LazyLock::new(|| {
+            [(
+                header::CACHE_CONTROL,
+                "public, max-age=31536000, immutable".to_string(),
+            )]
+        });
+    cached.range(
         &state.storage,
-        &[storage_key],
+        storage_key,
         headers,
-        size as u64,
         "application/zip",
-        &[(
-            header::CACHE_CONTROL,
-            "public, max-age=31536000, immutable".to_string(),
-        )],
+        &*IMMUTABLE,
     )
-    .await
 }
 
 /// Rewrite download_url, shasums_url, and shasums_signature_url in provider
@@ -4982,7 +4959,7 @@ mod terraform_decides_once {
         "mirror_provider_index",
         "mirror_provider_version",
     ];
-    const SERVES_OR_FETCHES: [&str; 11] = [
+    const SERVES_OR_FETCHES: [&str; 12] = [
         "with_json(",
         "with_binary(",
         "NO_CONTENT",
@@ -4994,6 +4971,7 @@ mod terraform_decides_once {
         "serve_stale_or_bad_gateway(",
         ".send()",
         "storage.get_verified(",
+        "read_bounded(",
     ];
 
     fn violations(source: &str) -> Vec<String> {

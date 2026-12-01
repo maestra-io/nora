@@ -406,8 +406,100 @@ async fn handle(
     //    revalidated against upstream before serving — otherwise a newly published version never
     //    appears — unless there is no upstream (locally authoritative) or the cached copy is still
     //    within the positive `metadata_ttl` window. `cached` is kept for the stale-on-error path.
-    let (cached, read_failure) =
-        crate::registry::cached_read(state.storage.get(&storage_key).await);
+    //    The module .zip is read with bounded memory, streamed above `stream_threshold_mb`
+    //    (review R71), and served here.
+    let is_zip = ends_with_ci(&file, ".zip");
+    let (cached, read_failure) = if is_zip {
+        let (hit, read_failure) = crate::registry::cached_read(
+            crate::registry::read_bounded(&state, "go", &storage_key).await,
+        );
+        if let Some((zip, _)) = hit {
+            // Curation integrity verification (issue #189)
+            if let Some((ref module_name, ref version)) = go_curation {
+                if let Some(response) = crate::curation::verify_integrity_by_hash(
+                    &state.curation().curation_engine,
+                    crate::curation::RegistryType::Go,
+                    module_name,
+                    version.as_deref(),
+                    &zip.digest(),
+                ) {
+                    return response;
+                }
+            }
+            state.metrics.record_download("go");
+            state.metrics.record_cache_hit("go");
+            state.activity.push(ActivityEntry::new(
+                ActionType::CacheHit,
+                format_artifact(&module_encoded, &file),
+                crate::registry_type::RegistryType::Go,
+                "CACHE",
+            ));
+            // Quarantine only the .zip module archive (the artifact). The
+            // .info/.mod/@v/list/@latest endpoints serve metadata — never gate them.
+            let (q_mode, q_secs) = crate::digest_quarantine::resolve_global(
+                state.config.curation.go.quarantine.as_ref().or(state
+                    .config
+                    .curation
+                    .quarantine
+                    .as_ref()),
+                state.config.curation.go.quarantine_ttl.as_deref().or(state
+                    .config
+                    .curation
+                    .quarantine_ttl
+                    .as_deref()),
+            );
+            // A digest with no record counts from when its copy was cached (R4-C05).
+            if let Some(resp) = crate::digest_quarantine::cache_gate_digest(
+                &state.digest_store,
+                &state.storage,
+                &storage_key,
+                "go",
+                &zip.digest(),
+                &q_mode,
+                q_secs,
+                crate::digest_quarantine::first_seen_seed(
+                    state.config.server.trust_upstream_dates,
+                    publish_date,
+                ),
+            )
+            .await
+            {
+                return resp;
+            }
+
+            // Resume support: 206 for a `Range` request, 416 when the client asks past the
+            // end. Only the .zip archive — the metadata endpoints are not resumable payloads.
+            // A partial body cannot be rehashed, so the serve relies on the go.sum hash the
+            // client checks itself (docker did the same in #657). An absent/malformed range
+            // falls through to the full 200.
+            let immutable = [(
+                header::CACHE_CONTROL,
+                "public, max-age=31536000, immutable".to_string(),
+            )];
+            if let Some(response) = zip
+                .range(
+                    &state.storage,
+                    &storage_key,
+                    &headers,
+                    content_type,
+                    &immutable,
+                )
+                .await
+            {
+                return response;
+            }
+            let mut response = zip.serve(&state, "go", &storage_key, false, |body| {
+                with_content_type(body, content_type, false)
+            });
+            response
+                .headers_mut()
+                .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+            return response;
+        }
+        (None, read_failure)
+    } else {
+        crate::registry::cached_read(state.storage.get(&storage_key).await)
+    };
     let modified = if cached.is_some() && is_mutable {
         state.storage.stat(&storage_key).await.map(|m| m.modified)
     } else {
@@ -422,19 +514,6 @@ async fn handle(
         );
     if let Some(ref data) = cached {
         if cache_fresh {
-            // Curation integrity verification (issue #189)
-            if let Some((ref module_name, ref version)) = go_curation {
-                if let Some(response) = crate::curation::verify_integrity(
-                    &state.curation().curation_engine,
-                    crate::curation::RegistryType::Go,
-                    module_name,
-                    version.as_deref(),
-                    data,
-                ) {
-                    return response;
-                }
-            }
-
             state.metrics.record_download("go");
             state.metrics.record_cache_hit("go");
             state.activity.push(ActivityEntry::new(
@@ -443,65 +522,6 @@ async fn handle(
                 crate::registry_type::RegistryType::Go,
                 "CACHE",
             ));
-            // Quarantine only the .zip module archive (the artifact). The
-            // .info/.mod/@v/list/@latest endpoints serve metadata — never gate them.
-            if ends_with_ci(&file, ".zip") {
-                let (q_mode, q_secs) = crate::digest_quarantine::resolve_global(
-                    state.config.curation.go.quarantine.as_ref().or(state
-                        .config
-                        .curation
-                        .quarantine
-                        .as_ref()),
-                    state.config.curation.go.quarantine_ttl.as_deref().or(state
-                        .config
-                        .curation
-                        .quarantine_ttl
-                        .as_deref()),
-                );
-                // A digest with no record counts from when its copy was cached (R4-C05).
-                if let Some(resp) = crate::digest_quarantine::cache_gate_dated(
-                    &state.digest_store,
-                    &state.storage,
-                    &storage_key,
-                    "go",
-                    data,
-                    &q_mode,
-                    q_secs,
-                    crate::digest_quarantine::first_seen_seed(
-                        state.config.server.trust_upstream_dates,
-                        publish_date,
-                    ),
-                )
-                .await
-                {
-                    return resp;
-                }
-
-                // Resume support: 206 for a `Range` request, 416 when the client asks
-                // past the end. Only the .zip archive — the metadata endpoints are not
-                // resumable payloads. It sits after the gates above because the
-                // quarantine digest check needs the whole object. A partial body cannot
-                // be rehashed, so the serve relies on the go.sum hash the client checks
-                // itself (docker did the same in #657). An absent/malformed range falls
-                // through to the full 200.
-                if let Some(response) = crate::registry::range::range_response_from_bytes(
-                    data,
-                    &headers,
-                    content_type,
-                    &[(
-                        header::CACHE_CONTROL,
-                        "public, max-age=31536000, immutable".to_string(),
-                    )],
-                ) {
-                    return response;
-                }
-
-                let mut response = with_content_type(data.to_vec(), content_type, is_mutable);
-                response
-                    .headers_mut()
-                    .insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-                return response;
-            }
             return with_content_type(data.to_vec(), content_type, is_mutable);
         }
     }
@@ -557,7 +577,6 @@ async fn handle(
         format_upstream_path(&module_encoded, &file)
     );
 
-    let is_zip = ends_with_ci(&file, ".zip");
     let auth = expose_opt(&state.config.go.proxy_auth).map(UpstreamAuth::Basic);
     // Fetch: a .zip through the spool under single-flight and `max_zip_size` (refused on its
     // Content-Length, before any of it is read); the small metadata files as text.
@@ -636,8 +655,11 @@ async fn handle(
                 .log(AuditEntry::new("proxy_fetch", "proxy", "", "go", ""));
 
             // Background cache: immutable = put_if_absent, mutable = always overwrite. Only the
-            // request whose fetch ran caches; coalesced followers share its body.
-            if fetched && data.fits_whole_read(state.config.server.proxy_max_buffered()) {
+            // request whose fetch ran caches; coalesced followers share its body. A .zip hit
+            // streams; the metadata is read whole, so only within the buffer cap (its lossy
+            // UTF-8 text can outgrow the bytes the cap held).
+            let cap = state.config.server.proxy_max_buffered();
+            if fetched && (is_zip || cap.is_none_or(|cap| data.len() <= cap)) {
                 let (state, key, body) = (state.clone(), storage_key.clone(), data.clone());
                 tokio::spawn(async move {
                     match body.cache(&state, &key, is_immutable).await {

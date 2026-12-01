@@ -785,11 +785,18 @@ impl Storage {
         use tokio::io::AsyncReadExt;
         let mut buf = Vec::with_capacity(usize::try_from(len).unwrap_or(0));
         let limit = object::BODY_OP_TIMEOUT;
-        tokio::time::timeout(limit, reader.read_to_end(&mut buf))
+        let read = tokio::time::timeout(limit, reader.read_to_end(&mut buf))
             .await
             .map_err(|_| {
                 StorageError::Network(format!("body read exceeded {} s", limit.as_secs()))
-            })??;
+            })?;
+        if let Err(e) = read {
+            // The reader failed (a stall past its idle bound, a reset): the object is read
+            // again whole under the buffered `get`'s own retries (review R71).
+            tracing::warn!(key, error = %e, "bounded read failed, reading the object again whole");
+            drop((buf, reader));
+            return self.get_verified(key).await.map(BoundedRead::Buffered);
+        }
         Self::verify_pinned(key, Bytes::from(buf), pin)
             .await
             .map(BoundedRead::Buffered)
@@ -1225,6 +1232,79 @@ mod tests {
         let read = storage.get_verified_bounded("raw/stall.bin", 1024).await;
         assert!(matches!(read, Err(StorageError::Network(_))));
         assert_eq!(start.elapsed(), object::BODY_OP_TIMEOUT);
+    }
+
+    /// Review R71: a reader that fails mid-body (a stall past its idle bound, a reset) is not
+    /// the answer: the object is read again whole, under the buffered `get`'s retries.
+    #[tokio::test]
+    async fn get_verified_bounded_reads_again_after_a_failed_reader() {
+        /// Its reader sends three bytes of a ten-byte object, then fails; `get` has them all.
+        struct Resets;
+
+        #[async_trait]
+        impl StorageBackend for Resets {
+            async fn get_reader(
+                &self,
+                _k: &str,
+            ) -> Result<(u64, Option<String>, Pin<Box<dyn AsyncRead + Send + Unpin>>)> {
+                let body = futures::stream::iter([
+                    Ok(Bytes::from_static(b"abc")),
+                    Err(std::io::Error::other("reset")),
+                ]);
+                let reader = tokio_util::io::StreamReader::new(body);
+                Ok((10, Some(sha256_hex(b"abcdefghij")), Box::pin(reader)))
+            }
+            async fn put(&self, _k: &str, _d: &[u8], _sha256: &str) -> Result<()> {
+                Err(StorageError::NotFound)
+            }
+            async fn get(&self, _k: &str) -> Result<(Bytes, Option<String>)> {
+                Ok((
+                    Bytes::from_static(b"abcdefghij"),
+                    Some(sha256_hex(b"abcdefghij")),
+                ))
+            }
+            async fn pin(&self, _k: &str) -> Option<String> {
+                Some(sha256_hex(b"abcdefghij"))
+            }
+            async fn delete(&self, _k: &str) -> Result<()> {
+                Err(StorageError::NotFound)
+            }
+            async fn list(&self, _prefix: &str) -> Result<Vec<String>> {
+                Ok(Vec::new())
+            }
+            async fn stat(&self, _k: &str) -> Option<FileMeta> {
+                None
+            }
+            async fn health_check(&self) -> bool {
+                true
+            }
+            async fn total_size(&self) -> u64 {
+                0
+            }
+            fn backend_name(&self) -> &'static str {
+                "resets-test"
+            }
+            async fn put_from_path(
+                &self,
+                _k: &str,
+                _src: &Path,
+                _sha256: Option<&str>,
+            ) -> Result<()> {
+                Err(StorageError::NotFound)
+            }
+            async fn copy(&self, _src: &str, _dst: &str, _sha256: Option<&str>) -> Result<()> {
+                Err(StorageError::NotFound)
+            }
+        }
+
+        let storage = Storage::from_backend(Arc::new(Resets));
+        match storage.get_verified_bounded("raw/reset.bin", 1024).await {
+            Ok(BoundedRead::Buffered(outcome)) => {
+                assert!(outcome.is_verified());
+                assert_eq!(&outcome.accept_open_world()[..], b"abcdefghij");
+            }
+            _ => panic!("the object is read again whole"),
+        }
     }
 
     /// The GCS wrapper constructs without credentials or network.

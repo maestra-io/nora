@@ -2719,15 +2719,6 @@ impl ProxyBody {
         }
     }
 
-    /// Whether a format whose cache hit reads its copy whole may cache this body: only within
-    /// `server.proxy_max_buffered_mb` (`buffered`), the bound that read was always under. A
-    /// larger body is served from the spool and fetched again on the next miss.
-    // ponytail: refetched above the buffer cap; serve these formats' cache hits through
-    // `read_cached_artifact` (streamed above the threshold) to cache those bodies too.
-    pub(crate) fn fits_whole_read(&self, buffered: Option<u64>) -> bool {
-        buffered.is_none_or(|cap| self.len() <= cap)
-    }
-
     /// The 200 of a cold-miss body: `with` builds it around [`Self::into_body`], and its
     /// `Content-Length` is set; a spool file that cannot be read back is a 500.
     pub(crate) async fn serve(
@@ -2901,6 +2892,73 @@ impl CachedArtifact {
             }
         }
     }
+
+    /// The 200 built by `with` around [`Self::into_body`], with its `Content-Length`.
+    pub(crate) fn serve(
+        self,
+        state: &AppState,
+        registry: &'static str,
+        key: &str,
+        internal: bool,
+        with: impl FnOnce(Body) -> Response,
+    ) -> Response {
+        let len = self.len();
+        let mut response = with(self.into_body(state, registry, key, internal));
+        response
+            .headers_mut()
+            .insert(header::CONTENT_LENGTH, HeaderValue::from(len));
+        response
+    }
+
+    /// The 206 (or 416) of a `Range` request; `None` (no or a malformed range): serve the 200.
+    /// A buffered copy is cut from the bytes already read (C23), a streamed one is one ranged
+    /// read of the stored copy whose pin the gates judged (#1153). It sits after the caller's
+    /// gates: a partial body cannot be rehashed, so it relies on the client's own checksum. A
+    /// range of a whole streamed copy is `None` too: its 200 is checked against the pin.
+    // Not an `async fn`: the open reader is not `Sync`, so a future holding `&self` is not `Send`.
+    pub(crate) fn range<'a>(
+        &self,
+        storage: &'a crate::Storage,
+        key: &'a str,
+        headers: &'a axum::http::HeaderMap,
+        content_type: &'a str,
+        extra: &'a [(header::HeaderName, String)],
+    ) -> impl std::future::Future<Output = Option<Response>> + Send + 'a {
+        let streamed = match self {
+            CachedArtifact::Buffered { data, .. } => Err(range::range_response_from_bytes(
+                data,
+                headers,
+                content_type,
+                extra,
+            )),
+            CachedArtifact::Streamed { len, .. }
+                if headers
+                    .get(header::RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .map(|v| range::parse_byte_range(v, *len))
+                    == Some(range::ParsedRange::Satisfiable(0, len.saturating_sub(1))) =>
+            {
+                Err(None)
+            }
+            CachedArtifact::Streamed { len, sha256, .. } => Ok((*len, sha256.clone())),
+        };
+        async move {
+            let (len, pin) = match streamed {
+                Ok(streamed) => streamed,
+                Err(buffered) => return buffered,
+            };
+            range::range_response_of(
+                storage,
+                &[key],
+                headers,
+                len,
+                Some(&pin),
+                content_type,
+                extra,
+            )
+            .await
+        }
+    }
 }
 
 /// Whether the cached copy at `key` provably came from an upstream. NuGet's flat
@@ -2928,9 +2986,21 @@ pub(crate) async fn is_proxied_copy(storage: &crate::Storage, key: &str) -> bool
     cached.is_some() && storage.pin(key).await.as_deref() == cached
 }
 
+/// Whether `key` lies in a deb or rpm repository the config declares a pull-through proxy:
+/// uploads to such a repository are refused, so it holds nothing but proxy fills (review R71).
+fn in_proxied_repo(config: &crate::config::Config, key: &str) -> bool {
+    let repo = |prefix: &str| {
+        key.strip_prefix(prefix)?
+            .split_once('/')
+            .map(|(repo, _)| repo)
+    };
+    repo("deb/").is_some_and(|r| config.deb.proxies.contains_key(r))
+        || repo("rpm/").is_some_and(|r| config.rpm.proxies.contains_key(r))
+}
+
 /// Delete a cached copy at `key` that failed its pin, so the refetch that follows
 /// can cache the upstream bytes again — the immutable write never overwrites a key
-/// (C54). Only a provable proxy copy ([`is_proxied_copy`]): anything else may be the
+/// (C54). Only a provable proxy copy ([`is_proxied_copy`], [`in_proxied_repo`]): anything else may be the
 /// only copy of a published or uploaded artifact, so it is kept (and answered with a
 /// 500) for an operator to restore. Check and delete run under the key's publish
 /// lock, which every writer that can replace the object (npm publish, PyPI upload,
@@ -2940,7 +3010,7 @@ async fn drop_proxied_copy(state: &AppState, registry: &str, key: &str) -> bool 
     let storage = &state.storage;
     let lock = state.publish_lock(key);
     let _guard = lock.lock().await;
-    if !is_proxied_copy(storage, key).await {
+    if !is_proxied_copy(storage, key).await && !in_proxied_repo(&state.config, key) {
         tracing::error!(
             registry,
             key,
@@ -2978,18 +3048,29 @@ pub(crate) async fn read_cached_artifact_pinned(
     key: &str,
     internal: bool,
 ) -> Result<Option<(CachedArtifact, bool)>, Response> {
-    use crate::storage::{BoundedRead, StorageError};
-    let read = state
-        .storage
-        .get_verified_bounded(key, state.config.server.stream_threshold())
-        .await;
+    use crate::storage::StorageError;
+    let read = read_bounded(state, registry, key).await;
     let fail_closed = internal
         || (matches!(read, Err(StorageError::IntegrityViolation))
             && !drop_proxied_copy(state, registry, key).await);
-    let Some(read) = cache_read(read, registry, key, fail_closed)? else {
-        return Ok(None);
-    };
-    Ok(Some(match read {
+    cache_read(read, registry, key, fail_closed)
+}
+
+/// The cached artifact at `key` read with bounded memory (review R71): whole and checked
+/// against its pin up to `server.stream_threshold_mb`, above it an open reader its body checks
+/// against the pin as it streams ([`CachedArtifact::into_body`]). A store error is returned as
+/// it is, for the caller's own read policy; `true`: the copy carries a pin.
+pub(crate) async fn read_bounded(
+    state: &AppState,
+    registry: &str,
+    key: &str,
+) -> crate::storage::Result<(CachedArtifact, bool)> {
+    use crate::storage::BoundedRead;
+    let read = state
+        .storage
+        .get_verified_bounded(key, state.config.server.stream_threshold())
+        .await?;
+    Ok(match read {
         BoundedRead::Buffered(outcome) => {
             use nora_registry::verified::GateOutcome;
             match outcome {
@@ -3010,7 +3091,7 @@ pub(crate) async fn read_cached_artifact_pinned(
                     .await
                     .map_err(|e| {
                         tracing::error!(registry, key, error = %e, "hashing a cached copy failed");
-                        StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                        std::io::Error::other(e)
                     })?;
                     (CachedArtifact::Buffered { data, sha256 }, false)
                 }
@@ -3024,7 +3105,7 @@ pub(crate) async fn read_cached_artifact_pinned(
             },
             true,
         ),
-    }))
+    })
 }
 
 /// Fetch text content from upstream proxy with timeout and 1 retry.
@@ -3108,43 +3189,37 @@ pub(crate) async fn repo_proxy_download(
         builder.body(data).expect("valid response")
     };
 
-    // A store that cannot be read is a retryable 503, not a miss answered by the upstream.
-    let cached = match cache_read(state.storage.get(&key).await, registry, &key, false) {
-        Ok(cached) => cached,
-        Err(response) => return response,
-    };
-    let cache_fresh = match &cached {
-        None => false,
-        Some(_) if immutable => true,
-        Some(_) => {
-            let modified = state.storage.stat(&key).await.map(|m| m.modified);
-            crate::cache_ttl::mutable_ref_fresh(true, metadata_ttl, modified)
-        }
+    let record_hit = |display| {
+        state.metrics.record_download(registry);
+        state.metrics.record_cache_hit(registry);
+        state.activity.push(ActivityEntry::new(
+            ActionType::CacheHit,
+            display,
+            rt,
+            "CACHE",
+        ));
+        state
+            .audit
+            .log(AuditEntry::new("cache_hit", "proxy", "", registry, ""));
     };
 
-    if let Some(ref data) = cached {
-        if cache_fresh {
-            state.metrics.record_download(registry);
-            state.metrics.record_cache_hit(registry);
-            state.activity.push(ActivityEntry::new(
-                ActionType::CacheHit,
-                display,
-                rt,
-                "CACHE",
-            ));
-            state
-                .audit
-                .log(AuditEntry::new("cache_hit", "proxy", "", registry, ""));
-            // Quarantine only immutable packages — metadata is rewritten
-            // upstream on every sync and its digest would change forever.
-            if immutable {
+    // A package is always fresh once cached: read with bounded memory, streamed above
+    // `stream_threshold_mb` (review R71). A store that cannot be read is a retryable 503,
+    // not a miss answered by the upstream. A copy failing its pin is dropped first, so the
+    // refetch can cache the upstream's bytes again (a pull-through repository holds only fills).
+    if immutable {
+        match read_cached_artifact_pinned(state, registry, &key, false).await {
+            Ok(Some((package, _))) => {
+                record_hit(display);
+                // Quarantine only immutable packages — metadata is rewritten
+                // upstream on every sync and its digest would change forever.
                 // A digest with no record counts from when its copy was cached (R4-C05).
-                if let Some(resp) = crate::digest_quarantine::cache_gate_dated(
+                if let Some(resp) = crate::digest_quarantine::cache_gate_digest(
                     &state.digest_store,
                     &state.storage,
                     &key,
                     registry,
-                    data,
+                    &package.digest(),
                     &q_mode,
                     q_secs,
                     None,
@@ -3153,8 +3228,26 @@ pub(crate) async fn repo_proxy_download(
                 {
                     return resp;
                 }
+                return package.serve(state, registry, &key, false, serve);
             }
-            return serve(Body::from(data.clone())).into_response();
+            Ok(None) => {}
+            Err(response) => return response,
+        }
+    }
+
+    // Metadata (TTL-bounded, small) is read whole: kept for the stale-on-error fallback.
+    let cached = match immutable {
+        true => None,
+        false => match cache_read(state.storage.get(&key).await, registry, &key, false) {
+            Ok(cached) => cached,
+            Err(response) => return response,
+        },
+    };
+    if let Some(data) = &cached {
+        let modified = state.storage.stat(&key).await.map(|m| m.modified);
+        if crate::cache_ttl::mutable_ref_fresh(true, metadata_ttl, modified) {
+            record_hit(display);
+            return serve(Body::from(data.clone()));
         }
     }
 
@@ -3195,9 +3288,8 @@ pub(crate) async fn repo_proxy_download(
                 .log(AuditEntry::new("proxy_fetch", "proxy", "", registry, ""));
             match duty {
                 Ok(duty) => {
-                    // Only the request whose fetch ran caches; a cache hit reads its copy whole.
-                    let buffered = state.config.server.proxy_max_buffered();
-                    if duty.settle() && data.fits_whole_read(buffered) {
+                    // Only the request whose fetch ran caches; a cache hit streams a large copy.
+                    if duty.settle() {
                         spawn_cache_body(state, registry, key.clone(), data.clone());
                     }
                     if !matches!(q_mode, crate::digest_quarantine::QuarantineMode::Off) {
@@ -3224,26 +3316,10 @@ pub(crate) async fn repo_proxy_download(
         // NORA refused the body itself (cap, spool busy, local disk): never upstream's fault.
         Err(ProxyError::Spool(e)) => e.response(registry),
         Err(e) => {
-            // Upstream failed — serve the stale cached copy if we have one.
+            // Upstream failed — serve the stale cached metadata if we have it (a cached
+            // package was served above).
             if let Some(data) = cached {
                 tracing::warn!(registry, url = %url, error = ?e, "upstream failed, serving stale cached copy");
-                if immutable {
-                    // A digest with no record counts from when its copy was cached (R4-C05).
-                    if let Some(resp) = crate::digest_quarantine::cache_gate_dated(
-                        &state.digest_store,
-                        &state.storage,
-                        &key,
-                        registry,
-                        &data,
-                        &q_mode,
-                        q_secs,
-                        None,
-                    )
-                    .await
-                    {
-                        return resp;
-                    }
-                }
                 let mut response = serve(Body::from(data)).into_response();
                 response.headers_mut().insert(
                     header::HeaderName::from_static("x-nora-stale"),
