@@ -2024,13 +2024,15 @@ pub(crate) async fn package_gate(
         // they did for the index (review R66); a file name spelling them has no epoch, and
         // curation compares Debian versions without one.
         Sighting::Dated(Some((name, version))) => check(&name, version, None),
-        Sighting::Dated(None) => check(name, version.to_string(), None),
         Sighting::Undated if judged => {
             tracing::warn!(repo, path, "[AUDIT] deb: undated pool file");
             let date = engine.judged_release_date(RegistryType::Deb, true, None);
             check(name, version.to_string(), date)
         }
-        Sighting::Undated => check(name, version.to_string(), None),
+        // With no stanza recorded (a ledger older than them), only a file name that spells
+        // `name_version_arch` names a package the rules know (review R72).
+        Sighting::Dated(None) | Sighting::Undated if arch.is_empty() => None,
+        Sighting::Dated(None) | Sighting::Undated => check(name, version.to_string(), None),
     }
 }
 
@@ -4103,6 +4105,54 @@ mod integration_tests {
             StatusCode::FORBIDDEN,
             "blocklisted"
         );
+    }
+
+    /// review R72: a dated file whose ledger records no stanza (written before stanzas
+    /// were) and whose name does not spell `name_version_arch` is not judged by a name
+    /// parsed from it: the allowlisted version still downloads until the suite is rebuilt.
+    #[tokio::test]
+    async fn a_dated_file_without_a_stanza_is_not_judged_by_an_unspelled_name() {
+        let (key, keydir) = upstream_key();
+        let server = MockServer::start().await;
+        let es = "pool/main/e/elasticsearch/elasticsearch-8.19.3-amd64.deb";
+        mount_content(
+            &server,
+            &key,
+            "bookworm",
+            &[("elasticsearch", "8.19.3", es, "ES")],
+        )
+        .await;
+        let rules = tempfile::tempdir().unwrap();
+        let allowlist = rules_file(
+            &rules,
+            "allowlist.json",
+            r#"{"version": 1, "entries": [
+                {"registry": "deb", "name": "elasticsearch", "version": "8.19.3"}]}"#,
+        );
+        let ctx = rule_ctx(&server, &keydir, |cfg| {
+            cfg.deb.metadata_ttl = 300;
+            cfg.curation.deb.min_release_age = Some("3d".into());
+            cfg.curation.allowlist_path = Some(allowlist);
+        });
+        served(&ctx).await;
+        let storage = &ctx.state.storage;
+        let ledgers = storage
+            .list(&format!("{}/ledger/", super::meta("debian")))
+            .await
+            .unwrap();
+        assert!(!ledgers.is_empty());
+        for k in ledgers {
+            let mut ledger: serde_json::Value =
+                serde_json::from_slice(&storage.get(&k).await.unwrap()).unwrap();
+            ledger.as_object_mut().unwrap().remove("stanzas");
+            storage
+                .put(&k, &serde_json::to_vec(&ledger).unwrap())
+                .await
+                .unwrap();
+        }
+        ctx.state.deb_dated.lock().clear();
+        let get = format!("/deb/debian/{es}");
+        assert_eq!(status(&ctx, &get).await, StatusCode::OK);
     }
 
     /// review R66: only a Filename that is not `{Package}_{Version}_{arch}` (the version
