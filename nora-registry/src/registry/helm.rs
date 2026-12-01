@@ -240,6 +240,8 @@ fn record_sightings(
     refreshed: &IndexFile,
     now: i64,
 ) -> bool {
+    // First, so an expired row never stands for its digest (it is recorded anew).
+    let pruned = prune(seen, now - crate::digest_quarantine::PRUNE_TTL_SECS);
     let before = listed(previous);
     let after: BTreeMap<String, String> = listed(refreshed)
         .into_iter()
@@ -289,18 +291,33 @@ fn record_sightings(
         seen.insert(key, row);
         changed = true;
     }
-    let rows = |seen: &FirstSeen| {
-        seen.values()
-            .map(|row| 1 + row.earlier.len())
-            .sum::<usize>()
-    };
-    let count = rows(seen);
-    let cutoff = now - crate::digest_quarantine::PRUNE_TTL_SECS;
-    seen.retain(|_, row| row.seen >= cutoff);
-    for row in seen.values_mut() {
-        row.earlier.retain(|r| r.seen >= cutoff);
-    }
-    changed || rows(seen) != count
+    changed || pruned
+}
+
+/// Drop every row (a kept or replaced one included) last seen before `cutoff`; the latest
+/// one left of a version becomes its current row. Whether any went.
+fn prune(seen: &mut FirstSeen, cutoff: i64) -> bool {
+    let mut pruned = false;
+    seen.retain(|_, row| {
+        let mut rows = std::mem::take(&mut row.earlier);
+        rows.push(Sighting::new(
+            std::mem::take(&mut row.digest),
+            row.seen,
+            row.kept,
+        ));
+        let all = rows.len();
+        rows.retain(|r| r.seen >= cutoff);
+        pruned |= rows.len() != all;
+        let Some(last) = rows.pop() else {
+            return false;
+        };
+        *row = Sighting {
+            earlier: rows,
+            ..last
+        };
+        true
+    });
+    pruned
 }
 
 /// Parse an upstream `index.yaml` under a budget sized for large repositories; aliases
@@ -766,8 +783,31 @@ async fn chart(
         Err(response) => return response,
     };
     // A cached copy is dated by its own digest, not by the bytes a re-digest names (R51).
-    if let (Some(cached), Some(Some(v))) = (&cached, &mut entry) {
-        v.digest = Some(cached.digest());
+    // One the loaded entry and ledger know nothing of (filled meanwhile from a newer index)
+    // has them read again first: never another digest's date.
+    if let Some(cached) = &cached {
+        let digest = cached.digest();
+        let unknown = |entry: &Option<Option<ChartVersion>>, seen: &FirstSeen| match entry {
+            Some(Some(v)) => {
+                v.sha256().map(ledger_digest).as_ref() != Some(&digest)
+                    && seen
+                        .get(&sighting_key(&name, version))
+                        .is_none_or(|row| row.of(&digest).is_none())
+            }
+            _ => false,
+        };
+        if unknown(&entry, &seen) {
+            match load_index(&state, &repo, up).await {
+                Ok((index, ledger, _)) => {
+                    entry = Some(lookup(index));
+                    seen = ledger;
+                }
+                Err(response) => return response,
+            }
+        }
+        if let Some(Some(v)) = &mut entry {
+            v.digest = Some(digest);
+        }
     }
 
     // `created` dates a chart only in a repo that does not re-stamp it: there it is the
@@ -1293,6 +1333,18 @@ serverInfo:
         let mut fresh = FirstSeen::new();
         assert!(!record_sightings(&mut fresh, &undated, &index(&[]), now));
         assert!(fresh.is_empty());
+        // A row past the prune age never stands for its digest: one coming back is new.
+        let gone = index(&[]);
+        let mut expired = FirstSeen::new();
+        expired.insert(
+            "a/1.0.0".into(),
+            Sighting::new("sha256:aa".into(), 5, Some(1)),
+        );
+        assert!(record_sightings(&mut expired, &gone, &base, now));
+        assert_eq!(
+            expired["a/1.0.0"],
+            Sighting::new("sha256:aa".into(), now, None)
+        );
         // Every row, kept ones included, goes past the prune age.
         let later = now + 120 + crate::digest_quarantine::PRUNE_TTL_SECS + 1;
         assert!(record_sightings(&mut seen, &again, &again, later));
@@ -1971,6 +2023,26 @@ mod integration_tests {
                     row("1.2.0", b"twelve")
                 ]
             );
+        }
+    }
+
+    /// R51 review: a cached copy whose digest neither the loaded index entry nor the ledger
+    /// knows (filled meanwhile from a newer index) is never dated by that entry: the index
+    /// is read again, and new bytes are held by their first sight.
+    #[tokio::test]
+    async fn a_cached_copy_the_loaded_index_does_not_know_is_dated_by_a_fresh_read() {
+        const OLD: &str = "2019-06-01T00:00:00Z";
+        for (_dir, storage) in backends() {
+            let first = dated_index(&[("1.0.0", Some(OLD), b"one")]);
+            let then = dated_index(&[("1.0.0", Some(OLD), b"one, re-pushed")]);
+            let up = staged_upstream(&[first.clone(), first, then], &[]).await;
+            let ctx = dated_context(&up, storage.clone());
+            assert_eq!(listed(&index_json(&ctx).await), ["1.0.0"]);
+            let key = super::chart_key("demo", "demo", "demo-1.0.0.tgz");
+            storage.put(&key, b"one, re-pushed").await.unwrap();
+            let (status, body) = get_chart(&ctx, "1.0.0").await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+            assert!(body.contains("min-release-age"), "{body}");
         }
     }
 
