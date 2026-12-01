@@ -443,9 +443,9 @@ Counts: fixed 127 (A 102, B 25; total 127).
 
 ## Security audit fix review (78)
 
-Five review passes over the merged fixes of the security audit: `R01`–`R75`, `On` = the PR reviewed; `T01`–`T03` are test flakes found during the campaign. Each Finding states the invariant, not the defect. Fixed in #289-#294, #296, #297, #299, #307, #308, #322, #323, #331, #333-#339. Open rows wait on an owner decision.
+Five review passes over the merged fixes of the security audit: `R01`–`R75`, `On` = the PR reviewed; `T01`–`T03` are test flakes found during the campaign. Each Finding states the invariant, not the defect. Fixed in #289-#294, #296, #297, #299, #307, #308, #322, #323, #331, #333-#339, #341, #342. Open rows wait on an owner decision.
 
-Counts: fixed 73, open 5 (total 78).
+Counts: fixed 75, open 3 (total 78).
 
 | ID | Sev | On | Finding | Status | Notes |
 |---|---|---|---|---|---|
@@ -513,13 +513,13 @@ Counts: fixed 73, open 5 (total 78).
 | R62 | minor | #334 | A deb hold committed on one replica reaches downloads on every replica without delay | open | Owner decision. Holds are cached per replica for 30 s. |
 | R63 | minor | #325 | Same as R60 | fixed #337 |  |
 | R64 | minor | #334 | The post-download deb hold recheck sees holds committed on another replica | open | Owner decision. Same 30 s per-replica hold cache as R62. |
-| R65 | minor | #333 | The token revocation-mark design is no larger than its goal needs | open | Owner decision. Simpler mark design proposed. |
+| R65 | minor | #333 | The token revocation-mark design is no larger than its goal needs | fixed #341 | Any revocation mark revokes its token; `--include-tokens` deletes a mark only after it wrote that token's record. Gives up: a revoke that lands between `--include-tokens`' record write and its mark delete is lost; run `--include-tokens` with no revokes going on. |
 | R66 | major | #334 | A dated deb pool file is judged by its stanza name and version, not by a name parsed from the file name | fixed #338 |  |
 | R67 | minor | #334 | A deb download on another replica never serves new content before its hold is seen there | open | Owner decision. Same 30 s per-replica hold cache as R62. |
 | R68 | minor | #334 | A test covers the deb hold recheck through the download path end to end | fixed #338 |  |
 | R69 | minor | #325 | Same as R60 | fixed #337 |  |
 | R70 | minor | #336 | A kept chart digest counts its 90-day retention from its latest departure from the index | fixed #339 |  |
-| R71 | minor | #338 | A deb or rpm cache hit is streamed, not read whole | open | Owner decision. Same as go, cargo and gems since #325; streaming cache hits is one change for all formats. |
+| R71 | minor | #338 | A deb or rpm cache hit is streamed, not read whole | fixed #342 | A cache hit above `server.stream_threshold_mb` is streamed and checked against its pin as it goes, for go, cargo, gems, Ansible, Terraform, deb and rpm. |
 | R72 | minor | #338 | A deb pool file is judged by a file-name parse only when the name splits as `name_version_arch` | fixed #339 |  |
 | R73 | minor | #336 | Same as R70 | fixed #339 |  |
 | R74 | minor | #336 | Same as R70 | fixed #339 |  |
