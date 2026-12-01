@@ -120,6 +120,12 @@ pub trait ProxyFilter: Send + Sync {
     fn reads_release_date(&self, _registry: RegistryType) -> bool {
         false
     }
+
+    /// The rules this filter decides by beyond the curation configuration (a rule file's
+    /// content), for [`CurationEngine::rules_id`].
+    fn rules(&self) -> String {
+        String::new()
+    }
 }
 
 // ============================================================================
@@ -155,6 +161,8 @@ pub struct CurationEngine {
     /// line, so a metadata request per CI job does not repeat it (R2-28).
     audit_hidden_logged:
         parking_lot::Mutex<std::collections::HashMap<(RegistryType, String, String), u64>>,
+    /// [`Self::rules_id`], computed once.
+    rules_id: std::sync::OnceLock<String>,
 }
 
 /// One audit "would be hidden from metadata" line per version per this many seconds.
@@ -170,6 +178,7 @@ impl CurationEngine {
             namespace_filter: None,
             metrics: CurationMetrics::new(),
             audit_hidden_logged: Default::default(),
+            rules_id: Default::default(),
         }
     }
 
@@ -347,6 +356,21 @@ impl CurationEngine {
         }
         logged.insert(key, now);
         true
+    }
+
+    /// An identity of the rules this engine applies (its configuration and each filter's
+    /// rules): equal for engines built from the same configuration and rule files, so a
+    /// stored result built under other rules can be told apart (review R47).
+    pub fn rules_id(&self) -> &str {
+        self.rules_id.get_or_init(|| {
+            use sha2::Digest;
+            let mut h = sha2::Sha256::new();
+            h.update(format!("{:?}", self.config));
+            for f in self.filters.iter().chain(&self.namespace_filter) {
+                h.update(format!("\n{}\n{}", f.name(), f.rules()));
+            }
+            hex::encode(h.finalize())
+        })
     }
 
     /// Set the namespace isolation filter (always active, even in Off mode).
@@ -1756,6 +1780,12 @@ impl BlocklistFilter {
         self.rules.len()
     }
 
+    /// Whether a rule names `registry` or every registry (`*`).
+    pub fn names_registry(&self, registry: RegistryType) -> bool {
+        let name = registry.to_string();
+        (self.rules.iter()).any(|r| r.registry == "*" || r.registry == name)
+    }
+
     /// Does this rule cover the request, given a name that already matched?
     fn covers(
         &self,
@@ -1773,6 +1803,10 @@ impl BlocklistFilter {
 impl ProxyFilter for BlocklistFilter {
     fn name(&self) -> &'static str {
         "blocklist"
+    }
+
+    fn rules(&self) -> String {
+        format!("{:?}", self.rules)
     }
 
     fn evaluate(&self, request: &FilterRequest) -> Decision {
@@ -1924,6 +1958,12 @@ impl AllowlistFilter {
 impl ProxyFilter for AllowlistFilter {
     fn name(&self) -> &'static str {
         "allowlist"
+    }
+
+    fn rules(&self) -> String {
+        let mut entries: Vec<String> = (self.entries.iter()).map(|e| format!("{e:?}")).collect();
+        entries.sort();
+        entries.join("\n")
     }
 
     fn evaluate(&self, request: &FilterRequest) -> Decision {

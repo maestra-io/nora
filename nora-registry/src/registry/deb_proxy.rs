@@ -666,6 +666,9 @@ struct SuiteState {
     /// The upstream Release `Date` (unix seconds) of the build: an older one is refused.
     #[serde(default)]
     upstream_date: Option<i64>,
+    /// The curation rules of the build ([`crate::curation::CurationEngine::rules_id`]).
+    #[serde(default)]
+    rules: String,
 }
 
 /// Held versions per index: filename → (name, version, first_seen).
@@ -905,8 +908,15 @@ async fn build_suite(
     let upstream_sha = sha256_hex(&body);
     let now = crate::cache_ttl::now_unix() as i64;
     let state_key = suite_key(repo, suite, "state.json");
+    let curation = arc_swap::Guard::into_inner(state.curation());
+    let engine = &curation.curation_engine;
     if let Some(cur) = current {
-        if cur.upstream_sha == upstream_sha && cur.matures_at.is_none_or(|t| now < t) {
+        // Rules can change with no new upstream (a reload, a restart, another replica's
+        // configuration): a build under other rules is rebuilt (review R47).
+        if cur.upstream_sha == upstream_sha
+            && cur.matures_at.is_none_or(|t| now < t)
+            && cur.rules == engine.rules_id()
+        {
             // Unchanged: rewrite the state to restart its TTL.
             return put_json(state, &state_key, cur)
                 .await
@@ -958,8 +968,6 @@ async fn build_suite(
             state.config.deb.architectures
         )));
     }
-    let curation = arc_swap::Guard::into_inner(state.curation());
-    let engine = &curation.curation_engine;
     let min_age = engine.min_release_age_secs(RegistryType::Deb);
 
     let mut files = BTreeMap::new();
@@ -973,6 +981,8 @@ async fn build_suite(
     let mut ledgers_out = Vec::new();
     // Indexes the upstream did not host this time: their holds stay (audit A049).
     let mut skipped: HashSet<String> = HashSet::new();
+    // Pool files whose cached copy is other content than now listed.
+    let mut changed: Vec<String> = Vec::new();
     // Every ledger of the repo: one pool file can be listed by several suites, components
     // and architectures.
     // An unreadable ledger fails the build: dating without it would hold, and write to
@@ -1066,11 +1076,7 @@ async fn build_suite(
                         new = %s.digest,
                         "deb proxy: pool file content changed under a known Filename"
                     );
-                    // The cached copy is the old content: once the hold ends, fetch anew.
-                    let _ = state
-                        .storage
-                        .delete(&format!("deb/{repo}/{}", s.filename))
-                        .await;
+                    changed.push(format!("deb/{repo}/{}", s.filename));
                 }
             }
         }
@@ -1218,6 +1224,12 @@ async fn build_suite(
     )
     .await
     .map_err(BuildError::Internal)?;
+    // The cached copies are the old content: once the hold ends, fetch anew. Only now that
+    // the new content's hold is committed: until then the old ledger dates the Filename
+    // and a miss would serve the new content unheld (review R49).
+    for key in &changed {
+        let _ = state.storage.delete(key).await;
+    }
     // Then the ledgers: a date the download gate reads always has its hold committed, a
     // build failing earlier leaves its new files undated (audit A044).
     for (ukey, data, lkey, ledger) in ledgers_out {
@@ -1298,6 +1310,7 @@ async fn build_suite(
         prev_files,
         plain,
         upstream_date: upstream_date.or(served_date),
+        rules: engine.rules_id().to_string(),
     };
     put_json(state, &state_key, &new_state)
         .await
@@ -1716,13 +1729,17 @@ async fn dating_repos<'a>(state: &AppState, repos: &[&'a str], path: &str) -> Ve
     found
 }
 
-/// Name and version of a pool `.deb` of a configured architecture or `all`; `None` for
-/// any other file (`.udeb`, other architectures), which keeps the first-sight rule.
-fn judged_package<'a>(path: &'a str, archs: &[String]) -> Option<(&'a str, &'a str)> {
-    let file = path.rsplit('/').next()?.strip_suffix(".deb")?;
-    let mut parts = file.splitn(3, '_');
-    let (name, version, arch) = (parts.next()?, parts.next()?, parts.next()?);
-    (arch == "all" || archs.iter().any(|a| a == arch)).then_some((name, version))
+/// A pool package file's `name_version_arch.deb` (or `.udeb`, any case): name, version,
+/// architecture and whether it is a `.deb`; missing parts are empty.
+fn pool_package(path: &str) -> (&str, &str, &str, bool) {
+    let file = path.rsplit('/').next().unwrap_or(path);
+    let (stem, deb) = match file.rsplit_once('.') {
+        Some((stem, ext)) => (stem, ext.eq_ignore_ascii_case("deb")),
+        None => (file, false),
+    };
+    let mut parts = stem.splitn(3, '_');
+    let mut next = || parts.next().unwrap_or("");
+    (next(), next(), next(), deb)
 }
 
 /// Refresh every suite NORA has built, of every repository, at once (each under its
@@ -1851,39 +1868,82 @@ pub(crate) async fn serve(
     }
 }
 
+/// A download while the holds cannot be read: none passes (audit A043).
+fn holds_unknown() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [(header::RETRY_AFTER, "30")],
+    )
+        .into_response()
+}
+
+/// [`package_gate`]'s hold checks again, once the download has its answer. A build commits
+/// the hold of new content under a known Filename, then drops the cached copy of the old: a
+/// download that passed the gate before the commit and missed the cache would serve the held
+/// content (review R49). Audit-only holds were logged by the gate.
+pub(crate) async fn held_gate(
+    state: &AppState,
+    headers: &HeaderMap,
+    repo: &str,
+    path: &str,
+) -> Option<Response> {
+    let Ok((found, foreign)) = sighting(state, repo, path).await else {
+        return Some(holds_unknown());
+    };
+    let own = match found {
+        Sighting::Held(hold) => Some(hold),
+        Sighting::Dated | Sighting::Undated => None,
+    };
+    let curation = state.curation();
+    let engine = &curation.curation_engine;
+    let bypass = state.bypass_token();
+    for (name, version, first_seen) in own.into_iter().chain(foreign) {
+        if !engine.refuses(RegistryType::Deb, &name, &version, Some(first_seen)) {
+            continue;
+        }
+        let refused = crate::curation::check_download(
+            engine,
+            bypass.as_deref(),
+            headers,
+            RegistryType::Deb,
+            &name,
+            crate::curation::RequestVersion::Known(version),
+            Some(first_seen),
+        );
+        if refused.is_some() {
+            return refused;
+        }
+    }
+    None
+}
+
 /// The curation check of a package download, by the file's date (audit A044): a version
-/// any repository holds is refused (403 in enforce, logged in audit); one a ledger dates
-/// passes; a `.deb` of a configured architecture or `all` that no ledger dates, even after
-/// the built suites are refreshed, is judged by `[curation.deb] unknown_date`.
+/// any repository holds is refused (403 in enforce, logged in audit); any other is judged
+/// by the rules on its name and version (review R47, R48); a `.deb` of a configured
+/// architecture or `all` that no ledger dates, even after the built suites are refreshed,
+/// also by `[curation.deb] unknown_date`.
 pub(crate) async fn package_gate(
     state: &AppState,
     headers: &HeaderMap,
     repo: &str,
     path: &str,
 ) -> Option<Response> {
+    let (name, version, arch, deb) = pool_package(path);
     let mut found = sighting(state, repo, path).await;
-    let mut judged = None;
+    let mut judged = false;
     if matches!(found, Ok((Sighting::Undated, _))) {
-        judged = judged_package(path, &state.config.deb.architectures).filter(|_| {
-            state
-                .curation()
-                .curation_engine
-                .reads_release_date(RegistryType::Deb)
-        });
-        if judged.is_some() {
+        let archs = &state.config.deb.architectures;
+        judged = deb
+            && (arch == "all" || archs.iter().any(|a| a == arch))
+            && (state.curation().curation_engine).reads_release_date(RegistryType::Deb);
+        if judged {
             refresh_built_suites(state).await;
             found = sighting(state, repo, path).await;
         }
     }
     // Unknown holds: no download passes (audit A043).
     let Ok((found, foreign)) = found else {
-        return Some(
-            (
-                StatusCode::SERVICE_UNAVAILABLE,
-                [(header::RETRY_AFTER, "30")],
-            )
-                .into_response(),
-        );
+        return Some(holds_unknown());
     };
     let curation = state.curation();
     let engine = &curation.curation_engine;
@@ -1908,13 +1968,15 @@ pub(crate) async fn package_gate(
     }
     match found {
         Sighting::Held((name, version, first_seen)) => check(&name, version, Some(first_seen)),
-        Sighting::Dated => None,
-        Sighting::Undated => {
-            let (name, version) = judged?;
+        // Dated and held by no age: the rules on its name and version decide. The file name
+        // has no epoch; curation compares Debian versions without one.
+        Sighting::Dated => check(name, version.to_string(), None),
+        Sighting::Undated if judged => {
             tracing::warn!(repo, path, "[AUDIT] deb: undated pool file");
             let date = engine.judged_release_date(RegistryType::Deb, true, None);
             check(name, version.to_string(), date)
         }
+        Sighting::Undated => check(name, version.to_string(), None),
     }
 }
 
@@ -2285,6 +2347,25 @@ mod integration_tests {
     }
 
     async fn served_in(
+        ctx: &TestContext,
+        suite: &str,
+        comp: &str,
+    ) -> (String, Vec<(String, String)>) {
+        // A request waits STALE_AFTER (1 s here) for a refresh, then gets the previous build
+        // while the refresh goes on. On a loaded runner a build takes longer: the test then
+        // read the previous build and the holds of a refresh still running. So the refresh is
+        // finished first, and none started by the requests below outlives this call.
+        let state = &ctx.state;
+        let up = state.config.deb.proxies["debian"].clone();
+        let _ = super::refresh_suite(state, "debian", &up, suite, false).await;
+        let refreshing = state.publish_lock(&super::suite_key("debian", suite, "state.json"));
+        let served = served_now(ctx, suite, comp).await;
+        drop(refreshing.lock().await);
+        served
+    }
+
+    /// The served Release and Packages as a client reads them.
+    async fn served_now(
         ctx: &TestContext,
         suite: &str,
         comp: &str,
@@ -3561,51 +3642,330 @@ mod integration_tests {
         assert_eq!(suite_state(&ctx).await.matures_at, None);
     }
 
-    /// audit A045: an unfiltered apt proxy judges no .deb by name, so name rules beside it
-    /// are a configuration error.
+    /// audit A045: an unfiltered apt proxy judges no .deb by name, so an enforced rule that
+    /// would refuse a .deb beside it is a configuration error; review R50: rules it would not
+    /// apply to (curation off or audit, a blocklist naming other registries, namespaces) only
+    /// warn, so a transparent apt proxy can run beside them.
     #[test]
     fn name_rules_need_a_filtered_apt_proxy() {
-        let rule_errors = |customize: fn(&mut crate::config::Config)| {
+        let rules = tempfile::tempdir().unwrap();
+        let rule = |registry: &str| {
+            let body = format!(
+                r#"{{"version": 1, "rules": [{{"registry": "{registry}", "name": "x", "version": "*", "reason": "t"}}]}}"#
+            );
+            rules_file(
+                &rules,
+                &format!("{}.json", registry.replace('*', "any")),
+                &body,
+            )
+        };
+        let (deb, any, npm) = (rule("deb"), rule("*"), rule("npm"));
+        let found = |customize: &dyn Fn(&mut crate::config::Config)| {
             let mut cfg = crate::config::Config::default();
             cfg.deb.enabled = true;
             let entry = RepoProxyEntry::Simple("https://deb.example".into());
             cfg.deb.proxies.insert("debian".into(), entry);
             customize(&mut cfg);
-            let (_, errors) = cfg.validate_with_config_path(None);
-            errors
-                .into_iter()
-                .filter(|e| e.contains("apply to [deb.proxies]"))
-                .count()
+            let (warnings, errors) = cfg.validate_with_config_path(None);
+            let count = |v: Vec<String>| {
+                v.iter()
+                    .filter(|e| e.contains("apply to [deb.proxies]"))
+                    .count()
+            };
+            (count(errors), count(warnings))
         };
-        assert_eq!(rule_errors(|_| {}), 0);
+        let enforce = |c: &mut crate::config::Config| c.curation.mode = CurationMode::Enforce;
+        assert_eq!(found(&|_| {}), (0, 0));
+        for (path, error) in [
+            (deb.as_str(), 1),
+            (any.as_str(), 1),
+            (npm.as_str(), 0),
+            ("missing.json", 1),
+        ] {
+            let want = (error, 1 - error);
+            assert_eq!(
+                found(&|c| {
+                    enforce(c);
+                    c.curation.blocklist_path = Some(path.into());
+                }),
+                want,
+                "{path}"
+            );
+            let off = found(&|c| c.curation.blocklist_path = Some(path.into()));
+            assert_eq!(off, (0, 1), "{path}, curation off");
+        }
+        let allowlist =
+            |c: &mut crate::config::Config| c.curation.allowlist_path = Some("a.json".into());
         assert_eq!(
-            rule_errors(|c| c.curation.blocklist_path = Some("b.json".into())),
-            1
-        );
-        assert_eq!(
-            rule_errors(|c| c.curation.allowlist_path = Some("a.json".into())),
-            1
-        );
-        assert_eq!(
-            rule_errors(|c| c.curation.internal_namespaces = vec!["corp-*".into()]),
-            1
-        );
-        assert_eq!(
-            rule_errors(|c| {
-                c.curation.internal_namespaces = vec!["corp-*".into()];
-                c.curation.deb.min_release_age = Some("0d".into());
+            found(&|c| {
+                enforce(c);
+                allowlist(c)
             }),
-            0,
-            "filtered"
+            (1, 0)
         );
+        let audit = found(&|c| {
+            allowlist(c);
+            c.curation.mode = CurationMode::Audit;
+        });
+        assert_eq!(audit, (0, 1), "audit");
+        let ns =
+            |c: &mut crate::config::Config| c.curation.internal_namespaces = vec!["corp-*".into()];
         assert_eq!(
-            rule_errors(|c| {
-                c.curation.internal_namespaces = vec!["corp-*".into()];
-                c.deb.enabled = false;
+            found(&|c| {
+                enforce(c);
+                ns(c)
             }),
-            0,
-            "deb off"
+            (0, 1),
+            "namespaces"
         );
+        let filtered = found(&|c| {
+            enforce(c);
+            allowlist(c);
+            c.curation.deb.min_release_age = Some("0d".into());
+        });
+        assert_eq!(filtered, (0, 0), "filtered");
+        let deb_off = found(&|c| {
+            enforce(c);
+            allowlist(c);
+            c.deb.enabled = false;
+        });
+        assert_eq!(deb_off, (0, 0), "deb off");
+    }
+
+    /// review R47: a rule installed with no new upstream generation (a reload, a restart,
+    /// audit switched to enforce) refuses the download of a version a ledger dates at once,
+    /// and the unchanged upstream is rebuilt under it; a rule removed releases it the same way.
+    #[tokio::test]
+    async fn a_rule_installed_later_applies_without_a_new_upstream() {
+        let (key, keydir) = upstream_key();
+        let server = MockServer::start().await;
+        publish(&server, &key, &[("xz", "1"), ("a", "1")]).await;
+        let rules = tempfile::tempdir().unwrap();
+        let blocklist = rules_file(
+            &rules,
+            "blocklist.json",
+            r#"{"version": 1, "rules": [
+                {"registry": "deb", "name": "xz", "version": "1", "reason": "test"}]}"#,
+        );
+        let ctx = rule_ctx(&server, &keydir, |cfg| {
+            cfg.deb.metadata_ttl = 0;
+            cfg.curation.deb.min_release_age = Some("3d".into());
+            cfg.curation.blocklist_path = Some(blocklist);
+            cfg.curation.mode = CurationMode::Audit;
+        });
+        let both = pkgs(&[("xz", "1"), ("a", "1")]);
+        let xz = "/deb/debian/pool/main/xz_1_amd64.deb";
+        assert_eq!(served(&ctx).await.1, both, "audit");
+        assert_eq!(status(&ctx, xz).await, StatusCode::OK, "audit");
+        let install = |customize: &dyn Fn(&mut crate::config::Config)| {
+            let mut cfg = (*ctx.state.config).clone();
+            customize(&mut cfg);
+            let curation_engine = crate::build_curation_engine(&cfg).unwrap();
+            ctx.state
+                .reloadable
+                .store(std::sync::Arc::new(crate::ReloadableConfig {
+                    curation_engine,
+                    bypass_token: None,
+                }));
+        };
+
+        install(&|c| c.curation.mode = CurationMode::Enforce);
+        assert_eq!(
+            status(&ctx, xz).await,
+            StatusCode::FORBIDDEN,
+            "before a rebuild"
+        );
+        assert_eq!(served(&ctx).await.1, pkgs(&[("a", "1")]), "rebuilt");
+        assert_eq!(status(&ctx, xz).await, StatusCode::FORBIDDEN);
+
+        install(&|c| {
+            c.curation.mode = CurationMode::Enforce;
+            c.curation.blocklist_path = None;
+        });
+        assert_eq!(served(&ctx).await.1, both, "the rule removed");
+        assert_eq!(status(&ctx, xz).await, StatusCode::OK);
+        let fetched = upstream_paths(&server).await;
+        let index = "/dists/bookworm/main/binary-amd64/Packages.gz";
+        assert_eq!(
+            fetched.iter().filter(|p| *p == index).count(),
+            1,
+            "a rebuild under new rules reads the stored upstream index"
+        );
+    }
+
+    /// review R48: a pool file no ledger dates is judged by the rules on its name and
+    /// version whatever its architecture or kind, also with a release age of 0 (rules only).
+    #[tokio::test]
+    async fn an_undated_pool_file_is_judged_by_its_name_rules() {
+        let (key, keydir) = upstream_key();
+        let server = MockServer::start().await;
+        publish(&server, &key, &[("a", "1")]).await;
+        let files = [
+            "evil_1_amd64.deb",
+            "evil_1_i386.deb",
+            "evil_1_amd64.udeb",
+            "evil_1_amd64.DEB",
+            "corp-x_1_all.deb",
+            "b_1_amd64.deb",
+            "b_1_amd64.udeb",
+        ];
+        mount_pool(&server, &files).await;
+        let rules = tempfile::tempdir().unwrap();
+        let blocklist = rules_file(
+            &rules,
+            "blocklist.json",
+            r#"{"version": 1, "rules": [
+                {"registry": "deb", "name": "evil*", "version": "*", "reason": "test"}]}"#,
+        );
+        for age in ["0d", "3d"] {
+            let blocklist = blocklist.clone();
+            let ctx = rule_ctx(&server, &keydir, move |cfg| {
+                cfg.deb.metadata_ttl = 3600;
+                cfg.curation.deb.min_release_age = Some(age.into());
+                cfg.curation.blocklist_path = Some(blocklist);
+                cfg.curation.internal_namespaces = vec!["corp-*".into()];
+            });
+            served(&ctx).await;
+            for f in files {
+                let want = match f.starts_with("b_") {
+                    true => StatusCode::OK,
+                    false => StatusCode::FORBIDDEN,
+                };
+                let uri = format!("/deb/debian/pool/main/{f}");
+                assert_eq!(status(&ctx, &uri).await, want, "{age} {f}");
+            }
+        }
+    }
+
+    /// review R49: a build that fails after reading new content under a known Filename
+    /// keeps the cached old content, so the download is never the new content unheld; the
+    /// copy goes only once the new content's hold is committed.
+    #[tokio::test]
+    async fn a_failed_build_keeps_the_cached_copy_of_changed_content() {
+        let (key, keydir) = upstream_key();
+        let server = MockServer::start().await;
+        let ctx = content_ctx(&server, &keydir);
+        let f1 = "pool/main/f_1_amd64.deb";
+        let generation = |content: &'static str, other: &'static str| {
+            let (server, key) = (&server, &key);
+            async move {
+                server.reset().await;
+                let sha = super::sha256_hex(content.as_bytes());
+                let main = format!(
+                    "Package: f\nVersion: 1\nArchitecture: amd64\nFilename: {f1}\nSHA256: {sha}\n\n"
+                );
+                // Built after main: the index order is by component.
+                let other = stanza("o", other) + "\n";
+                let names = "Suite: bookworm\nCodename: bookworm\n";
+                let texts = [("main", main), ("non-free", other)];
+                let z = std::time::Duration::ZERO;
+                mount_signed(server, key, "bookworm", names, DATE, &texts, z).await;
+                Mock::given(method("GET"))
+                    .and(path(format!("/{f1}")))
+                    .respond_with(ResponseTemplate::new(200).set_body_bytes(content))
+                    .mount(server)
+                    .await;
+            }
+        };
+        generation("F-OLD", "1").await;
+        assert_eq!(served(&ctx).await.1.len(), 1);
+        let cached = format!("deb/debian/{f1}");
+        ctx.state.storage.put(&cached, b"F-OLD").await.unwrap();
+
+        generation("F-NEW", "2").await;
+        Mock::given(method("GET"))
+            .and(path("/dists/bookworm/non-free/binary-amd64/Packages.gz"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(gz(b"not the index")))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        // The second index differs from the Release: the build fails after the first.
+        served(&ctx).await;
+        assert!(
+            ctx.state.storage.stat(&cached).await.is_some(),
+            "the copy stays"
+        );
+        let resp = send(&ctx.app, Method::GET, &format!("/deb/debian/{f1}"), "").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(&body_bytes(resp).await[..], b"F-OLD");
+    }
+
+    /// review R49: a download whose gate passed before a build committed the file's hold
+    /// (its own repository's, or a young one of another upstream's) is refused once its read
+    /// is answered; with the holds unreadable it waits.
+    #[tokio::test]
+    async fn a_hold_committed_during_a_download_refuses_it() {
+        let (key, keydir) = upstream_key();
+        let server = MockServer::start().await;
+        publish(&server, &key, &[("a", "1"), ("b", "1")]).await;
+        let ctx = rule_ctx(&server, &keydir, |cfg| {
+            cfg.deb.metadata_ttl = 0;
+            cfg.curation.deb.min_release_age = Some("3d".into());
+            let other = RepoProxyEntry::Simple("http://127.0.0.1:9".into());
+            cfg.deb.proxies.insert("other".into(), other);
+        });
+        served(&ctx).await;
+        let headers = axum::http::HeaderMap::new();
+        let recheck = |file: &'static str| super::held_gate(&ctx.state, &headers, "debian", file);
+        // c 1: in no index of `debian`, so another repository's hold decides.
+        let (a1, c1) = ("pool/main/a_1_amd64.deb", "pool/main/c_1_amd64.deb");
+        assert!(recheck(a1).await.is_none(), "dated, not held");
+        assert!(recheck(c1).await.is_none(), "not held");
+        let now = crate::cache_ttl::now_unix() as i64;
+        let hold = |repo: &'static str, file: &'static str, name: &str| {
+            let held = [(
+                "bookworm/main/amd64".to_string(),
+                [(file.to_string(), (name.to_string(), "1".to_string(), now))].into(),
+            )]
+            .into();
+            let state = &ctx.state;
+            async move {
+                let none = std::collections::HashSet::new();
+                let (age, d) = (Some(3 * 86_400), Default::default());
+                super::update_young(state, repo, "bookworm", held, &d, &none, age, now, true)
+                    .await
+                    .unwrap();
+            }
+        };
+        hold("debian", a1, "a").await;
+        let refused = recheck(a1).await.expect("its own hold");
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        hold("other", c1, "c").await;
+        let refused = recheck(c1).await.expect("another upstream's young hold");
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+
+        let ykey = super::young_key("debian");
+        ctx.state.storage.put(&ykey, b"not json").await.unwrap();
+        ctx.state.deb_young.lock().clear();
+        let waits = recheck(c1).await.expect("unreadable holds");
+        assert_eq!(waits.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    /// review R47: the rules identity a suite is built under follows the configuration
+    /// and the rule files' content, and is the same for engines built from the same ones.
+    #[test]
+    fn the_rules_id_follows_the_rules() {
+        let rules = tempfile::tempdir().unwrap();
+        let body = |name: &str| {
+            format!(
+                r#"{{"version": 1, "rules": [{{"registry": "deb", "name": "{name}", "version": "*", "reason": "t"}}]}}"#
+            )
+        };
+        let path = rules_file(&rules, "blocklist.json", &body("x"));
+        let mut cfg = crate::config::Config::default();
+        cfg.curation.mode = CurationMode::Enforce;
+        cfg.curation.blocklist_path = Some(path.clone());
+        let id = |cfg: &crate::config::Config| {
+            let engine = crate::build_curation_engine(cfg).unwrap();
+            engine.rules_id().to_string()
+        };
+        let first = id(&cfg);
+        assert_eq!(id(&cfg), first, "the same rules");
+        rules_file(&rules, "blocklist.json", &body("y"));
+        let edited = id(&cfg);
+        assert_ne!(edited, first, "the file's content");
+        cfg.curation.mode = CurationMode::Audit;
+        assert_ne!(id(&cfg), edited, "the mode");
     }
 
     /// A ledger that cannot be read fails the dating, so the build fails and keeps the
@@ -3703,9 +4063,10 @@ mod integration_tests {
             t.elapsed()
         );
 
-        // The refresh outlived that request and finished on its own.
+        // The refresh outlived that request and finished on its own (read as a client does:
+        // `served` would finish a refresh itself).
         crate::test_helpers::background_writes_done(&ctx.state.storage, holders).await;
-        let (_, pkgs) = served(&ctx).await;
+        let (_, pkgs) = served_now(&ctx, "bookworm", "main").await;
         assert_eq!(pkgs, [("a".into(), "2".into())]);
     }
 

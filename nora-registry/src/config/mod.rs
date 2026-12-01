@@ -1867,7 +1867,8 @@ impl Config {
             }
         }
         // An unfiltered apt proxy passes every .deb through by path, judged by no name rule
-        // (audit A045).
+        // (audit A045). An error only where a rule would refuse a .deb: an enforced allowlist
+        // (it refuses whatever it does not list) or blocklist rule for deb or `*` (review R50).
         #[cfg(feature = "deb")]
         if self.deb.enabled
             && !self.deb.proxies.is_empty()
@@ -1876,9 +1877,19 @@ impl Config {
                 || self.curation.allowlist_path.is_some()
                 || !self.curation.internal_namespaces.is_empty())
         {
-            errors.push(
-                "curation.blocklist_path, allowlist_path and internal_namespaces apply to [deb.proxies] only when curation.deb.min_release_age filters them: set it (\"0d\" holds by rule only)".to_string(),
-            );
+            // An unreadable blocklist counts: the engine reports why it does not load.
+            let blocks_deb = (self.curation.blocklist_path.as_deref()).is_some_and(|p| {
+                crate::curation::BlocklistFilter::from_file(p)
+                    .map_or(true, |f| f.names_registry(RegistryType::Deb))
+            });
+            let msg = "curation.blocklist_path, allowlist_path and internal_namespaces apply to [deb.proxies] only when curation.deb.min_release_age filters them: set it (\"0d\" holds by rule only)".to_string();
+            if self.curation.mode == CurationMode::Enforce
+                && (blocks_deb || self.curation.allowlist_path.is_some())
+            {
+                errors.push(msg);
+            } else {
+                warnings.push(msg);
+            }
         }
         for u in &self.docker.upstreams {
             let undated = u.date_source().is_none();

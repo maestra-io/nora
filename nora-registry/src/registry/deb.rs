@@ -743,6 +743,17 @@ impl OsRepo for Deb {
         let served = super::deb_proxy::serve(state, repo, entry, path).await;
         Some(served.unwrap_or_else(|| StatusCode::NOT_FOUND.into_response()))
     }
+    async fn proxy_recheck(
+        state: &AppState,
+        headers: &axum::http::HeaderMap,
+        repo: &str,
+        path: &str,
+    ) -> Option<Response> {
+        if !super::deb_proxy::active(&state.config) {
+            return None;
+        }
+        super::deb_proxy::held_gate(state, headers, repo, path).await
+    }
 }
 
 #[allow(clippy::result_large_err)] // the Err is the response returned at once
