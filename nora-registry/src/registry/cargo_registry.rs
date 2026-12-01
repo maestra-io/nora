@@ -622,16 +622,11 @@ async fn download(
         crate_name, version, crate_name, version
     );
 
-    // Try local storage first. `get_verified` runs the same fail-closed pin gate
-    // as `get`, but reflects the outcome in the type: the integrity witness is
-    // discharged once, here at the serve site, through `verified_body` — serving
-    // raw or merely tamper-evident bytes on this path is a compile error. An
-    // open-world read (unpinned key / S3 backend) is served knowingly, never
-    // silently. (Typestate rollout — see `crate::verified`, raw.rs is the PoC.)
+    // Try local storage first, with the fail-closed pin gate and bounded memory: a copy above
+    // `stream_threshold_mb` is streamed with its pin checked as it goes (review R71).
     let (cached, read_failure) =
-        crate::registry::cached_read(state.storage.get_verified(&key).await);
-    if let Some(outcome) = cached {
-        use nora_registry::verified::{verified_body, GateOutcome};
+        crate::registry::cached_read(crate::registry::read_bounded(&state, "cargo", &key).await);
+    if let Some((data, _)) = cached {
         // A stored copy of a version that is not published, under a name with a canon record: of a
         // published crate it is an upstream's bytes or a removed version and is never served; under a
         // stale record, another published spelling of the name refuses it.
@@ -650,19 +645,14 @@ async fn download(
                 }
             }
         }
-        let data = match outcome {
-            GateOutcome::Verified(blob) => verified_body(blob),
-            GateOutcome::Unpinned(blob) => blob.into_inner(),
-        };
-
         // Post-download integrity verification (issue #189) — a curation policy
-        // check, separate from the typestate pin gate, run on the witnessed bytes.
-        if let Some(response) = crate::curation::verify_integrity(
+        // check, separate from the pin gate, run on the digest of the bytes served.
+        if let Some(response) = crate::curation::verify_integrity_by_hash(
             &state.curation().curation_engine,
             crate::curation::RegistryType::Cargo,
             &crate_name,
             Some(&version),
-            &data,
+            &data.digest(),
         ) {
             return response;
         }
@@ -680,12 +670,12 @@ async fn download(
             .log(AuditEntry::new("pull", "proxy", "", "cargo", ""));
         let (q_mode, q_secs) = resolve_cargo_quarantine_config(&state);
         // A digest with no record counts from when its copy was cached (R4-C05).
-        if let Some(resp) = crate::digest_quarantine::cache_gate_dated(
+        if let Some(resp) = crate::digest_quarantine::cache_gate_digest(
             &state.digest_store,
             &state.storage,
             &key,
             "cargo",
-            &data,
+            &data.digest(),
             &q_mode,
             q_secs,
             crate::digest_quarantine::first_seen_seed(
@@ -698,37 +688,44 @@ async fn download(
             return resp;
         }
         // Resume support: 206 for a `Range` request, 416 when the client asks past
-        // the end. It sits after the gates above because the quarantine digest check
-        // needs the whole object. A partial body cannot be rehashed, so the serve
+        // the end. It sits after the gates above because the quarantine judges the
+        // digest of the whole object. A partial body cannot be rehashed, so the serve
         // relies on the lockfile checksum cargo verifies itself (docker did the same
         // in #657). An absent/malformed range falls through to the full 200.
-        if let Some(response) = crate::registry::range::range_response_from_bytes(
-            &data,
-            &headers,
-            "application/x-tar",
-            &[(
-                header::CACHE_CONTROL,
-                "public, max-age=31536000, immutable".to_string(),
-            )],
-        ) {
+        let immutable = [(
+            header::CACHE_CONTROL,
+            "public, max-age=31536000, immutable".to_string(),
+        )];
+        if let Some(response) = data
+            .range(
+                &state.storage,
+                &key,
+                &headers,
+                "application/x-tar",
+                &immutable,
+            )
+            .await
+        {
             return response;
         }
-        return (
-            StatusCode::OK,
-            [
-                (
-                    header::CONTENT_TYPE,
-                    HeaderValue::from_static("application/x-tar"),
-                ),
-                (
-                    header::CACHE_CONTROL,
-                    HeaderValue::from_static("public, max-age=31536000, immutable"),
-                ),
-                (header::ACCEPT_RANGES, HeaderValue::from_static("bytes")),
-            ],
-            data,
-        )
-            .into_response();
+        return data.serve(&state, "cargo", &key, internal, |body| {
+            (
+                StatusCode::OK,
+                [
+                    (
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/x-tar"),
+                    ),
+                    (
+                        header::CACHE_CONTROL,
+                        HeaderValue::from_static("public, max-age=31536000, immutable"),
+                    ),
+                    (header::ACCEPT_RANGES, HeaderValue::from_static("bytes")),
+                ],
+                body,
+            )
+                .into_response()
+        });
     }
 
     // #733: an internal-namespace crate with no local copy is never proxied upstream.
@@ -796,7 +793,7 @@ async fn download(
             }
             // Create-only (A035): a publish of this version that landed meanwhile is never
             // replaced by the upstream's bytes. Only the request whose fetch ran caches.
-            if fetched && data.fits_whole_read(state.config.server.proxy_max_buffered()) {
+            if fetched {
                 spawn_cache_body(&state, "cargo", key.clone(), data.clone());
             }
             state.metrics.record_download("cargo");

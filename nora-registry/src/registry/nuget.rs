@@ -1357,29 +1357,10 @@ async fn serve_artifact(
     };
     if nupkg {
         let extra = [(header::CACHE_CONTROL, IMMUTABLE.to_string())];
-        let ranged = match &cached {
-            // C23: a 206 cut from the body already read, not a second read.
-            CachedArtifact::Buffered { data, .. } => {
-                crate::registry::range::range_response_from_bytes(
-                    data,
-                    headers,
-                    content_type,
-                    &extra,
-                )
-            }
-            CachedArtifact::Streamed { len, .. } => {
-                crate::registry::range::range_response(
-                    &state.storage,
-                    &[key],
-                    headers,
-                    *len,
-                    content_type,
-                    &extra,
-                )
-                .await
-            }
-        };
-        if let Some(response) = ranged {
+        if let Some(response) = cached
+            .range(&state.storage, key, headers, content_type, &extra)
+            .await
+        {
             return response;
         }
     }

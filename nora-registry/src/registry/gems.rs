@@ -695,32 +695,28 @@ async fn serve_gem_file(
     } = gate;
     // Curation integrity, for every identity of the file: the cached copy and the first
     // download alike.
-    let pinned = |data: &[u8]| {
+    let pinned = |digest: &str| {
         if file != GemFileKind::Gem {
             return None;
         }
         identities.iter().find_map(|identity| {
-            crate::curation::verify_integrity(
+            crate::curation::verify_integrity_by_hash(
                 &state.curation().curation_engine,
                 crate::curation::RegistryType::Gems,
                 &identity.name,
                 Some(&identity.version),
-                data,
+                digest,
             )
         })
     };
 
-    // Immutable: if cached, serve directly. get_verified discharges the integrity
-    // witness at the serve site (compile-time guarantee — see crate::verified).
-    let (cached, read_failure) =
-        crate::registry::cached_read(state.storage.get_verified(&storage_key).await);
-    if let Some(outcome) = cached {
-        use nora_registry::verified::{verified_body, GateOutcome};
-        let data = match outcome {
-            GateOutcome::Verified(blob) => verified_body(blob),
-            GateOutcome::Unpinned(blob) => blob.into_inner(),
-        };
-        if let Some(response) = pinned(&data) {
+    // Immutable: if cached, serve directly, pin-checked and with bounded memory: a copy above
+    // `stream_threshold_mb` is streamed with its pin checked as it goes (review R71).
+    let (cached, read_failure) = crate::registry::cached_read(
+        crate::registry::read_bounded(state, "gems", &storage_key).await,
+    );
+    if let Some((data, _)) = cached {
+        if let Some(response) = pinned(&data.digest()) {
             return response;
         }
         state.metrics.record_download("gems");
@@ -732,12 +728,12 @@ async fn serve_gem_file(
             "CACHE",
         ));
         // A digest with no record counts from when its copy was cached (R4-C05).
-        if let Some(resp) = crate::digest_quarantine::cache_gate_dated(
+        if let Some(resp) = crate::digest_quarantine::cache_gate_digest(
             &state.digest_store,
             &state.storage,
             &storage_key,
             "gems",
-            &data,
+            &data.digest(),
             &q_mode,
             q_secs,
             publish_date,
@@ -746,7 +742,9 @@ async fn serve_gem_file(
         {
             return resp;
         }
-        let mut response = with_binary(data.to_vec(), "application/octet-stream");
+        let mut response = data.serve(state, "gems", &storage_key, internal.is_some(), |body| {
+            with_binary(body, "application/octet-stream")
+        });
         if file == GemFileKind::Gem {
             response
                 .headers_mut()
@@ -820,7 +818,7 @@ async fn serve_gem_file(
                 .log(AuditEntry::new("proxy_fetch", "proxy", "", "gems", ""));
 
             // Immutable cache: put_if_absent, by the request whose fetch ran.
-            if fetched && data.fits_whole_read(state.config.server.proxy_max_buffered()) {
+            if fetched {
                 spawn_cache_body(state, "gems", storage_key.clone(), data.clone());
             }
             if let Some(digest) = digest.as_deref().filter(|_| quarantine_on) {
@@ -3472,8 +3470,9 @@ mod gem_file_decisions {
 mod gem_file_decided_once {
     use crate::test_helpers::source_reader::{body, holders, production};
 
-    const SERVES_OR_FETCHES: [&str; 5] = [
+    const SERVES_OR_FETCHES: [&str; 6] = [
         "get_verified(",
+        "read_bounded(",
         "with_binary(",
         "proxy_fetch(",
         "range_response(",

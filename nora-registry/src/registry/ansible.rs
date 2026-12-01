@@ -427,23 +427,19 @@ async fn download_tarball(
         }
     }
 
-    // Immutable cache. get_verified discharges the integrity witness at serve
-    // (compile-time guarantee — see crate::verified).
-    let (cached, read_failure) =
-        crate::registry::cached_read(state.storage.get_verified(&storage_key).await);
-    if let Some(outcome) = cached {
-        use nora_registry::verified::{verified_body, GateOutcome};
-        let data = match outcome {
-            GateOutcome::Verified(blob) => verified_body(blob),
-            GateOutcome::Unpinned(blob) => blob.into_inner(),
-        };
+    // Immutable cache, pin-checked and with bounded memory: a copy above
+    // `stream_threshold_mb` is streamed with its pin checked as it goes (review R71).
+    let (cached, read_failure) = crate::registry::cached_read(
+        crate::registry::read_bounded(&state, "ansible", &storage_key).await,
+    );
+    if let Some((data, _)) = cached {
         // Integrity check
-        if let Some(response) = crate::curation::verify_integrity(
+        if let Some(response) = crate::curation::verify_integrity_by_hash(
             &state.curation().curation_engine,
             crate::curation::RegistryType::Ansible,
             &format!("{}.{}", ns, name),
             Some(ver),
-            &data,
+            &data.digest(),
         ) {
             return response;
         }
@@ -463,12 +459,12 @@ async fn download_tarball(
                 .or(state.config.curation.quarantine_ttl.as_deref()),
         );
         // A digest with no record counts from when its copy was cached (R4-C05).
-        if let Some(resp) = crate::digest_quarantine::cache_gate_dated(
+        if let Some(resp) = crate::digest_quarantine::cache_gate_digest(
             &state.digest_store,
             &state.storage,
             &storage_key,
             "ansible",
-            &data,
+            &data.digest(),
             &q_mode,
             q_secs,
             publish_date,
@@ -481,12 +477,16 @@ async fn download_tarball(
         // Range request: 206 Partial Content, or 416 when the client asks past the
         // end. The gates above ran on the whole object; the partial body itself
         // cannot be rehashed, so the client's own checksum covers it (#657).
-        if let Some(response) = crate::registry::range::range_response_from_bytes(
-            &data,
-            &headers,
-            "application/gzip",
-            &[],
-        ) {
+        if let Some(response) = data
+            .range(
+                &state.storage,
+                &storage_key,
+                &headers,
+                "application/gzip",
+                &[],
+            )
+            .await
+        {
             if response.status() == StatusCode::PARTIAL_CONTENT {
                 state.metrics.record_download("ansible");
                 state.metrics.record_cache_hit("ansible");
@@ -502,7 +502,7 @@ async fn download_tarball(
             crate::registry_type::RegistryType::Ansible,
             "CACHE",
         ));
-        return with_binary(data.to_vec());
+        return data.serve(&state, "ansible", &storage_key, internal, with_binary);
     }
 
     // #733: an internal-namespace collection with no local copy is never proxied upstream.
@@ -586,8 +586,7 @@ async fn download_tarball(
                 .audit
                 .log(AuditEntry::new("proxy_fetch", "proxy", "", "ansible", ""));
 
-            let cacheable = data.fits_whole_read(state.config.server.proxy_max_buffered());
-            if fetched && cacheable {
+            if fetched {
                 spawn_cache_body(&state, "ansible", storage_key.clone(), data.clone());
             }
             if let Some(digest) = digest.as_deref().filter(|_| quarantine_on) {
@@ -605,15 +604,7 @@ async fn download_tarball(
                     return resp;
                 }
             }
-            data.serve("ansible", &storage_key, |body| {
-                let mut response = with_binary(body);
-                // Not cached: a resume would miss the cache and get the whole body again.
-                if !cacheable {
-                    response.headers_mut().remove(header::ACCEPT_RANGES);
-                }
-                response
-            })
-            .await
+            data.serve("ansible", &storage_key, with_binary).await
         }
         Err(ProxyError::NotFound) => StatusCode::NOT_FOUND.into_response(),
         // NORA refused the body itself (cap, spool busy, local disk): never upstream's fault.

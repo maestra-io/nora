@@ -41,6 +41,8 @@ struct Case {
     key: &'static str,
     configure: fn(&mut Config, String),
     seed: Option<(&'static str, fn(&str) -> String)>,
+    /// A cache hit answers a `Range` request with a 206.
+    ranged: bool,
 }
 
 const CASES: &[Case] = &[
@@ -50,6 +52,7 @@ const CASES: &[Case] = &[
         key: "go/example.com/big/@v/v1.0.0.zip",
         configure: |c, uri| c.go.proxy = Some(uri),
         seed: None,
+        ranged: true,
     },
     Case {
         upstream: "/api/v1/crates/big/1.0.0/download",
@@ -57,6 +60,7 @@ const CASES: &[Case] = &[
         key: "cargo/big/1.0.0/big-1.0.0.crate",
         configure: |c, uri| c.cargo.proxy = Some(uri),
         seed: None,
+        ranged: true,
     },
     Case {
         upstream: "/gems/big-1.0.0.gem",
@@ -67,6 +71,7 @@ const CASES: &[Case] = &[
             c.gems.proxy = Some(uri);
         },
         seed: None,
+        ranged: false,
     },
     Case {
         upstream: "/download/acme-big-1.0.0.tar.gz",
@@ -77,6 +82,7 @@ const CASES: &[Case] = &[
             c.ansible.proxy = Some(uri);
         },
         seed: None,
+        ranged: true,
     },
     Case {
         upstream: "/big.zip",
@@ -91,6 +97,7 @@ const CASES: &[Case] = &[
             "terraform/providers/acme/big/1.0.0/linux_amd64.json",
             |uri| serde_json::json!({ "_nora_upstream_url": format!("{uri}/big.zip") }).to_string(),
         )),
+        ranged: true,
     },
     Case {
         upstream: "/m.tar.gz",
@@ -104,6 +111,7 @@ const CASES: &[Case] = &[
             "terraform/modules/acme/big/aws/1.0.0/_source_url",
             |uri| format!("{uri}/m.tar.gz"),
         )),
+        ranged: true,
     },
     #[cfg(feature = "deb")]
     DEB,
@@ -117,6 +125,7 @@ const CASES: &[Case] = &[
             c.rpm.proxies.insert("fedora".into(), RepoProxyEntry::Simple(uri));
         },
         seed: None,
+        ranged: false,
     },
 ];
 
@@ -133,6 +142,7 @@ const DEB: Case = Case {
             .insert("debian".into(), RepoProxyEntry::Simple(uri));
     },
     seed: None,
+    ranged: false,
 };
 
 /// Every format: an artifact over the spool threshold is spooled, served whole with its length
@@ -242,40 +252,150 @@ async fn concurrent_misses_of_a_deb_pool_file_share_one_upstream_fetch() {
     server.verify().await;
 }
 
-/// Every format: an artifact over `proxy_max_buffered_mb` is served from the spool but not
-/// cached, because its cache hit would read the copy whole (above the bound such a read was
-/// always under).
+/// A context for `case` over `storage` (a fresh one when `None`), its upstream at `uri`, with
+/// 1 MiB as both the stream threshold and the buffer cap and the quarantine in `mode`.
+fn context(
+    case: &Case,
+    uri: String,
+    storage: Option<crate::storage::Storage>,
+    mode: QuarantineMode,
+) -> crate::test_helpers::TestContext {
+    let configure = case.configure;
+    let config = move |c: &mut Config| {
+        c.server.stream_threshold_mb = 1;
+        c.server.proxy_max_buffered_mb = 1;
+        c.curation.quarantine = Some(mode);
+        c.curation.quarantine_ttl = Some("3d".to_string());
+        configure(c, uri);
+    };
+    match storage {
+        Some(storage) => {
+            crate::test_helpers::create_test_context_with_storage_and_config(storage, config)
+        }
+        None => create_test_context_with_config(config),
+    }
+}
+
+/// `case`'s artifact (`big()`) fetched once through a fresh context and cached.
+async fn cached(case: &Case, server: &MockServer) -> crate::test_helpers::TestContext {
+    let ctx = context(case, server.uri(), None, QuarantineMode::Off);
+    if let Some((key, value)) = case.seed {
+        let value = value(&server.uri());
+        ctx.state.storage.put(key, value.as_bytes()).await.unwrap();
+    }
+    let holders = ctx.state.storage.holders();
+    let resp = send(&ctx.app, Method::GET, case.request, "").await;
+    assert_eq!(resp.status(), StatusCode::OK, "{}", case.request);
+    assert!(body_bytes(resp).await[..] == big()[..], "{}", case.request);
+    crate::test_helpers::background_writes_done(&ctx.state.storage, holders).await;
+    ctx
+}
+
+/// Review R71, every format: an artifact over `proxy_max_buffered_mb` is cached, and a cache hit
+/// over `stream_threshold_mb` is served from an open reader, never read whole: its body has no
+/// exact size until it is read, it carries its length, and the upstream is asked once. The
+/// quarantine still judges the hit by its digest. Before, a hit read the copy whole (so a copy
+/// over the buffer cap was never cached and was fetched again on every miss).
 #[tokio::test]
-async fn artifacts_over_the_buffer_cap_are_served_but_not_cached() {
+async fn cache_hits_over_the_threshold_are_streamed_and_still_quarantined() {
+    use axum::body::HttpBody as _;
     let big = big();
     for case in CASES {
         let server = upstream(case.upstream, big.clone()).await;
-        let (uri, configure) = (server.uri(), case.configure);
-        let ctx = create_test_context_with_config(move |c| {
-            c.server.stream_threshold_mb = 1;
-            c.server.proxy_max_buffered_mb = 1;
-            configure(c, uri);
-        });
-        if let Some((key, value)) = case.seed {
-            let value = value(&server.uri());
-            ctx.state.storage.put(key, value.as_bytes()).await.unwrap();
-        }
-        let holders = ctx.state.storage.holders();
+        let ctx = cached(case, &server).await;
         let resp = send(&ctx.app, Method::GET, case.request, "").await;
-        assert_eq!(resp.status(), StatusCode::OK, "{}", case.request);
-        // Not cached, so not resumable.
+        assert_eq!(resp.status(), StatusCode::OK, "{} hit", case.request);
+        assert_eq!(
+            resp.body().size_hint().exact(),
+            None,
+            "{} streamed",
+            case.request
+        );
+        let len = resp.headers().get("content-length").cloned();
+        assert_eq!(len, Some(big.len().into()), "{}", case.request);
         assert!(
-            resp.headers().get("accept-ranges").is_none(),
+            body_bytes(resp).await[..] == big[..],
+            "{} hit",
+            case.request
+        );
+        let asked = server.received_requests().await.unwrap();
+        let fetches = asked.iter().filter(|r| r.url.path() == case.upstream);
+        assert_eq!(
+            fetches.count(),
+            1,
+            "{}: the hit did not refetch",
+            case.request
+        );
+
+        let enforce = context(
+            case,
+            server.uri(),
+            Some(ctx.state.storage.clone()),
+            QuarantineMode::Enforce,
+        );
+        let resp = send(&enforce.app, Method::GET, case.request, "").await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "{} held",
+            case.request
+        );
+    }
+}
+
+/// Review R71: a `Range` request on a streamed cache hit is a 206 of those bytes, for every
+/// format whose cache hit resumes.
+#[tokio::test]
+async fn a_range_on_a_streamed_cache_hit_is_served() {
+    let big = big();
+    for case in CASES.iter().filter(|case| case.ranged) {
+        let server = upstream(case.upstream, big.clone()).await;
+        let ctx = cached(case, &server).await;
+        let range = vec![("range", "bytes=2000000-2000009")];
+        let resp =
+            crate::test_helpers::send_with_headers(&ctx.app, Method::GET, case.request, range, "")
+                .await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::PARTIAL_CONTENT,
             "{}",
             case.request
         );
-        assert!(body_bytes(resp).await[..] == big[..], "{}", case.request);
-        crate::test_helpers::background_writes_done(&ctx.state.storage, holders).await;
-        assert!(
-            ctx.state.storage.stat(case.key).await.is_none(),
-            "{} not cached",
+        let content_range = format!("bytes 2000000-2000009/{}", big.len());
+        assert_eq!(
+            resp.headers().get("content-range").unwrap(),
+            content_range.as_str(),
+            "{}",
             case.request
         );
+        assert!(
+            body_bytes(resp).await[..] == big[2_000_000..2_000_010],
+            "{}",
+            case.request
+        );
+    }
+}
+
+/// Review R71: a streamed cache hit whose stored bytes no longer match the pin is cut off before
+/// its end, never served whole.
+#[tokio::test]
+async fn a_streamed_cache_hit_failing_its_pin_is_cut_off() {
+    for case in CASES {
+        let server = upstream(case.upstream, big()).await;
+        let ctx = cached(case, &server).await;
+        let mut rotten = big();
+        rotten[2_000_000] ^= 0xff;
+        let stored = std::path::Path::new(&ctx.state.config.storage.path).join(case.key);
+        std::fs::write(stored, &rotten).unwrap();
+        let resp = send(&ctx.app, Method::GET, case.request, "").await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::OK,
+            "{}: headers go out first",
+            case.request
+        );
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await;
+        assert!(body.is_err(), "{}: cut off", case.request);
     }
 }
 
