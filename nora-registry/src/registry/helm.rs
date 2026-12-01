@@ -156,6 +156,10 @@ struct Sighting {
     /// Kept with no date: the digest was undated when the index stopped naming it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     undated: bool,
+    /// Written by a NORA that keeps replaced digests; a row without it is checked once
+    /// against the cached copy ([`keep_cached_rows`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    checked: bool,
     /// The rows a re-digest replaced.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     earlier: Vec<Sighting>,
@@ -168,6 +172,7 @@ impl Sighting {
             seen,
             kept,
             undated: false,
+            checked: true,
             earlier: Vec::new(),
         }
     }
@@ -574,10 +579,12 @@ async fn record_first_sight(
     Ok(seen)
 }
 
-/// A kept row about to pass the prune age, while NORA still holds a cached copy of its
-/// bytes, is kept another prune age: the index keeps naming
-/// the copy [`chart`] serves, and the copy its date (R51). Only versions with such a row
-/// ask the store. Whether any was kept.
+/// The ledger rows of NORA's cached copies (R51): a kept row about to pass the prune age,
+/// while NORA still holds a copy of its bytes, is kept another prune age, so the index
+/// keeps naming the copy [`chart`] serves and the copy its date. A row written before
+/// replaced digests were kept is checked once: a cached copy of other bytes is recorded
+/// as an earlier, undated digest of that version. Only versions with such a row ask the
+/// store. Whether `seen` changed.
 async fn keep_cached_rows(state: &AppState, repo: &str, seen: &mut FirstSeen, now: i64) -> bool {
     let cutoff = now - crate::digest_quarantine::PRUNE_TTL_SECS;
     let mut kept = false;
@@ -585,7 +592,8 @@ async fn keep_cached_rows(state: &AppState, repo: &str, seen: &mut FirstSeen, no
         // A row not kept yet is the one this refresh replaces (or the current one):
         // [`record_sightings`] keeps it with the date it had.
         let expiring = |r: &Sighting| r.seen < cutoff && r.is_kept();
-        if !std::iter::once(&*row).chain(&row.earlier).any(expiring) {
+        let legacy = !row.checked;
+        if !legacy && !std::iter::once(&*row).chain(&row.earlier).any(expiring) {
             continue;
         }
         let Some((name, version)) = key.split_once('/') else {
@@ -595,9 +603,22 @@ async fn keep_cached_rows(state: &AppState, repo: &str, seen: &mut FirstSeen, no
         // A store that does not answer keeps every expiring row for this refresh.
         let pin = match state.storage.try_pin(&chart_key(repo, name, &file)).await {
             Ok(Some(pin)) => Some(ledger_digest(&pin)),
-            Ok(None) => continue,
+            Ok(None) => {
+                row.checked = true;
+                kept |= legacy;
+                continue;
+            }
             Err(_) => None,
         };
+        if let Some(pin) = pin.as_ref().filter(|_| legacy) {
+            row.checked = true;
+            kept = true;
+            if row.of(pin).is_none() {
+                let mut copy = Sighting::new(pin.clone(), now, None);
+                copy.undated = true;
+                row.earlier.push(copy);
+            }
+        }
         let mut renew = |r: &mut Sighting| {
             if expiring(r) && pin.as_ref().is_none_or(|pin| *pin == r.digest) {
                 r.seen = now;
@@ -1453,7 +1474,10 @@ serverInfo:
             serde_json::from_str(r#"{"a/1.0.0":{"digest":"sha256:cc","seen":5}}"#).unwrap();
         assert_eq!(
             written["a/1.0.0"],
-            Sighting::new("sha256:cc".into(), 5, None)
+            Sighting {
+                checked: false,
+                ..Sighting::new("sha256:cc".into(), 5, None)
+            }
         );
         let json = serde_json::to_string(&written).unwrap();
         assert_eq!(json, r#"{"a/1.0.0":{"digest":"sha256:cc","seen":5}}"#);
@@ -2247,6 +2271,40 @@ mod integration_tests {
             let (status, body) = get_chart(&ctx, "2.0.0").await;
             assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
             assert!(body.contains("min-release-age"), "{body}");
+        }
+    }
+
+    /// R51 review: a ledger row written before replaced digests were kept is checked once
+    /// against the cached copy: other bytes NORA holds are listed with their own digest and
+    /// served.
+    #[tokio::test]
+    async fn a_ledger_row_from_before_is_checked_against_the_cached_copy() {
+        const OLD: &str = "2019-06-01T00:00:00Z";
+        let sha = |body: &[u8]| hex::encode(sha2::Sha256::digest(body));
+        for (_dir, storage) in backends() {
+            let index = dated_index(&[("1.0.0", Some(OLD), b"one, re-pushed")]);
+            let up = staged_upstream(&[index], &[]).await;
+            let ctx = dated_context(&up, storage.clone());
+            assert_eq!(listed(&index_json(&ctx).await), ["1.0.0"]);
+            let seen = chrono::Utc::now().timestamp() - 10 * 86_400;
+            let ledger = format!(
+                r#"{{"demo/1.0.0":{{"digest":"sha256:{}","seen":{seen}}}}}"#,
+                sha(b"one, re-pushed")
+            );
+            storage
+                .put(&super::first_seen_key("demo"), ledger.as_bytes())
+                .await
+                .unwrap();
+            let key = super::chart_key("demo", "demo", "demo-1.0.0.tgz");
+            storage.put(&key, b"one").await.unwrap();
+            assert_eq!(
+                listed_digests(&index_json(&ctx).await),
+                [("1.0.0".to_string(), sha(b"one"))]
+            );
+            assert_eq!(
+                get_chart(&ctx, "1.0.0").await,
+                (StatusCode::OK, "one".into())
+            );
         }
     }
 
