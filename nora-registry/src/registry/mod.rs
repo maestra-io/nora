@@ -2912,8 +2912,9 @@ impl CachedArtifact {
 
     /// The 206 (or 416) of a `Range` request; `None` (no or a malformed range): serve the 200.
     /// A buffered copy is cut from the bytes already read (C23), a streamed one is one ranged
-    /// read of the version whose pin the gates judged (#1153). It sits after the caller's
-    /// gates: a partial body cannot be rehashed, so it relies on the client's own checksum.
+    /// read of the stored copy whose pin the gates judged (#1153). It sits after the caller's
+    /// gates: a partial body cannot be rehashed, so it relies on the client's own checksum. A
+    /// range of a whole streamed copy is `None` too: its 200 is checked against the pin.
     // Not an `async fn`: the open reader is not `Sync`, so a future holding `&self` is not `Send`.
     pub(crate) fn range<'a>(
         &self,
@@ -2930,6 +2931,15 @@ impl CachedArtifact {
                 content_type,
                 extra,
             )),
+            CachedArtifact::Streamed { len, .. }
+                if headers
+                    .get(header::RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .map(|v| range::parse_byte_range(v, *len))
+                    == Some(range::ParsedRange::Satisfiable(0, len.saturating_sub(1))) =>
+            {
+                Err(None)
+            }
             CachedArtifact::Streamed { len, sha256, .. } => Ok((*len, sha256.clone())),
         };
         async move {
@@ -2976,9 +2986,21 @@ pub(crate) async fn is_proxied_copy(storage: &crate::Storage, key: &str) -> bool
     cached.is_some() && storage.pin(key).await.as_deref() == cached
 }
 
+/// Whether `key` lies in a deb or rpm repository the config declares a pull-through proxy:
+/// uploads to such a repository are refused, so it holds nothing but proxy fills (review R71).
+fn in_proxied_repo(config: &crate::config::Config, key: &str) -> bool {
+    let repo = |prefix: &str| {
+        key.strip_prefix(prefix)?
+            .split_once('/')
+            .map(|(repo, _)| repo)
+    };
+    repo("deb/").is_some_and(|r| config.deb.proxies.contains_key(r))
+        || repo("rpm/").is_some_and(|r| config.rpm.proxies.contains_key(r))
+}
+
 /// Delete a cached copy at `key` that failed its pin, so the refetch that follows
 /// can cache the upstream bytes again — the immutable write never overwrites a key
-/// (C54). Only a provable proxy copy ([`is_proxied_copy`]): anything else may be the
+/// (C54). Only a provable proxy copy ([`is_proxied_copy`], [`in_proxied_repo`]): anything else may be the
 /// only copy of a published or uploaded artifact, so it is kept (and answered with a
 /// 500) for an operator to restore. Check and delete run under the key's publish
 /// lock, which every writer that can replace the object (npm publish, PyPI upload,
@@ -2988,7 +3010,7 @@ async fn drop_proxied_copy(state: &AppState, registry: &str, key: &str) -> bool 
     let storage = &state.storage;
     let lock = state.publish_lock(key);
     let _guard = lock.lock().await;
-    if !is_proxied_copy(storage, key).await {
+    if !is_proxied_copy(storage, key).await && !in_proxied_repo(&state.config, key) {
         tracing::error!(
             registry,
             key,

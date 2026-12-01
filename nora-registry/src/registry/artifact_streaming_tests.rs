@@ -14,9 +14,10 @@ use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 /// Over the 1 MiB spool threshold the tests set. Opens as gzip: a terraform
-/// module source must look like an archive.
+/// module source must look like an archive. No two neighbouring bytes are equal, so a range
+/// served from the wrong offset shows.
 fn big() -> Vec<u8> {
-    let mut body = vec![7u8; 3 * 1024 * 1024];
+    let mut body: Vec<u8> = (0..3 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
     body[..2].copy_from_slice(&[0x1f, 0x8b]);
     body
 }
@@ -71,7 +72,7 @@ const CASES: &[Case] = &[
             c.gems.proxy = Some(uri);
         },
         seed: None,
-        ranged: false,
+        ranged: true,
     },
     Case {
         upstream: "/download/acme-big-1.0.0.tar.gz",
@@ -318,14 +319,6 @@ async fn cache_hits_over_the_threshold_are_streamed_and_still_quarantined() {
             "{} hit",
             case.request
         );
-        let asked = server.received_requests().await.unwrap();
-        let fetches = asked.iter().filter(|r| r.url.path() == case.upstream);
-        assert_eq!(
-            fetches.count(),
-            1,
-            "{}: the hit did not refetch",
-            case.request
-        );
 
         let enforce = context(
             case,
@@ -340,6 +333,10 @@ async fn cache_hits_over_the_threshold_are_streamed_and_still_quarantined() {
             "{} held",
             case.request
         );
+        // Both answers came from the cache: the held one too was a hit, not a refetch.
+        let asked = server.received_requests().await.unwrap();
+        let fetches = asked.iter().filter(|r| r.url.path() == case.upstream);
+        assert_eq!(fetches.count(), 1, "{}: no refetch", case.request);
     }
 }
 
@@ -377,7 +374,9 @@ async fn a_range_on_a_streamed_cache_hit_is_served() {
 }
 
 /// Review R71: a streamed cache hit whose stored bytes no longer match the pin is cut off before
-/// its end, never served whole.
+/// its end, never served whole. A deb or rpm copy (a pull-through repository holds nothing
+/// else) is dropped, so the next request fetches it again; any other copy is kept for an
+/// operator to restore.
 #[tokio::test]
 async fn a_streamed_cache_hit_failing_its_pin_is_cut_off() {
     for case in CASES {
@@ -387,6 +386,7 @@ async fn a_streamed_cache_hit_failing_its_pin_is_cut_off() {
         rotten[2_000_000] ^= 0xff;
         let stored = std::path::Path::new(&ctx.state.config.storage.path).join(case.key);
         std::fs::write(stored, &rotten).unwrap();
+        let holders = ctx.state.storage.holders();
         let resp = send(&ctx.app, Method::GET, case.request, "").await;
         assert_eq!(
             resp.status(),
@@ -396,7 +396,37 @@ async fn a_streamed_cache_hit_failing_its_pin_is_cut_off() {
         );
         let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await;
         assert!(body.is_err(), "{}: cut off", case.request);
+        crate::test_helpers::background_writes_done(&ctx.state.storage, holders).await;
+        let pull_through = case.key.starts_with("deb/") || case.key.starts_with("rpm/");
+        let kept = ctx.state.storage.stat(case.key).await.is_some();
+        assert_eq!(kept, !pull_through, "{}: dropped or kept", case.request);
     }
+}
+
+/// Review R71: a `Range` of the whole of a streamed hit is answered with the 200 checked
+/// against the pin, so a copy failing it is cut off there too.
+#[tokio::test]
+async fn a_whole_range_of_a_streamed_hit_is_checked_against_the_pin() {
+    let case = &CASES[0];
+    let server = upstream(case.upstream, big()).await;
+    let ctx = cached(case, &server).await;
+    let whole = || vec![("range", "bytes=0-")];
+    let resp =
+        crate::test_helpers::send_with_headers(&ctx.app, Method::GET, case.request, whole(), "")
+            .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(body_bytes(resp).await[..] == big()[..]);
+
+    let mut rotten = big();
+    rotten[2_000_000] ^= 0xff;
+    let stored = std::path::Path::new(&ctx.state.config.storage.path).join(case.key);
+    std::fs::write(stored, &rotten).unwrap();
+    let resp =
+        crate::test_helpers::send_with_headers(&ctx.app, Method::GET, case.request, whole(), "")
+            .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await;
+    assert!(body.is_err(), "cut off");
 }
 
 /// Cold misses of one crate under two spellings do not share a flight: the upstream answers

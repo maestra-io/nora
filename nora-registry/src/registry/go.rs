@@ -655,8 +655,11 @@ async fn handle(
                 .log(AuditEntry::new("proxy_fetch", "proxy", "", "go", ""));
 
             // Background cache: immutable = put_if_absent, mutable = always overwrite. Only the
-            // request whose fetch ran caches; coalesced followers share its body.
-            if fetched {
+            // request whose fetch ran caches; coalesced followers share its body. A .zip hit
+            // streams; the metadata is read whole, so only within the buffer cap (its lossy
+            // UTF-8 text can outgrow the bytes the cap held).
+            let cap = state.config.server.proxy_max_buffered();
+            if fetched && (is_zip || cap.is_none_or(|cap| data.len() <= cap)) {
                 let (state, key, body) = (state.clone(), storage_key.clone(), data.clone());
                 tokio::spawn(async move {
                     match body.cache(&state, &key, is_immutable).await {
