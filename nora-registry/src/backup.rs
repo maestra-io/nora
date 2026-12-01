@@ -56,7 +56,7 @@ const RESTORE_MARKER: &str = ".nora-tokens/restore_in_progress";
 
 /// What [`RESTORE_MARKER`] holds: the archive being restored and how many of its token
 /// records, in archive order, are done. A rerun resumes only an archive with the same token
-/// records in the same order, and leaves out a record among those done that the store no
+/// records and revocation marks in the same order, and leaves out a record among those done that the store no
 /// longer has: it was revoked since, perhaps by a release that writes no revocation mark
 /// (review R46); it gets a mark. A marker without it (an older release's, or of another
 /// archive) is not resumed: the store's records decide. The count follows each record's
@@ -64,7 +64,7 @@ const RESTORE_MARKER: &str = ".nora-tokens/restore_in_progress";
 /// without a mark that lands in that one write's window is not seen.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 struct RestoreProgress {
-    /// SHA-256 of the archive's token record keys, in its order ([`ArchiveTokens`]).
+    /// SHA-256 of the archive's token record and mark keys, in its order ([`ArchiveTokens`]).
     archive: String,
     done: usize,
 }
@@ -72,7 +72,7 @@ struct RestoreProgress {
 /// The token state of an archive, read before anything is restored.
 #[derive(Default)]
 struct ArchiveTokens {
-    /// Hashes the record keys in archive order: the identity of [`RestoreProgress`].
+    /// Hashes the record and mark keys in archive order: the identity of [`RestoreProgress`].
     state: sha2::Sha256,
     records: std::collections::HashSet<String>,
     /// The revocation marks the archive holds.
@@ -91,9 +91,10 @@ impl ArchiveTokens {
             None => Some(path.to_string()).filter(|p| tokens::is_record_key(p)),
         };
         if let Some(record) = record {
-            self.state.update(format!("{record}\n"));
+            self.state.update(format!("r {record}\n"));
             self.records.insert(record);
         } else if tokens::is_revocation_mark(path) {
+            self.state.update(format!("m {path}\n"));
             self.marks.push(path.to_string());
         }
     }
@@ -1795,6 +1796,40 @@ mod tests {
             .verify_token(&raw)
             .await
             .expect("a token restored on purpose does not verify");
+    }
+
+    /// A restore marker names the archive's revocation marks too: a rerun with an archive of the
+    /// same records but another mark does not resume, so the store's records decide and the
+    /// record the cut-short run wrote stays.
+    #[tokio::test]
+    async fn a_marker_of_an_archive_with_other_marks_is_not_resumed() {
+        use crate::tokens::{Role, TokenStore};
+        let dir = tempfile::tempdir().unwrap();
+        let src = Storage::new_local(dir.path().join("src").to_str().unwrap());
+        let minted = TokenStore::new(src.clone());
+        for user in ["a", "b"] {
+            minted
+                .create_token(user, 30, None, Role::Read)
+                .await
+                .unwrap();
+        }
+        let plain = dir.path().join("plain.tar.gz");
+        create_backup(&src, &plain).await.unwrap();
+        let storage = Storage::new_local(dir.path().join("data").to_str().unwrap());
+        let order = cut_short(&storage, &plain, 1).await;
+        src.put(&tokens::revoked_key(&order[0]).unwrap(), b"")
+            .await
+            .unwrap();
+        let marked = dir.path().join("marked.tar.gz");
+        create_backup(&src, &marked).await.unwrap();
+
+        let stats = restore_backup(&storage, &marked, false).await.unwrap();
+        assert!(
+            storage.stat(&order[0]).await.is_some(),
+            "a live record went"
+        );
+        assert_eq!(stats.tokens_skipped, 1);
+        assert!(storage.stat(RESTORE_MARKER).await.is_none());
     }
 
     /// A plain restore drops a record whose mark it listed only while the mark is still there:
