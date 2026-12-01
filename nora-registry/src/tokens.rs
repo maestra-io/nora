@@ -38,9 +38,14 @@ const LAST_USED_KEY: &str = ".nora-tokens/last_used.json";
 const IMPORTED_KEY: &str = ".nora-tokens/legacy_imported.json";
 /// `<REVOKED_PREFIX><16hex>`: an empty object a revoke writes before it deletes the record.
 /// `nora restore` writes no record that has one (backup.rs), so a revoked token stays revoked
-/// whatever the store held before. `--include-tokens` ignores them, and removes the mark of
-/// each record it writes back, so the next plain restore keeps that token (review R45).
+/// whatever the store held before. `--include-tokens` removes the mark of each record it
+/// writes back, before the write, so the next plain restore keeps that token (review R45).
 const REVOKED_PREFIX: &str = ".nora-tokens/revoked/";
+
+/// Whether `key` is a token's revocation mark.
+pub fn is_revocation_mark(key: &str) -> bool {
+    key.starts_with(REVOKED_PREFIX)
+}
 
 /// The revocation mark of the token whose record is `key`, if `key` is a record key.
 pub fn revoked_key(key: &str) -> Option<String> {
