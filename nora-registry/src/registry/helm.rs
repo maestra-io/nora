@@ -292,8 +292,15 @@ fn record_sightings(
         if before
             .get(&key)
             .is_some_and(|(_, v)| listed_digest(v) == digest)
-            || seen.get(&key).is_some_and(|row| row.of(&digest).is_some())
         {
+            continue;
+        }
+        if let Some(row) = seen.get_mut(&key).and_then(|row| row.of_mut(&digest)) {
+            // Back with its date: its retention starts over, so its next departure keeps it.
+            if row.is_kept() {
+                row.seen = now;
+                changed = true;
+            }
             continue;
         }
         let mut row = Sighting::new(digest, now, None);
@@ -555,7 +562,7 @@ async fn record_first_sight(
         return Ok(seen);
     };
     let now = chrono::Utc::now().timestamp();
-    let held = keep_cached_rows(state, repo, &mut seen, refreshed, now).await;
+    let held = keep_cached_rows(state, repo, &mut seen, now).await;
     if record_sightings(&mut seen, &previous, refreshed, now) || held {
         let bytes = serde_json::to_vec(&seen).map_err(|e| e.to_string())?;
         state
@@ -567,23 +574,17 @@ async fn record_first_sight(
     Ok(seen)
 }
 
-/// A kept row about to pass the prune age for other bytes than `refreshed` names, while
-/// NORA still holds a cached copy of them, is kept another prune age: the index keeps naming
+/// A kept row about to pass the prune age, while NORA still holds a cached copy of its
+/// bytes, is kept another prune age: the index keeps naming
 /// the copy [`chart`] serves, and the copy its date (R51). Only versions with such a row
 /// ask the store. Whether any was kept.
-async fn keep_cached_rows(
-    state: &AppState,
-    repo: &str,
-    seen: &mut FirstSeen,
-    refreshed: &IndexFile,
-    now: i64,
-) -> bool {
+async fn keep_cached_rows(state: &AppState, repo: &str, seen: &mut FirstSeen, now: i64) -> bool {
     let cutoff = now - crate::digest_quarantine::PRUNE_TTL_SECS;
-    let named = listed(refreshed);
     let mut kept = false;
     for (key, row) in seen.iter_mut() {
-        let other = named.get(key).map(|(_, v)| listed_digest(v));
-        let expiring = |r: &Sighting| r.seen < cutoff && Some(&r.digest) != other.as_ref();
+        // A row not kept yet is the one this refresh replaces (or the current one):
+        // [`record_sightings`] keeps it with the date it had.
+        let expiring = |r: &Sighting| r.seen < cutoff && r.is_kept();
         if !std::iter::once(&*row).chain(&row.earlier).any(expiring) {
             continue;
         }
@@ -591,18 +592,20 @@ async fn keep_cached_rows(
             continue;
         };
         let file = chart_file(name, version);
-        let Some(pin) = state.storage.pin(&chart_key(repo, name, &file)).await else {
-            continue;
+        // A store that does not answer keeps every expiring row for this refresh.
+        let pin = match state.storage.try_pin(&chart_key(repo, name, &file)).await {
+            Ok(Some(pin)) => Some(ledger_digest(&pin)),
+            Ok(None) => continue,
+            Err(_) => None,
         };
-        // A row not kept yet is the one this refresh replaces: [`record_sightings`] keeps it
-        // with the date it had.
-        if let Some(r) = row
-            .of_mut(&ledger_digest(&pin))
-            .filter(|r| r.is_kept() && expiring(r))
-        {
-            r.seen = now;
-            kept = true;
-        }
+        let mut renew = |r: &mut Sighting| {
+            if expiring(r) && pin.as_ref().is_none_or(|pin| *pin == r.digest) {
+                r.seen = now;
+                kept = true;
+            }
+        };
+        renew(row);
+        row.earlier.iter_mut().for_each(&mut renew);
     }
     kept
 }
@@ -1398,6 +1401,9 @@ serverInfo:
         assert!(record_sightings(&mut seen, &redigested, &back, now + 60));
         assert_eq!(date(&seen, &back, 0), old);
         assert_eq!(date(&seen, &back, 1), old);
+        // Their retention starts over, so a later departure keeps them again.
+        assert_eq!(seen["a/1.0.0"].of("sha256:aa").unwrap().seen, now + 60);
+        assert_eq!(seen["a/2.0.0"].seen, now + 60);
         assert!(!record_sightings(&mut seen, &back, &back, now + 90));
         // A recorded digest re-digested keeps the date it had (its first sight).
         let again = index(&[("1.0.0", OLD, "dd")]);
