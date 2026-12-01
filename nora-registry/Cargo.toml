@@ -107,6 +107,8 @@ tempfile = "3"
 wiremock = "0.6"
 criterion = { version = "0.8", features = ["html_reports"] }
 http-body-util = "0.1"
+# An HTTP/2 client for the server's connection tests (hyper is already a dependency).
+hyper = { version = "1", features = ["client", "http2"] }
 insta = { version = "1", features = ["json"] }
 # Reads `impl Storage` for the list test of the UI storage boundary, and every `cfg` of the
 # sources for the test that no shipped build compiles fault-injection (already in the lock).

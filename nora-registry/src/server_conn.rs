@@ -19,8 +19,10 @@
 //! limits as an HTTP/1 client by [`Streams`]: its first stream must open within
 //! `header_read_timeout` from the accept, and with no stream open the connection is idle and
 //! closed after `keep_alive_timeout`. A response body that ended still has its data in h2's
-//! buffer when the peer's flow-control window does not admit it; the idle close then waits
-//! `body_idle_timeout` at most for that data to go out, and drops the connection.
+//! buffer when the peer's flow-control window does not admit it; the idle close then keeps
+//! the connection while that data goes out, and drops it once no DATA byte has left it for
+//! `body_idle_timeout` with no stream open ([`DataFrames`]; keep-alive pings and other
+//! control frames do not count, review R44).
 //!
 //! Past the head, a connection is closed once the client has moved nothing for
 //! `body_idle_timeout`: while a handler waits for request body bytes that do not come, or a
@@ -99,6 +101,7 @@ pub(crate) async fn serve_connection<S>(
         replayed: 0,
         clock: Arc::clone(&clock),
         writing: ClientWait::new(&streams, accepted),
+        frames: is_h2.then(DataFrames::default),
     });
     let open = Arc::clone(&streams);
     let service = hyper::service::service_fn(move |mut request: hyper::Request<Incoming>| {
@@ -131,13 +134,14 @@ pub(crate) async fn serve_connection<S>(
             .keep_alive_interval(limits.keep_alive_timeout)
             .keep_alive_timeout(limits.header_read_timeout);
         let idle = Arc::clone(&streams).idle(accepted, limits);
-        let stalled = streams.stalled(accepted, limits.body_idle_timeout);
+        let stalled = Arc::clone(&streams).stalled(accepted, limits.body_idle_timeout);
+        let unflushed = streams.unflushed(accepted, limits.body_idle_timeout);
         drive(
             builder.serve_connection(io, service),
             stop,
             idle,
             stalled,
-            limits.body_idle_timeout,
+            unflushed,
             remote,
         )
         .await;
@@ -155,7 +159,7 @@ pub(crate) async fn serve_connection<S>(
             stop,
             idle,
             stalled,
-            limits.body_idle_timeout,
+            std::future::pending(),
             remote,
         )
         .await;
@@ -164,23 +168,25 @@ pub(crate) async fn serve_connection<S>(
 
 /// Run `connection` to its end, shutting it down gracefully once `stop` turns true or the
 /// connection has been `idle` too long. Once it has `stalled` on its client it is dropped at
-/// once: a graceful shutdown would wait for the very request that stalled. An idle one
-/// that still has not closed `body_idle` (non-zero) after its shutdown began is waiting on
-/// its client to take data of a stream that ended, and is dropped too.
+/// once: a graceful shutdown would wait for the very request that stalled. An idle one whose
+/// shutdown is still waiting on its client to take data of a stream that ended is dropped
+/// once that data has stopped moving (`unflushed`), or on a stall of a stream it took since.
 async fn drive<C>(
     connection: C,
     mut stop: tokio::sync::watch::Receiver<bool>,
     idle: impl Future<Output = ()>,
     stalled: impl Future<Output = ()>,
-    body_idle: Duration,
+    unflushed: impl Future<Output = ()>,
     remote: SocketAddr,
 ) where
     C: hyper_util::server::graceful::GracefulConnection,
     C::Error: std::fmt::Display,
 {
     tokio::pin!(connection);
+    tokio::pin!(stalled);
     // CANCEL-SAFETY: the connection future stays pinned here and is polled to its end in
-    // every arm; `stopped` and `idle` hold nothing the connection needs.
+    // every arm; `stopped`, `idle`, `stalled` and `unflushed` hold nothing the connection
+    // needs, and on a stall or an unflushed close the connection is dropped.
     let served = tokio::select! {
         served = connection.as_mut() => served,
         () = stopped(&mut stop) => {
@@ -189,17 +195,13 @@ async fn drive<C>(
         }
         () = idle => {
             connection.as_mut().graceful_shutdown();
-            if body_idle.is_zero() {
-                connection.await
-            } else {
-                // CANCEL-SAFETY: on timeout the connection is dropped, as on a stall.
-                match tokio::time::timeout(body_idle, connection.as_mut()).await {
-                    Ok(served) => served,
-                    Err(_) => return closed_stalled(remote),
-                }
+            tokio::select! {
+                served = connection.as_mut() => served,
+                () = unflushed => return closed_stalled(remote),
+                () = stalled.as_mut() => return closed_stalled(remote),
             }
         }
-        () = stalled => return closed_stalled(remote),
+        () = stalled.as_mut() => return closed_stalled(remote),
     };
     if let Err(e) = served {
         tracing::debug!(error = %e, peer = %remote, "connection ended with an error");
@@ -229,6 +231,8 @@ struct Streams {
     client_waits: AtomicU64,
     /// Milliseconds from the accept to when the last wait on the client began.
     wait_began_ms: AtomicU64,
+    /// Milliseconds from the accept to the last DATA byte the socket took (HTTP/2).
+    last_data_ms: AtomicU64,
     /// Woken when a stream opens or ends, and when a first stream starts waiting on the client.
     changed: tokio::sync::Notify,
 }
@@ -240,6 +244,7 @@ impl Default for Streams {
             last_end_ms: AtomicU64::new(u64::MAX),
             client_waits: AtomicU64::new(0),
             wait_began_ms: AtomicU64::new(0),
+            last_data_ms: AtomicU64::new(0),
             changed: tokio::sync::Notify::new(),
         }
     }
@@ -261,6 +266,43 @@ impl Streams {
             }
             let deadline =
                 idle_deadline(accepted, self.last_end_ms.load(Ordering::Acquire), limits);
+            if tokio::time::Instant::now() >= deadline {
+                return;
+            }
+            // CANCEL-SAFETY: both arms only wake the loop, which reads the state again.
+            tokio::select! {
+                () = tokio::time::sleep_until(deadline) => {}
+                () = changed => {}
+            }
+        }
+    }
+
+    /// Resolves once no stream is open and no DATA byte has left the connection for `limit`
+    /// since this was first polled (its idle close began), the end of the last stream, or the
+    /// last DATA byte; never with a zero `limit`. A stream that opens holds it: its own waits
+    /// on the client are [`Self::stalled`]'s.
+    async fn unflushed(self: Arc<Self>, accepted: tokio::time::Instant, limit: Duration) {
+        if limit.is_zero() {
+            return std::future::pending().await;
+        }
+        let began = millis_since(accepted);
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            // Registered before the state is read, so a change after the read wakes it.
+            changed.as_mut().enable();
+            if self.open.load(Ordering::Acquire) > 0 {
+                changed.await;
+                continue;
+            }
+            let last_end = match self.last_end_ms.load(Ordering::Acquire) {
+                u64::MAX => 0,
+                ms => ms,
+            };
+            let moved = began
+                .max(last_end)
+                .max(self.last_data_ms.load(Ordering::Acquire));
+            let deadline = accepted + Duration::from_millis(moved) + limit;
             if tokio::time::Instant::now() >= deadline {
                 return;
             }
@@ -326,7 +368,7 @@ impl ClientWait {
             return;
         }
         self.waiting = true;
-        let ms = u64::try_from(self.accepted.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let ms = millis_since(self.accepted);
         // Stored before the count, so a reader that sees the count sees this start.
         self.streams.wait_began_ms.store(ms, Ordering::Release);
         if self.streams.client_waits.fetch_add(1, Ordering::AcqRel) == 0 {
@@ -377,6 +419,11 @@ impl hyper::body::Body for FromClient {
     fn size_hint(&self) -> hyper::body::SizeHint {
         self.body.size_hint()
     }
+}
+
+/// Milliseconds since `accepted`, saturating.
+fn millis_since(accepted: tokio::time::Instant) -> u64 {
+    u64::try_from(accepted.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 /// When a connection with no stream open is idle too long: `header_read_timeout` from the
@@ -519,6 +566,8 @@ struct CountingIo<S> {
     replayed: usize,
     clock: Arc<HeadClock>,
     writing: ClientWait,
+    /// HTTP/2 only: the frames written, so DATA that leaves is seen as progress.
+    frames: Option<DataFrames>,
 }
 
 impl<S> CountingIo<S> {
@@ -530,6 +579,69 @@ impl<S> CountingIo<S> {
             self.writing.end();
         }
         polled
+    }
+
+    /// `bufs` were written, their first `written` bytes taken by the socket.
+    fn took<'a>(&mut self, bufs: impl IntoIterator<Item = &'a [u8]>, written: usize) {
+        let Some(frames) = &mut self.frames else {
+            return;
+        };
+        let mut left = written;
+        let mut data = 0;
+        for buf in bufs {
+            let take = left.min(buf.len());
+            data += frames.feed(&buf[..take]);
+            left -= take;
+        }
+        if data > 0 {
+            // DATA leaving is the client moving: a response frame that h2 still sends as the
+            // window opens is not a stall, however long hyper takes to poll the body again.
+            let streams = &self.writing.streams;
+            let ms = millis_since(self.writing.accepted);
+            streams.last_data_ms.store(ms, Ordering::Release);
+            streams.wait_began_ms.store(ms, Ordering::Release);
+        }
+    }
+}
+
+/// The HTTP/2 frames a server writes (RFC 9113 §4.1: a 9-byte header, its first 3 bytes the
+/// payload length, its 4th the type), read across writes to count DATA payload bytes.
+#[derive(Default)]
+struct DataFrames {
+    header: [u8; 9],
+    /// Header bytes read so far of the next frame.
+    have: usize,
+    /// Payload bytes left of the current frame.
+    left: u32,
+    is_data: bool,
+}
+
+impl DataFrames {
+    /// The DATA payload bytes in `bytes`, the next ones written.
+    fn feed(&mut self, mut bytes: &[u8]) -> u64 {
+        let mut data = 0u64;
+        while !bytes.is_empty() {
+            if self.left == 0 {
+                let take = (9 - self.have).min(bytes.len());
+                self.header[self.have..self.have + take].copy_from_slice(&bytes[..take]);
+                self.have += take;
+                bytes = &bytes[take..];
+                if self.have == 9 {
+                    self.have = 0;
+                    let [a, b, c, kind, ..] = self.header;
+                    self.left = u32::from_be_bytes([0, a, b, c]);
+                    self.is_data = kind == 0;
+                }
+            } else {
+                let take = bytes.len().min(self.left as usize);
+                if self.is_data {
+                    data += take as u64;
+                }
+                self.left -= take as u32;
+                bytes = &bytes[take..];
+            }
+        }
+        data
     }
 }
 
@@ -564,6 +676,9 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for CountingIo<S> {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let polled = Pin::new(&mut self.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = polled {
+            self.took([buf], n);
+        }
         self.wrote(polled)
     }
 
@@ -573,6 +688,9 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for CountingIo<S> {
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
         let polled = Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
+        if let Poll::Ready(Ok(n)) = polled {
+            self.took(bufs.iter().map(|b| &**b), n);
+        }
         self.wrote(polled)
     }
 
@@ -802,6 +920,18 @@ mod tests {
                 get(|| async { axum::body::Bytes::from(vec![b'x'; 64 * 1024 * 1024]) }),
             )
             .route(
+                "/chunks",
+                get(|| async {
+                    axum::body::Body::from_stream(futures::stream::iter(0..4u32).map(|_| {
+                        Ok::<_, io::Error>(axum::body::Bytes::from(vec![b'x'; 64 * 1024]))
+                    }))
+                }),
+            )
+            .route(
+                "/mid",
+                get(|| async { axum::body::Bytes::from(vec![b'x'; 2 * 1024 * 1024]) }),
+            )
+            .route(
                 "/slow",
                 get(|| async {
                     tokio::time::sleep(Duration::from_secs(30)).await;
@@ -950,6 +1080,133 @@ mod tests {
         let mut buf = vec![0u8; 4096];
         let read = client.read(&mut buf).await.unwrap();
         String::from_utf8_lossy(&buf[..read]).into_owned()
+    }
+
+    /// Review R44: an HTTP/2 idle close keeps the connection while DATA of a stream that
+    /// ended still leaves it, or a stream is open (one that crossed the shutdown's GOAWAY,
+    /// however long its handler takes), and drops it once neither holds for the window;
+    /// with a zero window, never.
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_close_waits_while_data_moves_or_a_stream_is_open() {
+        let streams = Arc::new(Streams::default());
+        let accepted = tokio::time::Instant::now();
+        let window = Duration::from_secs(10);
+        let unflushed = tokio::spawn(Arc::clone(&streams).unflushed(accepted, window));
+        for _ in 0..10 {
+            tokio::time::sleep(Duration::from_secs(9)).await;
+            let ms = millis_since(accepted);
+            streams.last_data_ms.store(ms, Ordering::Release);
+        }
+        assert!(!unflushed.is_finished(), "closed while data moved");
+        let stream = StreamOpen::new(&streams, accepted);
+        tokio::time::sleep(Duration::from_secs(300)).await;
+        assert!(!unflushed.is_finished(), "closed with a stream open");
+        drop(stream);
+        tokio::time::sleep(Duration::from_secs(9)).await;
+        assert!(!unflushed.is_finished(), "closed before the window");
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(unflushed.is_finished(), "kept with nothing moving");
+
+        let off = tokio::spawn(Arc::clone(&streams).unflushed(accepted, Duration::ZERO));
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+        assert!(!off.is_finished(), "a zero window closes nothing");
+    }
+
+    /// Only DATA payload counts, across frames split over writes in any way.
+    #[test]
+    fn only_data_payload_counts_as_progress() {
+        let mut wire = Vec::new();
+        // PING (type 6, 8 bytes), DATA (type 0, 5 bytes), WINDOW_UPDATE (type 8, 4 bytes),
+        // an empty DATA frame, DATA of 3 bytes.
+        for (kind, payload) in [(6u8, 8usize), (0, 5), (8, 4), (0, 0), (0, 3)] {
+            let len = u32::try_from(payload).unwrap().to_be_bytes();
+            wire.extend_from_slice(&[len[1], len[2], len[3], kind, 0, 0, 0, 0, 1]);
+            wire.extend(std::iter::repeat_n(b'x', payload));
+        }
+        for split in 1..wire.len() {
+            let mut frames = DataFrames::default();
+            let counted: u64 = wire.chunks(split).map(|c| frames.feed(c)).sum();
+            assert_eq!(counted, 8, "split {split}");
+        }
+    }
+
+    /// Review R44: an HTTP/2 client that reads a single-frame response slowly, but within
+    /// each body idle window, gets it whole although the connection's idle close begins
+    /// while the data is still in h2's buffer; one that answers pings but never takes the
+    /// data is closed a body idle window after the idle close began.
+    #[tokio::test(start_paused = true)]
+    async fn an_h2_idle_close_keeps_a_slow_reader_and_drops_one_that_reads_nothing() {
+        use http_body_util::BodyExt;
+        async fn get(client: tokio::io::DuplexStream) -> hyper::Response<Incoming> {
+            let (mut send, conn) =
+                hyper::client::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+                    .initial_stream_window_size(64 * 1024)
+                    .initial_connection_window_size(64 * 1024)
+                    .handshake(TokioIo::new(client))
+                    .await
+                    .unwrap();
+            tokio::spawn(conn);
+            let request = hyper::Request::get("http://x/mid")
+                .body(http_body_util::Empty::<axum::body::Bytes>::new())
+                .unwrap();
+            send.send_request(request).await.unwrap()
+        }
+
+        let (client, task) = serve_stall_app(Duration::from_secs(10));
+        let mut body = get(client).await.into_body();
+        let started = tokio::time::Instant::now();
+        let mut got = 0;
+        while let Some(frame) = body.frame().await {
+            let frame = frame.expect("the response was cut");
+            got += frame.data_ref().map_or(0, |d| d.len());
+            tokio::time::sleep(Duration::from_secs(4)).await;
+        }
+        assert_eq!(got, 2 * 1024 * 1024);
+        assert!(
+            started.elapsed() > Duration::from_secs(130),
+            "read within the old cap: {:?}",
+            started.elapsed()
+        );
+        drop(task);
+
+        let (client, task) = serve_stall_app(Duration::from_secs(10));
+        let response = get(client).await;
+        tokio::time::sleep(Duration::from_secs(125)).await;
+        assert!(!task.is_finished(), "closed before the window");
+        tokio::time::sleep(Duration::from_secs(15)).await;
+        assert!(
+            task.is_finished(),
+            "a client that took no data held its connection"
+        );
+        drop(response);
+    }
+
+    /// Review R44: a streamed response frame larger than the client's window waits on hyper
+    /// while h2 sends it as the window opens; an HTTP/2 client that keeps reading it within
+    /// each body idle window gets the whole body.
+    #[tokio::test(start_paused = true)]
+    async fn an_h2_response_frame_sent_as_the_window_opens_is_not_a_stall() {
+        use http_body_util::BodyExt;
+        let (client, _task) = serve_stall_app(Duration::from_secs(10));
+        let (mut send, conn) =
+            hyper::client::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+                .initial_stream_window_size(16 * 1024)
+                .initial_connection_window_size(16 * 1024)
+                .handshake(TokioIo::new(client))
+                .await
+                .unwrap();
+        tokio::spawn(conn);
+        let request = hyper::Request::get("http://x/chunks")
+            .body(http_body_util::Empty::<axum::body::Bytes>::new())
+            .unwrap();
+        let mut body = send.send_request(request).await.unwrap().into_body();
+        let mut got = 0;
+        while let Some(frame) = body.frame().await {
+            let frame = frame.expect("the response was cut");
+            got += frame.data_ref().map_or(0, |d| d.len());
+            tokio::time::sleep(Duration::from_secs(4)).await;
+        }
+        assert_eq!(got, 4 * 64 * 1024);
     }
 
     /// Before its first stream a connection is kept the header timeout from the accept.

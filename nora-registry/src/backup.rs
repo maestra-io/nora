@@ -51,8 +51,81 @@ const LOCAL_PREFIX: &str = ".nora-local/";
 const LOCAL_TOKENS: &str = "tokens/";
 /// Present while a restore writes token records into a store that had none, so a rerun
 /// after a failure writes the rest instead of treating the store as the authority. Any
-/// finished restore drops it.
+/// finished restore drops it. Holds a [`RestoreProgress`].
 const RESTORE_MARKER: &str = ".nora-tokens/restore_in_progress";
+
+/// What [`RESTORE_MARKER`] holds: the archive being restored and how many of its token
+/// records, in archive order, are done. A rerun resumes only an archive with the same token
+/// records and revocation marks in the same order, and leaves out a record among those done
+/// that the store no longer has: it was revoked since, perhaps by a release that writes no
+/// revocation mark (review R46). A marker without it (an older release's, or of another
+/// archive) is not resumed: the store's records decide. The count follows each record's
+/// write, so a run stopped between the two writes the record again on the rerun: a revoke
+/// without a mark that lands in that one write's window is not seen.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+struct RestoreProgress {
+    /// SHA-256 of the archive's token state, in its order ([`ArchiveTokens`]).
+    archive: String,
+    done: usize,
+}
+
+/// The token state of an archive, read before anything is restored.
+#[derive(Default)]
+struct ArchiveTokens {
+    /// Hashes the record keys and the revocation marks in archive order: the identity of
+    /// [`RestoreProgress`].
+    state: sha2::Sha256,
+    records: std::collections::HashSet<String>,
+    /// The revocation marks the archive holds, lifted or not: only what a body means is kept,
+    /// so an archive of large mark bodies costs no memory here.
+    marks: Vec<(String, bool)>,
+}
+
+impl ArchiveTokens {
+    /// One entry of the archive; `data` is read for revocation marks only.
+    fn entry(&mut self, path: &str, data: &[u8]) {
+        use sha2::Digest;
+        let legacy = path
+            .strip_prefix(LOCAL_PREFIX)
+            .and_then(|name| name.strip_prefix(LOCAL_TOKENS));
+        let record = match legacy {
+            Some(name) => Some(format!("{}{name}", tokens::STORAGE_PREFIX)),
+            None => Some(path.to_string()).filter(|p| tokens::is_record_key(p)),
+        };
+        if let Some(record) = record {
+            self.state.update(format!("r {record}\n"));
+            self.records.insert(record);
+        } else if tokens::is_revocation_mark(path) {
+            let lifted = data == tokens::LIFTED;
+            self.state.update(format!("m {path} {lifted}\n"));
+            self.marks.push((path.to_string(), lifted));
+        }
+    }
+
+    fn identity(&self) -> String {
+        use sha2::Digest;
+        hex::encode(self.state.clone().finalize())
+    }
+
+    /// The marks a restore that writes token records puts before any of them: of a token whose
+    /// record the archive lacks, as they are, and, unless `include_tokens` brings the record
+    /// back on purpose, a revoked one of a record it has (taken between a revoke's mark and
+    /// its delete). A lifted mark of a record it has is no mark once the record is in.
+    /// Each with the body it is written with: [`tokens::LIFTED`] or an empty (revoked) one.
+    fn marks_first(&self, include_tokens: bool) -> impl Iterator<Item = (&str, &'static [u8])> {
+        self.marks
+            .iter()
+            .filter(move |(mark, lifted)| {
+                let has_record =
+                    tokens::marked_record(mark).is_some_and(|r| self.records.contains(&r));
+                !has_record || (!include_tokens && !lifted)
+            })
+            .map(|(mark, lifted)| {
+                let body: &'static [u8] = if *lifted { tokens::LIFTED } else { b"" };
+                (mark.as_str(), body)
+            })
+    }
+}
 
 /// Statistics returned after backup
 #[derive(Debug)]
@@ -69,7 +142,8 @@ pub struct RestoreStats {
     pub total_bytes: u64,
     pub local_files: usize,
     /// Token records the archive has and the store lacks, left out because the store
-    /// holds live token state: a revoked token is one of them.
+    /// holds live token state or the restore found the token revoked: a revoked token is one
+    /// of them. A revoke after the restore wrote a record takes it, uncounted.
     pub tokens_skipped: usize,
 }
 
@@ -298,7 +372,8 @@ async fn drop_revoked_records(
     let all: std::collections::HashSet<String> = listed.iter().cloned().collect();
     let mut kept = Vec::with_capacity(listed.len());
     for key in listed {
-        if !tokens::revoked_key(&key).is_some_and(|mark| all.contains(&mark)) {
+        let marked = tokens::revoked_key(&key).is_some_and(|mark| all.contains(&mark));
+        if !marked || !tokens::marked_revoked(storage, &key).await? {
             kept.push(key);
             continue;
         }
@@ -310,15 +385,53 @@ async fn drop_revoked_records(
     Ok(kept)
 }
 
-/// Write [`RESTORE_MARKER`] once, before the first token record a restore writes.
-async fn mark_token_restore(storage: &Storage, unmarked: &mut bool) -> Result<(), String> {
+/// Write [`RESTORE_MARKER`] with `progress`: before the first token key a restore writes
+/// (`unmarked`), and after each record.
+async fn mark_token_restore(
+    storage: &Storage,
+    unmarked: &mut bool,
+    progress: &RestoreProgress,
+) -> Result<(), String> {
     if std::mem::take(unmarked) {
-        storage
-            .put(RESTORE_MARKER, b"")
-            .await
-            .map_err(|e| format!("Failed to store {}: {}", RESTORE_MARKER, e))?;
+        put_progress(storage, progress).await?;
     }
     Ok(())
+}
+
+async fn put_progress(storage: &Storage, progress: &RestoreProgress) -> Result<(), String> {
+    let body = serde_json::to_vec(progress).map_err(|e| e.to_string())?;
+    storage
+        .put(RESTORE_MARKER, &body)
+        .await
+        .map_err(|e| format!("Failed to store {}: {}", RESTORE_MARKER, e))
+}
+
+/// The records done by an unfinished restore of the archive whose identity is `archive`, if
+/// [`RESTORE_MARKER`] is one; `None` for another archive's, or an older release's.
+async fn resumable(storage: &Storage, archive: &str) -> Result<Option<usize>, String> {
+    let body = match storage.get(RESTORE_MARKER).await {
+        Ok(body) => body,
+        Err(crate::storage::StorageError::NotFound) => return Ok(None),
+        Err(e) => return Err(format!("Failed to read {RESTORE_MARKER}: {e}")),
+    };
+    Ok(serde_json::from_slice::<RestoreProgress>(&body)
+        .ok()
+        .filter(|p| p.archive == archive)
+        .map(|p| p.done))
+}
+
+/// A record a resumed restore had written and the store lost since was revoked, maybe by a
+/// release that leaves no mark: it gets one, so the archive never brings it back once the
+/// restore marker goes. A failure keeps the marker (the restore stops).
+async fn keep_revoked(storage: &Storage, key: &str) -> Result<(), String> {
+    let Some(mark) = tokens::revoked_key(key) else {
+        return Ok(());
+    };
+    storage
+        .put_if_absent(&mark, axum::body::Bytes::new())
+        .await
+        .map(|_| ())
+        .map_err(|e| format!("Failed to store {mark}: {e}"))
 }
 
 /// Restore artifacts from a backup file.
@@ -334,18 +447,16 @@ pub async fn restore_backup(
     println!("Restoring from: {}", input.display());
     println!("Storage backend: {}", storage.backend_name());
 
-    // Open backup file
-    let file = File::open(input).map_err(|e| format!("Failed to open backup file: {}", e))?;
-    let decoder = GzDecoder::new(file);
-    let mut archive = Archive::new(decoder);
+    // Opened once: the metadata (the restore marker's archive identity) and the entries
+    // restored come from the same file, even if a backup replaces the path meanwhile.
+    let mut file = File::open(input).map_err(|e| format!("Failed to open backup file: {}", e))?;
 
     // First pass: count entries and read metadata
-    let file = File::open(input).map_err(|e| format!("Failed to open backup file: {}", e))?;
-    let decoder = GzDecoder::new(file);
-    let mut archive_count = Archive::new(decoder);
+    let mut archive_count = Archive::new(GzDecoder::new(&file));
 
     let mut entry_count = 0;
     let mut metadata: Option<BackupMetadata> = None;
+    let mut archive_tokens = ArchiveTokens::default();
 
     for entry in archive_count
         .entries()
@@ -365,9 +476,19 @@ pub async fn restore_backup(
                 .map_err(|e| format!("Failed to read metadata: {}", e))?;
             metadata = serde_json::from_slice(&data).ok();
         } else {
+            let mut data = Vec::new();
+            if tokens::is_revocation_mark(&path) {
+                entry
+                    .read_to_end(&mut data)
+                    .map_err(|e| format!("Failed to read {}: {}", path, e))?;
+            }
+            archive_tokens.entry(&path, &data);
             entry_count += 1;
         }
     }
+
+    std::io::Seek::rewind(&mut file).map_err(|e| format!("Failed to rewind backup file: {}", e))?;
+    let mut archive = Archive::new(GzDecoder::new(file));
 
     if let Some(ref meta) = metadata {
         println!("Backup info:");
@@ -403,26 +524,77 @@ pub async fn restore_backup(
     // as one: the records it wrote do not make the store the authority. Whatever mode
     // this run is, finishing it drops the marker.
     let found_marker = listed.iter().any(|k| k == RESTORE_MARKER);
+    // `--include-tokens` lifts only the revocation marks the store has now, of the archive's
+    // records: a revoke during the run wins.
+    let mut marks_at_start = std::collections::HashMap::new();
+    for mark in listed.iter().filter(|k| {
+        include_tokens
+            && tokens::marked_record(k).is_some_and(|r| archive_tokens.records.contains(&r))
+    }) {
+        match storage.get_versioned(mark).await {
+            Ok((_, version)) => {
+                marks_at_start.insert(mark.clone(), version);
+            }
+            Err(crate::storage::StorageError::NotFound) => {}
+            Err(e) => return Err(format!("Failed to read {mark}: {e}")),
+        }
+    }
+    let at_start = |key: &str| {
+        let mark = tokens::revoked_key(key)?;
+        marks_at_start.get(&mark).map(String::as_str)
+    };
     // A record whose token is marked revoked goes first, and is not one of the store's.
     if !include_tokens {
         listed = drop_revoked_records(storage, listed).await?;
     }
-    let resumed = !include_tokens && found_marker;
+    let identity = archive_tokens.identity();
+    let resumed = if found_marker && !include_tokens {
+        resumable(storage, &identity).await?
+    } else {
+        None
+    };
     let store_tokens: std::collections::HashSet<String> = listed
         .into_iter()
-        .filter(|k| !include_tokens && !resumed && tokens::is_record_key(k))
+        .filter(|k| !include_tokens && tokens::is_record_key(k))
         .collect();
-    if resumed {
-        println!("Resuming a restore that began on a store without token records");
+    if resumed.is_some() {
+        println!("Resuming a restore of this archive that began on a store without token records");
+    } else if found_marker && !include_tokens {
+        println!("Not resuming an unfinished restore of another archive or by an older release");
     }
-    // Written before the first token record (below), dropped when the restore completes.
-    let marked = !include_tokens && store_tokens.is_empty();
-    let mut unmarked = marked;
-    let mut tokens_skipped = 0;
     // A store with token records keeps its own token state: a record it has is the same
     // (records are immutable), one it lacks is counted.
-    let authority = !store_tokens.is_empty();
+    let authority = resumed.is_none() && !store_tokens.is_empty();
     let lacks = |key: &str| tokens::is_record_key(key) && !store_tokens.contains(key);
+    // Written before the first token key (below), dropped when the restore completes.
+    let marked = !include_tokens && !authority;
+    let mut unmarked = marked;
+    let mut progress = RestoreProgress {
+        archive: identity,
+        done: resumed.unwrap_or(0),
+    };
+    // Token records of the archive met so far, in its order.
+    let mut position = 0;
+    let mut tokens_skipped = 0;
+    // Records a resumed run had done that the store still had when listed.
+    let mut done_kept = Vec::new();
+    // A restore that writes token records puts the archive's marks first, so no record is in
+    // the store without the mark the archive holds for it, whatever the order or a failure.
+    let writes_tokens = marked || include_tokens;
+    if writes_tokens {
+        // A mark the store has (a lifted one) is its own state: kept.
+        for (mark, body) in archive_tokens.marks_first(include_tokens) {
+            mark_token_restore(storage, &mut unmarked, &progress).await?;
+            let put = storage
+                .put_if_absent(mark, axum::body::Bytes::from_static(body))
+                .await
+                .map_err(|e| format!("Failed to store {mark}: {e}"))?;
+            if put {
+                total_bytes += body.len() as u64;
+                artifact_count += 1;
+            }
+        }
+    }
 
     // Second pass: restore files
     for entry in archive
@@ -471,11 +643,36 @@ pub async fn restore_backup(
                         continue;
                     }
                     tokens::check_record(record, &data)?;
-                    mark_token_restore(storage, &mut unmarked).await?;
+                    position += 1;
+                    if marked && position <= progress.done {
+                        if lacks(&key) {
+                            keep_revoked(storage, &key).await?;
+                            tokens_skipped += 1;
+                        } else {
+                            done_kept.push(key);
+                        }
+                        pb.inc(1);
+                        continue;
+                    }
+                    mark_token_restore(storage, &mut unmarked, &progress).await?;
                     let write = tokens::import_record(storage, record, &data);
-                    if include_tokens {
-                        write.await?;
-                    } else if !tokens::write_unless_revoked(storage, &key, write).await? {
+                    let written = if include_tokens {
+                        match tokens::write_lifted(storage, &key, write, at_start(&key)).await? {
+                            tokens::Lift::Written => true,
+                            tokens::Lift::Revoked => false,
+                            tokens::Lift::Kept => {
+                                pb.inc(1);
+                                continue;
+                            }
+                        }
+                    } else {
+                        tokens::write_unless_revoked(storage, &key, write).await?
+                    };
+                    if marked {
+                        progress.done = position;
+                        put_progress(storage, &progress).await?;
+                    }
+                    if !written {
                         tokens_skipped += 1;
                         pb.inc(1);
                         continue;
@@ -491,7 +688,7 @@ pub async fn restore_backup(
             pb.inc(1);
             continue;
         }
-        if path == RESTORE_MARKER {
+        if path == RESTORE_MARKER || (writes_tokens && tokens::is_revocation_mark(&path)) {
             pb.inc(1);
             continue;
         }
@@ -512,8 +709,22 @@ pub async fn restore_backup(
         }
         quarantine_restored |= path.starts_with(digest_quarantine::ENTRY_PREFIX);
 
+        let record = tokens::is_record_key(&path);
+        if record {
+            position += 1;
+            if marked && position <= progress.done {
+                if lacks(&path) {
+                    keep_revoked(storage, &path).await?;
+                    tokens_skipped += 1;
+                } else {
+                    done_kept.push(path);
+                }
+                pb.inc(1);
+                continue;
+            }
+        }
         if path.starts_with(tokens::STORAGE_PREFIX) {
-            mark_token_restore(storage, &mut unmarked).await?;
+            mark_token_restore(storage, &mut unmarked, &progress).await?;
         }
         // Put to storage
         let write = async {
@@ -522,9 +733,26 @@ pub async fn restore_backup(
                 .await
                 .map_err(|e| format!("Failed to store {}: {}", path, e))
         };
-        if include_tokens || !tokens::is_record_key(&path) {
+        let written = if record && include_tokens {
+            match tokens::write_lifted(storage, &path, write, at_start(&path)).await? {
+                tokens::Lift::Written => true,
+                tokens::Lift::Revoked => false,
+                tokens::Lift::Kept => {
+                    pb.inc(1);
+                    continue;
+                }
+            }
+        } else if record {
+            tokens::write_unless_revoked(storage, &path, write).await?
+        } else {
             write.await?;
-        } else if !tokens::write_unless_revoked(storage, &path, write).await? {
+            true
+        };
+        if record && marked {
+            progress.done = position;
+            put_progress(storage, &progress).await?;
+        }
+        if !written {
             tokens_skipped += 1;
             pb.inc(1);
             continue;
@@ -561,6 +789,15 @@ pub async fn restore_backup(
             .await
             .map_err(|e| format!("storage list failed: {}", e))?;
         drop_revoked_records(storage, listed).await?;
+    }
+
+    // One revoked since the listing (by a release that leaves no mark) is marked too, right
+    // before the marker goes.
+    for key in &done_kept {
+        if !tokens::record_exists(storage, key).await? {
+            keep_revoked(storage, key).await?;
+            tokens_skipped += 1;
+        }
     }
 
     if found_marker || (marked && !unmarked) {
@@ -1282,12 +1519,7 @@ mod tests {
 
         // What the cut-short run left: its marker and one of the two records.
         let storage = Storage::new_local(dir.path().join("data").to_str().unwrap());
-        storage.put(RESTORE_MARKER, b"").await.unwrap();
-        let key = src.list_internal(tokens::STORAGE_PREFIX).await.unwrap()[0].clone();
-        storage
-            .put(&key, &src.get(&key).await.unwrap())
-            .await
-            .unwrap();
+        cut_short(&storage, &backup_file, 1).await;
 
         let stats = restore_backup(&storage, &backup_file, false).await.unwrap();
         assert_eq!(stats.tokens_skipped, 0);
@@ -1323,15 +1555,7 @@ mod tests {
 
         // A restore that wrote every record and failed after: its marker stays.
         let storage = Storage::new_local(dir.path().join("data").to_str().unwrap());
-        storage.put(RESTORE_MARKER, b"").await.unwrap();
-        for key in src.list_internal(tokens::STORAGE_PREFIX).await.unwrap() {
-            if tokens::is_record_key(&key) {
-                storage
-                    .put(&key, &src.get(&key).await.unwrap())
-                    .await
-                    .unwrap();
-            }
-        }
+        cut_short(&storage, &backup_file, 2).await;
         TokenStore::new(storage.clone())
             .revoke_token(&revoked_id)
             .await
@@ -1401,13 +1625,9 @@ mod tests {
 
         // What the failed run left: its marker, the revoke's mark and the record put back.
         let storage = Storage::new_local(dir.path().join("data").to_str().unwrap());
-        storage.put(RESTORE_MARKER, b"").await.unwrap();
+        cut_short(&storage, &backup_file, 1).await;
         storage
             .put(&tokens::revoked_key(&key).unwrap(), b"")
-            .await
-            .unwrap();
-        storage
-            .put(&key, &src.get(&key).await.unwrap())
             .await
             .unwrap();
 
@@ -1490,5 +1710,293 @@ mod tests {
             storage.stat(RESTORE_MARKER).await.is_none(),
             "an --include-tokens restore left the marker"
         );
+    }
+
+    /// What a restore of `archive` cut short after `done` of its token records leaves: its
+    /// marker and those records. Returns every record key of the archive, in its order.
+    async fn cut_short(storage: &Storage, archive: &Path, done: usize) -> Vec<String> {
+        let mut identity = ArchiveTokens::default();
+        let mut records = Vec::new();
+        let file = File::open(archive).unwrap();
+        for entry in Archive::new(GzDecoder::new(file)).entries().unwrap() {
+            let mut entry = entry.unwrap();
+            let path = entry.path().unwrap().to_string_lossy().into_owned();
+            let mut data = Vec::new();
+            entry.read_to_end(&mut data).unwrap();
+            identity.entry(&path, &data);
+            if tokens::is_record_key(&path) {
+                records.push((path, data));
+            }
+        }
+        for (key, data) in records.iter().take(done) {
+            storage.put(key, data).await.unwrap();
+        }
+        let progress = RestoreProgress {
+            archive: identity.identity(),
+            done,
+        };
+        put_progress(storage, &progress).await.unwrap();
+        records.into_iter().map(|(key, _)| key).collect()
+    }
+
+    /// Review R46: a record an unfinished restore had written and that is gone since was
+    /// revoked, also by a release that leaves no revocation mark. A rerun of an archive with
+    /// the same token records leaves it out and writes the records the run had not reached; a
+    /// marker of other token records or of an older release is not resumed, so the store's
+    /// records decide.
+    #[tokio::test]
+    async fn an_unmarked_revoke_after_an_unfinished_restore_keeps_the_token_revoked() {
+        use crate::tokens::{Role, TokenError, TokenStore};
+        let dir = tempfile::tempdir().unwrap();
+        let src = Storage::new_local(dir.path().join("src").to_str().unwrap());
+        let minted = TokenStore::new(src.clone());
+        // Record key -> raw token, one user each.
+        let mut raw = std::collections::HashMap::new();
+        for user in ["a", "b", "c"] {
+            let token = minted
+                .create_token(user, 30, None, Role::Read)
+                .await
+                .unwrap();
+            let id = minted.list_tokens(user).await[0].file_id.clone();
+            raw.insert(format!("{}{id}.json", tokens::STORAGE_PREFIX), token);
+        }
+        let backup_file = dir.path().join("backup.tar.gz");
+        create_backup(&src, &backup_file).await.unwrap();
+        let other_file = dir.path().join("other.tar.gz");
+        create_backup(&src, &other_file).await.unwrap();
+
+        let other = serde_json::to_vec(&RestoreProgress {
+            archive: "0".repeat(64),
+            done: 2,
+        })
+        .unwrap();
+        for (name, cut, marker, resumes) in [
+            ("same archive", &backup_file, None, true),
+            ("same token records", &other_file, None, true),
+            ("other token records", &backup_file, Some(&other[..]), false),
+            ("older release", &backup_file, Some(&b""[..]), false),
+        ] {
+            let storage = Storage::new_local(dir.path().join(name).to_str().unwrap());
+            // Two of the three records done, then the first revoked without a mark.
+            let order = cut_short(&storage, cut, 2).await;
+            if let Some(marker) = marker {
+                storage.put(RESTORE_MARKER, marker).await.unwrap();
+            }
+            let (revoked, kept, pending) = (&order[0], &order[1], &order[2]);
+            storage.delete(revoked).await.unwrap();
+
+            let stats = restore_backup(&storage, &backup_file, false).await.unwrap();
+            let fresh = TokenStore::new(storage.clone());
+            assert!(
+                matches!(
+                    fresh.verify_token(&raw[revoked]).await,
+                    Err(TokenError::NotFound)
+                ),
+                "{name}: a revoked token came back"
+            );
+            fresh.verify_token(&raw[kept]).await.unwrap();
+            assert_eq!(
+                fresh.verify_token(&raw[pending]).await.is_ok(),
+                resumes,
+                "{name}: the record the run had not reached"
+            );
+            assert_eq!(stats.tokens_skipped, if resumes { 1 } else { 2 }, "{name}");
+            assert!(storage.stat(RESTORE_MARKER).await.is_none(), "{name}");
+            if resumes {
+                // The marker is gone: with the records lost too, the revoke still holds.
+                storage.delete(kept).await.unwrap();
+                storage.delete(pending).await.unwrap();
+                restore_backup(&storage, &backup_file, false).await.unwrap();
+                assert!(
+                    matches!(
+                        fresh.verify_token(&raw[revoked]).await,
+                        Err(TokenError::NotFound)
+                    ),
+                    "{name}: a revoked token came back on the next restore"
+                );
+            }
+        }
+    }
+
+    /// An `--include-tokens` write lifts the mark the store had when the run began: a write
+    /// that fails leaves the token revoked, one that succeeds lifts it until a revoke writes
+    /// it again. A revoke during the run wins, before the write or during it, and a record the
+    /// store has is not written over: a revoke in progress still takes it.
+    #[tokio::test]
+    async fn an_include_tokens_write_lifts_the_mark_only_once_the_record_is_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new_local(dir.path().join("data").to_str().unwrap());
+        let key = format!("{}0123456789abcdef.json", tokens::STORAGE_PREFIX);
+        let mark = tokens::revoked_key(&key).unwrap();
+        let version = |s: Storage, m: String| async move { s.get_versioned(&m).await.unwrap().1 };
+        storage.put(&mark, b"revoked").await.unwrap();
+        let start = version(storage.clone(), mark.clone()).await;
+        let failed = async { Err::<(), String>("store down".into()) };
+        assert!(tokens::write_lifted(&storage, &key, failed, Some(&start))
+            .await
+            .is_err());
+        assert!(
+            tokens::marked_revoked(&storage, &key).await.unwrap(),
+            "a failed write lifted the revocation"
+        );
+        let write = async {
+            storage.put(&key, b"{}").await.unwrap();
+            Ok(())
+        };
+        let lift = tokens::write_lifted(&storage, &key, write, None).await;
+        assert_eq!(lift.unwrap(), tokens::Lift::Written);
+        assert!(!tokens::marked_revoked(&storage, &key).await.unwrap());
+
+        // A revoke during the run: a new mark, then the record goes. Not lifted.
+        storage.put(&mark, b"revoked again").await.unwrap();
+        assert!(tokens::marked_revoked(&storage, &key).await.unwrap());
+        storage.delete(&key).await.unwrap();
+        let unused = async { Err::<(), String>("written over a revoke of the run".into()) };
+        let lift = tokens::write_lifted(&storage, &key, unused, Some(&start)).await;
+        assert_eq!(lift.unwrap(), tokens::Lift::Revoked);
+
+        // A revoke that lands during the write is seen after it.
+        let start = version(storage.clone(), mark.clone()).await;
+        let revoked_meanwhile = async {
+            storage.put(&key, b"{}").await.unwrap();
+            storage.put(&mark, b"a revoke").await.unwrap();
+            Ok(())
+        };
+        let lift = tokens::write_lifted(&storage, &key, revoked_meanwhile, Some(&start)).await;
+        assert_eq!(lift.unwrap(), tokens::Lift::Revoked);
+        assert!(storage.stat(&key).await.is_none(), "the record stayed");
+
+        // A stale mark beside its record (a revoke that did not delete it, or one in
+        // progress): lifted, and the record is not written over.
+        storage.put(&key, b"{}").await.unwrap();
+        let start = version(storage.clone(), mark.clone()).await;
+        let unused = async { Err::<(), String>("written over a record in the store".into()) };
+        let lift = tokens::write_lifted(&storage, &key, unused, Some(&start)).await;
+        assert_eq!(lift.unwrap(), tokens::Lift::Kept);
+        assert!(!tokens::marked_revoked(&storage, &key).await.unwrap());
+        storage.delete(&key).await.unwrap();
+        assert!(
+            tokens::marked_revoked(&storage, &key).await.unwrap(),
+            "a revoke in progress that takes the record leaves the token revoked"
+        );
+    }
+
+    /// A record beside a revoked mark is revoked, whatever cleanup a revoke or a restore did
+    /// not finish; beside a lifted mark it verifies.
+    #[tokio::test]
+    async fn a_record_beside_a_revoked_mark_does_not_verify() {
+        use crate::tokens::{Role, TokenError, TokenStore};
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new_local(dir.path().join("data").to_str().unwrap());
+        let raw = TokenStore::new(storage.clone())
+            .create_token("ci", 30, None, Role::Read)
+            .await
+            .unwrap();
+        let key = storage.list_internal(tokens::STORAGE_PREFIX).await.unwrap()[0].clone();
+        let mark = tokens::revoked_key(&key).unwrap();
+        storage.put(&mark, b"a revoke").await.unwrap();
+        assert!(matches!(
+            TokenStore::new(storage.clone()).verify_token(&raw).await,
+            Err(TokenError::NotFound)
+        ));
+        storage.put(&mark, tokens::LIFTED).await.unwrap();
+        TokenStore::new(storage.clone())
+            .verify_token(&raw)
+            .await
+            .unwrap();
+    }
+
+    /// A plain restore that writes records puts the archive's revocation marks first: a run
+    /// that fails after a record never leaves it without the mark the archive holds for it.
+    #[tokio::test]
+    async fn a_plain_restore_writes_the_archives_marks_before_any_record() {
+        use crate::tokens::{Role, TokenStore};
+        let dir = tempfile::tempdir().unwrap();
+        let src = Storage::new_local(dir.path().join("src").to_str().unwrap());
+        TokenStore::new(src.clone())
+            .create_token("ci", 30, None, Role::Read)
+            .await
+            .unwrap();
+        let key = src.list_internal(tokens::STORAGE_PREFIX).await.unwrap()[0].clone();
+        let mark = tokens::revoked_key(&key).unwrap();
+        let archive_path = dir.path().join("marked.tar.gz");
+        {
+            // The record before its mark, and an entry that fails the restore in between.
+            let gz = GzEncoder::new(File::create(&archive_path).unwrap(), Compression::default());
+            let mut tar = tar::Builder::new(gz);
+            let body = src.get(&key).await.unwrap();
+            for (path, data) in [
+                (key.as_str(), &body[..]),
+                (".nora-local/unknown", &b"x"[..]),
+                (mark.as_str(), &b""[..]),
+            ] {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(data.len() as u64);
+                header.set_mode(0o600);
+                header.set_cksum();
+                tar.append_data(&mut header, path, data).unwrap();
+            }
+            tar.into_inner().unwrap().finish().unwrap();
+        }
+        let storage = Storage::new_local(dir.path().join("data").to_str().unwrap());
+        assert!(restore_backup(&storage, &archive_path, false)
+            .await
+            .is_err());
+        assert!(
+            storage.stat(&key).await.is_none(),
+            "a marked record was written"
+        );
+        assert!(storage.stat(&mark).await.is_some());
+    }
+
+    /// Review R45: a revoked token that `--include-tokens` brought back stays through the
+    /// next plain restore: its revocation mark went with the restore, also when the archive
+    /// held the mark too.
+    #[tokio::test]
+    async fn a_token_restored_with_include_tokens_survives_a_later_plain_restore() {
+        use crate::tokens::{Role, TokenStore};
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new_local(dir.path().join("data").to_str().unwrap());
+        let store = TokenStore::new(storage.clone());
+        let raw = store
+            .create_token("ci", 30, None, Role::Write)
+            .await
+            .unwrap();
+        let id = store.list_tokens("ci").await[0].file_id.clone();
+        store
+            .create_token("ci", 30, None, Role::Write)
+            .await
+            .unwrap();
+        let key = format!("{}{id}.json", tokens::STORAGE_PREFIX);
+        let mark = tokens::revoked_key(&key).unwrap();
+        let backup_file = dir.path().join("backup.tar.gz");
+        create_backup(&storage, &backup_file).await.unwrap();
+        // An archive taken between the revoke's mark and its delete.
+        storage.put(&mark, b"").await.unwrap();
+        let marked_file = dir.path().join("marked.tar.gz");
+        create_backup(&storage, &marked_file).await.unwrap();
+        storage.delete(&mark).await.unwrap();
+
+        for archive in [&backup_file, &marked_file] {
+            store.revoke_token(&id).await.unwrap();
+            restore_backup(&storage, archive, true).await.unwrap();
+            assert!(
+                !tokens::marked_revoked(&storage, &key).await.unwrap(),
+                "{archive:?}: still revoked"
+            );
+            let stats = restore_backup(&storage, &backup_file, false).await.unwrap();
+            assert_eq!(stats.tokens_skipped, 0, "{archive:?}");
+            TokenStore::new(storage.clone())
+                .verify_token(&raw)
+                .await
+                .expect("a token restored on purpose was revoked again");
+        }
+        // A revoke after the restore holds as before.
+        store.revoke_token(&id).await.unwrap();
+        restore_backup(&storage, &backup_file, false).await.unwrap();
+        assert!(matches!(
+            TokenStore::new(storage).verify_token(&raw).await,
+            Err(crate::tokens::TokenError::NotFound)
+        ));
     }
 }
