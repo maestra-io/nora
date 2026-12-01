@@ -307,136 +307,223 @@ Counts: fixed 86 (total 86).
 
 ## Security audit (d3285f3a, 11.11.2026)
 
-Defensive security audit of `maestra/main` d3285f3a on 11.11.2026, triaged against 13204d1b. `Annn` = a record of that audit (confirmed, or `unrated` = needs validation outside the source); `Bnn` = an ASVS hardening item, or a duplicate of an `A` row (`dup of`). Each Finding states the invariant the fix enforces, not the defect. Sev is the audit's own scale (`high`/`medium`/`low`, `info`/`none` for hardening). Notes name the fix cluster (the branch `sec/<cluster>`) and any PR that already fixed part of the row. Five records were already fixed on 13204d1b and have no row (A013, A054, A057, A074, A088).
+Defensive security audit of `maestra/main` d3285f3a on 11.11.2026, triaged against 13204d1b. `Annn` = a record of that audit (confirmed, or `unrated` = needs validation outside the source); `Bnn` = an ASVS hardening item, or a duplicate of an `A` row (`dup of`). Each Finding states the invariant the fix enforces, not the defect. Sev is the audit's own scale (`high`/`medium`/`low`, `info`/`none` for hardening). Notes name the fix cluster (the branch `sec/<cluster>`) and any PR that already fixed part of the row. Five records were already fixed on 13204d1b and have no row (A013, A054, A057, A074, A088). Fixed in #233-#239, #241, #243-#248, #253-#260, #262, #263, #265-#270, #273, #275-#288, #298, #300, #302-#306, #325, #326, #330, one PR per cluster; `fixed` names every PR a row needed. Side fixes between them: #242 (changelog fragment), #252 (test flake), #272 (red coherence check), #301 (test hang). Reviews of these fixes: next section.
 
-Counts: open 127 (A 102, B 25).
+Counts: fixed 127 (A 102, B 25; total 127).
 
 | ID | Sev | Lens | Finding | Status | Notes |
 |---|---|---|---|---|---|
-| A001 | unrated | ci-release-scripts | Every base image and build tool of the upstream release path is pinned by digest or checksum (redos/astra stages, nfpm) (`Dockerfile`, `.github/workflows/release.yml`) | open | release-supply-chain. musl.cc archive fixed #151 (R4-T21); upstream `release.yml` stays disabled in the fork. redos/astra digests are left to upstream. |
-| A002 | unrated | cache-fill-import | The Artifactory import adds as hosted only versions from the source feed; a public-registry version of an internal ID is never imported as hosted (`maestra/scripts/import/enumerate.py`) | open | import-scripts |
-| A003 | unrated | ci-release-scripts | Auto-reland lands exactly the approved commit, never a later PR head (`.github/workflows/auto-reland.yml`) | open | release-supply-chain |
-| A004 | low | ci-release-scripts | Auto-reland runs only base-branch code in the step that holds the reland token; PR content is data (`.github/workflows/auto-reland.yml`) | open | release-supply-chain |
-| A005 | medium | name-ownership | A first cargo publish under a name the upstream serves is accepted only for `curation.internal_namespaces` (`nora-registry/src/registry/cargo_registry.rs`) | open | dates-cargo-hosted |
-| A006 | medium | release-age-quarantine | A proxied crate version younger than cargo `min_release_age` is refused on download, whatever crate metadata was cached before (`nora-registry/src/registry/cargo_registry.rs`) | open | dates-cargo-hosted |
-| A007 | unrated | auth-tokens-audit | A client behind a proxy that passes forwarding headers through cannot choose its rate-limit key or the logged `client_ip` (`nora-registry/src/auth/mod.rs`) | open | teleport-listener |
-| A008 | unrated | ci-release-scripts | Release signature checks match the signer identity by an anchored pattern (`scripts/post-release-gate.sh`, `dist/install.sh`) | open | release-supply-chain |
-| A009 | unrated | ci-release-scripts | install.sh stages files in a private temp directory, never under fixed shared `/tmp` names (`dist/install.sh`) | open | release-supply-chain |
-| A010 | low | ci-release-scripts | install.sh installs a binary only after its signature verified; a failed, skipped or unavailable check aborts unless the operator opts out (`dist/install.sh`) | open | release-supply-chain |
-| A011 | medium | name-ownership | A Docker push, mount or delete under a name routed to an upstream is refused unless the name is in `curation.internal_namespaces` (`nora-registry/src/registry/docker.rs`) | open | docker-write-path |
-| A012 | low | resource-limits | A manifest PUT reads the referenced config blob under a small fixed byte cap (`nora-registry/src/registry/docker.rs`) | open | docker-catalog-config |
-| A014 | low | outbound-requests | A Docker upstream's token endpoint is its own host or a configured token host, over https; the upstream credential goes nowhere else (`nora-registry/src/registry/docker_auth.rs`) | open | docker-upstream-auth |
-| A015 | low | release-age-quarantine | A Docker Hub tag date dates only the index digests the tag record accounts for; any other digest keeps NORA's first-seen clock (`nora-registry/src/registry/docker_dates.rs`) | open | docker-quarantine |
-| A016 | unrated | ci-release-scripts | The Maestra image is built, pushed and signed only for a release tag on `maestra/main` that passed CI, behind a protected release environment (`.github/workflows/maestra-release.yml`) | open | maestra-release-gate. Ancestry check and CI on the tag commit fixed #151 (R4-T02); the environment and tag ruleset are repository settings. |
-| A017 | medium | name-ownership | A Maven deploy is accepted only under `curation.internal_namespaces` or `maven.hosted_groups`, checksum files included (`nora-registry/src/registry/maven.rs`) | open | maven-hosted |
-| A018 | low | auth-tokens-audit | Audit records of state changes survive a retention that read traffic cannot shorten (`nora-registry/src/audit.rs`) | open | audit-file-mode |
-| A019 | low | auth-tokens-audit | After the lockout threshold no further password is checked until the lockout ends, however concurrent the attempts (`nora-registry/src/auth/mod.rs`) | open | auth-lockout |
-| A020 | low | auth-tokens-audit | A log line never carries credential material, also when a token arrives in the Basic username (`nora-registry/src/auth/mod.rs`) | open | auth-lockout |
-| A021 | medium | auth-tokens-audit | An OIDC `namespace_scope` entry grants writes only in the registry format it names (`nora-registry/src/auth/namespace.rs`) | open | oidc-namespace-scope |
-| A022 | unrated | auth-tokens-audit | An OIDC role-rule wildcard matches inside one `:` field of `sub`; only a trailing `*` spans fields (`nora-registry/src/auth/oidc.rs`) | open | oidc-role-glob |
-| A023 | unrated | auth-tokens-audit | A token owner key is qualified by its identity source, so Teleport, htpasswd, OIDC and admin-minted owners never share a name (`nora-registry/src/auth/teleport.rs`) | open | token-lifecycle |
-| A024 | low | auth-tokens-audit | Every token revoke writes an audit record with caller, route, owner and token id (`nora-registry/src/auth/token_routes.rs`, `nora-registry/src/ui/mod.rs`) | open | token-lifecycle |
-| A025 | low | auth-tokens-audit | `nora restore` never makes a revoked token valid again (`nora-registry/src/backup.rs`) | open | token-hardening |
-| A026 | unrated | outbound-requests | The shared upstream circuit breaker counts upstream faults only, not a body deadline missed because of the object a reader chose (`nora-registry/src/registry/mod.rs`) | open | breaker-body-timeout |
-| A027 | low | config-defaults | A config file that is present but unreadable or invalid stops the start with `EXIT_CONFIG`, never falls back to defaults (`nora-registry/src/config/mod.rs`) | open | config-defaults-docs |
-| A028 | low | other | An unreadable stored manifest keeps at most its own repository's objects; it never switches Docker GC off for the others (`nora-registry/src/gc.rs`) | open | docker-gc-mark. Push and upstream cache accept only manifests since #156. |
-| A029 | medium | resource-limits | The Docker GC mark phase keeps referenced digests, not manifest documents: its memory does not grow with manifest size (`nora-registry/src/gc.rs`) | open | docker-gc-mark |
-| A030 | low | multi-process | GC never deletes a blob a stored manifest references, also with two processes on one bucket (`nora-registry/src/gc.rs`) | open | docker-gc-handshake. Same-process variant fixed #153, #217. |
-| A031 | low | cache-fill-import | An npm tarball written by `nora import` has no proxy provenance or stale `.sha256` sidecar: it is served and never evicted as proxy cache (`nora-registry/src/import/transfer.rs`) | open | fill-hosted-races. The buffered-tarball 500 fixed #164. |
-| A032 | low | cache-fill-import | A PyPI file written by `nora import` is never evicted as proxy cache (`nora-registry/src/import/transfer.rs`, `nora-registry/src/gc.rs`) | open | fill-hosted-races |
-| A033 | low | multi-process | A hosted version answered 200/201 keeps its bytes and its listing whichever process took the push: the publishing write is create-only or compare-and-swap in storage (`nora-registry/src/registry/nuget/hosted.rs`, `nora-registry/src/registry/pypi.rs`) | open | storage-cas-primitives (primitives + NuGet), storage-cas-adopters (PyPI, cargo, Maven) |
-| A034 | low | outbound-requests | No upstream fetch follows a redirect hop to a loopback, private, link-local or metadata address unless private hosts are allowed (`nora-registry/src/main.rs`) | open | outbound-guard-core |
-| A035 | low | cache-fill-import | A proxy cache fill of an immutable file is create-only: it never replaces a hosted artifact written meanwhile (`nora-registry/src/registry/cargo_registry.rs`, `nora-registry/src/registry/maven.rs`) | open | dates-cargo-hosted (cargo), maven-hosted (Maven). Maven buffered fills fixed #186. |
-| A036 | low | release-age-quarantine | A Galaxy collection younger than `min_release_age` is refused whether or not its metadata is cached (`nora-registry/src/registry/ansible.rs`) | open | dates-ansible |
-| A037 | medium | url-normalization | A cached Galaxy listing is keyed on every query value NORA forwards, and only an allowlisted query NORA re-serialises reaches the upstream (`nora-registry/src/registry/ansible.rs`) | open | dates-ansible |
-| A038 | unrated | release-age-quarantine | apk release age and quarantine date a version no earlier than NORA's first sight of it (`nora-registry/src/registry/apk.rs`) | open | apk-index |
-| A039 | low | release-age-quarantine | A Conan file is dated by its own revision; an undated revision is held by NORA's first-seen clock (`nora-registry/src/registry/conan.rs`) | open | dates-conan-pub |
-| A040 | low | url-normalization | The CPAN path curation judges is byte for byte the one the upstream is asked for, under the configured prefix (`nora-registry/src/registry/cpan.rs`) | open | url-path-bytes |
-| A041 | low | deb-apk-index | A hosted deb upload path or repository name with a control character is refused: one upload is one stanza (`nora-registry/src/registry/deb.rs`) | open | url-path-bytes |
-| A042 | low | deb-apk-index | A built deb suite is reused for `metadata_ttl`; a permanent namespace hold does not force rebuilds (`nora-registry/src/registry/deb_proxy.rs`) | open | deb-rule-holds |
-| A043 | low | deb-apk-index | Only an absent deb first-seen ledger is first sight; an unreadable or unparsable one fails the rebuild and keeps every hold (`nora-registry/src/registry/deb_proxy.rs`) | open | deb-generation-guard |
-| A044 | low | release-age-quarantine | A deb pool file of a tracked suite that NORA has not dated is not served as dated (`nora-registry/src/registry/deb_proxy.rs`) | open | deb-undated-pool |
-| A045 | low | release-age-quarantine | Every proxied .deb and listed stanza passes the full curation chain (namespace, blocklist, allowlist, age), not only held versions (`nora-registry/src/registry/deb_proxy.rs`) | open | deb-rule-holds |
-| A046 | low | release-age-quarantine | A held .deb is refused under every request path that reaches the upstream as that file (`nora-registry/src/registry/os_repo.rs`) | open | url-path-bytes |
-| A047 | low | release-age-quarantine | A deb stanza is dated by its content: new bytes under a known Filename are a new version (`nora-registry/src/registry/deb_proxy.rs`) | open | deb-content-digest |
-| A048 | low | release-age-quarantine | A deb version keeps the date NORA gave it, and a suite refresh never steps back to an older upstream index (`nora-registry/src/registry/deb_proxy.rs`) | open | deb-generation-guard |
-| A049 | low | release-age-quarantine | A held deb version stays held until it matures or is allow-listed, across failed reads and skipped indexes in a rebuild (`nora-registry/src/registry/deb_proxy.rs`) | open | deb-generation-guard |
-| A050 | low | deb-apk-index | An upstream InRelease verifies only with an unrevoked, unexpired signing-capable key and an unexpired signature (`nora-registry/src/registry/deb_proxy.rs`) | open | deb-keyring |
-| A051 | low | deb-apk-index | Each deb proxy verifies with its own key set, and a Release whose Suite/Codename is not the requested suite is refused (`nora-registry/src/registry/deb_proxy.rs`) | open | deb-keyring |
-| A052 | low | auth-tokens-audit | A Docker push, mount or delete audit record names the authenticated principal (`nora-registry/src/registry/docker.rs`) | open | docker-write-path |
-| A053 | unrated | resource-limits | `/v2/_catalog` and its UI variants cost bounded work per request: no storage listing per call (`nora-registry/src/registry/docker.rs`, `nora-registry/src/ui/api.rs`) | open | docker-catalog-config |
-| A055 | low | resource-limits | Upstream-chosen bodies (Docker token answer, date-lookup answers) are refused past a byte cap counted after decoding (`nora-registry/src/registry/docker_auth.rs`, `nora-registry/src/registry/docker_dates.rs`) | open | docker-upstream-auth (token, Docker dates), upstream-date-memo (gems, Terraform, Maven). Proxied manifest cap fixed #156, #207. |
-| A056 | low | name-ownership | A blob mount from a source name curation refuses on GET degrades to an upload session (`nora-registry/src/registry/docker.rs`) | open | docker-write-path |
-| A058 | low | release-age-quarantine | While the quarantine ledger is not fully loaded, a cached digest without a record is unknown: never `mature`, never admitted under enforce (`nora-registry/src/registry/docker.rs`, `nora-registry/src/digest_quarantine.rs`) | open | docker-quarantine |
-| A059 | low | release-age-quarantine | The number of digests one proxied manifest registers in the quarantine ledger is bounded (`nora-registry/src/registry/docker.rs`) | open | docker-quarantine. Byte cap on the manifest read fixed #156. |
-| A060 | low | resource-limits | Docker blob fills are bounded like the artifact spool: size cap, byte budget, free-space floor, concurrency limit (`nora-registry/src/registry/docker/upstream.rs`) | open | spool-docker-fill |
-| A061 | low | outbound-requests | Docker blob bytes reach a reader before digest verification only from an address the outbound guard allows (`nora-registry/src/registry/docker/upstream.rs`) | open | spool-docker-fill; the redirect variant is closed by outbound-guard-core (A034). |
-| A062 | low | resource-limits | The upstream bearer-token cache is bounded: expired entries dropped, a maximum size (`nora-registry/src/registry/docker_auth.rs`) | open | docker-upstream-auth |
-| A063 | low | release-age-quarantine | A proxied gem whose release date is unknown is decided by the registry's unknown-date policy, never served as old (`nora-registry/src/registry/gems.rs`) | open | dates-gems |
-| A064 | low | release-age-quarantine | A GitHub release asset is dated by the asset itself (the later of release and asset dates) for release age and quarantine (`nora-registry/src/registry/github.rs`) | open | github-releases |
-| A065 | low | outbound-requests | Unknown GitHub releases cost at most one API call per release per TTL, and a rate-limit refusal stops further calls (`nora-registry/src/registry/github.rs`) | open | github-releases |
-| A066 | unrated | release-age-quarantine | Go release age and quarantine first-seen are dated no earlier than NORA's first sight of the version (`nora-registry/src/registry/go.rs`) | open | dates-go-judged |
-| A067 | low | release-age-quarantine | Under enforce, a Go, Ansible or Terraform version is dated before the download decision whatever file comes first; an unknown date follows the unknown-date policy (`nora-registry/src/registry/go.rs`, `nora-registry/src/curation.rs`) | open | dates-go-judged (Go), dates-ansible, dates-terraform |
-| A068 | low | release-age-quarantine | A chart version first seen in a refreshed index is dated no earlier than that first sight, whatever `created` says (`nora-registry/src/registry/helm.rs`) | open | helm-first-sight |
-| A069 | low | resource-limits | Hugging Face fill temp files count against `server.spool_max_mb` with a free-space floor (`nora-registry/src/registry/hf.rs`) | open | spool-uploads-hf |
-| A070 | low | release-age-quarantine | A Maven Central artifact whose date lookup gave no date follows the unknown-date policy, never served as old (`nora-registry/src/registry/maven.rs`) | open | maven-central-dates |
-| A071 | low | resource-limits | A spooled artifact's reservation stays counted until its response body is sent or dropped, and a stalled reader is cut off (`nora-registry/src/registry/mod.rs`) | open | spool-hold (held spool), conn-idle-deadline (stall timeout) |
-| A072 | low | resource-limits | Buffered publish bodies share a byte budget, and a writer outside its scope is refused before the body is read where the URL names the coordinate (`nora-registry/src/registry/mod.rs`) | open | publish-body-budget. PyPI text fields capped #165. |
-| A073 | medium | resource-limits | A request with no valid credential is answered without reading its body, npm `-/user/*` included (`nora-registry/src/registry/npm.rs`) | open | publish-body-budget |
-| A075 | low | cache-fill-import | An npm proxy fill never overwrites a version published while it ran, and a published tarball is never proxy cache (`nora-registry/src/registry/npm.rs`, `nora-registry/src/gc.rs`) | open | fill-hosted-races |
-| A076 | low | multi-process | A NuGet ID with a hosted state document in storage is hosted in every process: never proxied upstream, never hidden (`nora-registry/src/registry/nuget/hosted.rs`) | open | nuget-hosted-reads |
-| A077 | low | release-age-quarantine | A pub archive with an unknown release date is dated first or decided by the unknown-date policy (`nora-registry/src/registry/pub_dart.rs`) | open | dates-conan-pub |
-| A078 | low | cache-fill-import | A PyPI fill writes the file and all its records as one group under the file's publish lock (`nora-registry/src/registry/pypi.rs`) | open | fill-hosted-races |
-| A079 | low | ui-pages | Every value in the PyPI project page is escaped for its position; a project name outside the PEP 503 alphabet is refused on upload (`nora-registry/src/registry/pypi.rs`) | open | pypi-hosted |
-| A080 | low | resource-limits | Raw upload temp files take a spool reservation under `server.spool_max_mb` with a free-space floor (`nora-registry/src/registry/raw.rs`) | open | spool-uploads-hf |
-| A081 | low | release-age-quarantine | An RPM proxy path holds no URL delimiter, whitespace or control byte, so every request for a package file passes the quarantine (`nora-registry/src/registry/os_repo.rs`, `nora-registry/src/registry/rpm.rs`) | open | url-path-bytes |
-| A082 | low | release-age-quarantine | A Terraform provider version whose date lookup gave no date follows the unknown-date policy on every path (`nora-registry/src/registry/terraform.rs`) | open | dates-terraform |
-| A083 | low | release-age-quarantine | Terraform module versions are dated before the download decision, or decided as undated (`nora-registry/src/registry/terraform.rs`) | open | dates-terraform |
-| A084 | unrated | auth-tokens-audit | An authenticated registry response is never marked `public` for shared caches (`nora-registry/src/auth/mod.rs`) | open | auth-edge-headers |
-| A085 | unrated | outbound-requests | Upstream date lookups are shared and memoised: at most one lookup per name per TTL, whatever the read rate (`nora-registry/src/registry/terraform.rs`, `nora-registry/src/registry/gems.rs`, `nora-registry/src/registry/maven.rs`) | open | upstream-date-memo. Maven Last-Modified first fixed #160. |
-| A086 | low | deb-apk-index | A deb or apk refresh that yields an index older than the current build is refused (`nora-registry/src/registry/deb_proxy.rs`, `nora-registry/src/registry/apk.rs`) | open | apk-index (apk), deb-generation-guard (deb) |
-| A087 | medium | resource-limits | A connection that makes no progress on a request or response body for a configured time is closed and frees its slot (`nora-registry/src/server_conn.rs`) | open | conn-idle-deadline |
-| A089 | medium | auth-tokens-audit | Every token can be listed and revoked through an audited admin route, and tokens minted from a UI identity carry a lifetime ceiling (`nora-registry/src/admin.rs`, `nora-registry/src/auth/mod.rs`) | open | token-lifecycle |
-| A090 | low | ui-pages | The base-path rewrite applies only to NORA's own UI pages and Swagger initializer; registry downloads stream unmodified (`nora-registry/src/ui/mod.rs`) | open | ui-hardening |
-| A091 | medium | name-ownership | An npm publish creates a package only under `curation.internal_namespaces` or a name already published here (`nora-registry/src/registry/npm.rs`) | open | npm-publish |
-| A092 | unrated | resource-limits | npm version documents, readme and the assembled packument are size-bounded (`nora-registry/src/registry/npm.rs`) | open | npm-publish |
-| A093 | low | name-ownership | An npm GET stores upstream data only under the cache keys of the package it names (`nora-registry/src/registry/npm.rs`) | open | url-path-bytes |
-| A094 | low | release-age-quarantine | With trusted upstream dates and enforced `min_release_age`, a young proxied npm tarball is refused on every download, the first included (`nora-registry/src/registry/npm.rs`) | open | npm-release-dates |
-| A095 | low | url-normalization | NuGet flat-container answers 400 for an id or version that is not NuGet syntax: policy, storage key and upstream URL name one package (`nora-registry/src/registry/nuget.rs`) | open | url-path-bytes |
-| A096 | medium | name-ownership | A NuGet version the registry serves as its own, imported included, is immutable, and a push never drops an ID's other versions (`nora-registry/src/registry/nuget/hosted.rs`) | open | nuget-hosted-ownership |
-| A097 | medium | name-ownership | A first NuGet push of an ID outside `curation.internal_namespaces` needs an Admin token (`nora-registry/src/registry/nuget/hosted.rs`) | open | nuget-hosted-ownership |
-| A098 | low | outbound-requests | No search or autocomplete request naming an internal-namespace ID (any `q` term or `id`) is forwarded upstream (`nora-registry/src/registry/nuget.rs`, `nora-registry/src/registry/nuget/hosted.rs`) | open | nuget-hosted-reads |
-| A099 | low | resource-limits | Proxied go, maven, cargo, gems, ansible and terraform artifacts are size-capped, spooled past the stream threshold and single-flight (`nora-registry/src/registry/mod.rs`) | open | artifact-streaming. Global buffered cap #176; Maven artifacts streamed #186. |
-| A100 | low | outbound-requests | A file host a PyPI index names is fetched through the guarded client: no private address on any hop unless allowed (`nora-registry/src/registry/pypi.rs`) | open | index-named-urls. Filename from the query fixed #165. |
-| A101 | medium | name-ownership | A PyPI project name belongs to one side: an upload outside `curation.internal_namespaces` is refused when an upstream lists the project (`nora-registry/src/registry/pypi.rs`) | open | pypi-hosted. Upload stops the upstream merge since #195 (R4-R04). |
-| A102 | unrated | release-age-quarantine | Versions the public-ID sync brings in pass the same release-age cooldown as proxied ones (`maestra/scripts/import/enumerate.py`) | open | import-scripts |
-| A103 | unrated | ci-release-scripts | The scheduled sync installs hash-pinned dependencies in the job that holds the registry write identity (`.github/workflows/maestra-sync-public-ids.yml`) | open | import-scripts |
-| A104 | low | outbound-requests | The Terraform upstream credential goes only to its own origin, and URLs named by upstream content are fetched from public addresses only (`nora-registry/src/registry/terraform.rs`) | open | index-named-urls |
-| A105 | unrated | url-normalization | The Terraform network mirror answers only for the origin hostnames it is configured for (`nora-registry/src/registry/terraform.rs`) | open | terraform-mirror-signing |
-| A106 | low | cache-fill-import | A Terraform provider file is stored only from the URL its own cached metadata names (`nora-registry/src/registry/terraform.rs`) | open | index-named-urls |
-| A107 | low | url-normalization | In the Go, Maven, npm and PyPI proxies the coordinate curation judges is byte for byte the one the upstream is asked for (`nora-registry/src/validation.rs`) | open | url-path-bytes |
-| B01 | low | outbound-requests | Same invariant as A100 and A034 (`nora-registry/src/registry/pypi.rs`) | open | index-named-urls. Dup of A100, A034. |
-| B02 | low | outbound-requests | Same invariant as A014 (`nora-registry/src/registry/docker_auth.rs`) | open | docker-upstream-auth. Dup of A014. |
-| B03 | low | url-normalization | Same invariant as A107 (`nora-registry/src/validation.rs`) | open | url-path-bytes. Dup of A107. |
-| B04 | info | ui-pages | UI pages hand data to scripts through `data-*` attributes or a JSON encoder, never HTML-escaped into script source (`nora-registry/src/ui/templates.rs`) | open | ui-hardening |
-| B05 | info | resource-limits | Unauthenticated `/api/tokens*` bodies are read under a small cap (`nora-registry/src/auth/token_routes.rs`) | open | token-hardening |
-| B06 | low | resource-limits | Read paths cost bounded work per request (`nora-registry/src/rate_limit.rs`) | open | breaker-body-timeout. Dup of A060, A053, A085, A026; a global read limiter is not built (C58). |
-| B07 | info | auth-tokens-audit | Registry writes that take ambient Basic credentials refuse a cross-site browser request (`nora-registry/src/auth/mod.rs`) | open | auth-edge-headers |
-| B08 | info | ui-pages | Responses served over https carry Strict-Transport-Security (`nora-registry/src/main.rs`) | open | auth-edge-headers |
-| B09 | info | config-defaults | Reference proxy configs never silently redirect API clients from http to https (`deploy/traefik.yml`) | open | config-defaults-docs |
-| B10 | info | ui-pages | A 401 Basic challenge carries a Content-Type (`nora-registry/src/auth/mod.rs`) | open | auth-edge-headers |
-| B11 | info | other | A PyPI upload's content matches its extension (ZIP for wheels, gzip for `.tar.gz`) (`nora-registry/src/registry/pypi.rs`) | open | pypi-hosted |
-| B12 | info | other | The compensating controls for the absence of in-line content scanning are documented (ASVS V5.4.3) (`docs/`) | open | config-defaults-docs |
-| B13 | low | auth-tokens-audit | Same invariant as A023 (`nora-registry/src/auth/mod.rs`) | open | token-lifecycle. Dup of A023. |
-| B14 | info | auth-tokens-audit | An htpasswd password past bcrypt's 72-byte input is refused, never truncated (`nora-registry/src/auth/htpasswd.rs`) | open | auth-lockout |
-| B15 | medium | auth-tokens-audit | Same invariant as A089 (`nora-registry/src/tokens.rs`) | open | token-lifecycle. Dup of A089. |
-| B17 | info | auth-tokens-audit | An `nra_` token secret carries at least 128 bits from a CSPRNG (`nora-registry/src/tokens.rs`) | open | token-hardening |
-| B20 | info | deb-apk-index | The apk proxy requires or prefers RSA-SHA256 APKINDEX signatures over legacy SHA-1 (`nora-registry/src/registry/apk.rs`) | open | apk-index |
-| B21 | info | auth-tokens-audit | Signed Terraform download URLs use the RustCrypto `hmac` crate (`nora-registry/src/registry/terraform.rs`) | open | terraform-mirror-signing |
-| B23 | info | config-defaults | OIDC issuer and JWKS URIs and the Teleport JWKS URL are https (`nora-registry/src/config/mod.rs`, `nora-registry/src/auth/oidc.rs`) | open | oidc-role-glob |
-| B24 | info | config-defaults | The chart serves `/health` details and `/metrics` on the internal port by default (`maestra/charts/nora/values.yaml`) | open | config-defaults-docs |
-| B25 | info | auth-tokens-audit | A signed Terraform download URL lives no longer than a provider install needs (`nora-registry/src/registry/terraform.rs`) | open | terraform-mirror-signing |
-| B26 | info | auth-tokens-audit | Token mint and revoke failures answer a generic error; the storage error goes to the log only (`nora-registry/src/auth/token_routes.rs`, `nora-registry/src/admin.rs`, `nora-registry/src/ui/mod.rs`) | open | token-lifecycle |
-| B27 | none | config-defaults | The audit log and `NORA_LOG_FILE` are created owner-only (`nora-registry/src/audit.rs`, `nora-registry/src/main.rs`) | open | audit-file-mode |
-| B28 | none | config-defaults | The binary's default audit mode also sends records off-host (stderr) (`nora-registry/src/config/audit_cfg.rs`) | open | audit-file-mode |
-| B30 | info | auth-tokens-audit | Responses that carry a token are `Cache-Control: no-store` (`nora-registry/src/auth/token_routes.rs`, `nora-registry/src/auth/oidc_session.rs`) | open | token-hardening |
+| A001 | unrated | ci-release-scripts | Every base image and build tool of the upstream release path is pinned by digest or checksum (redos/astra stages, nfpm) (`Dockerfile`, `.github/workflows/release.yml`) | fixed #270 | release-supply-chain: nfpm checked by sha256, every Dockerfile `FROM` needs a digest. musl.cc archive fixed #151 (R4-T21); upstream `release.yml` stays disabled in the fork. The redos/astra stages are exempt by name: their pins stay with upstream. |
+| A002 | unrated | cache-fill-import | The Artifactory import adds as hosted only versions from the source feed; a public-registry version of an internal ID is never imported as hosted (`maestra/scripts/import/enumerate.py`) | fixed #268 | import-scripts |
+| A003 | unrated | ci-release-scripts | Auto-reland lands exactly the approved commit, never a later PR head (`.github/workflows/auto-reland.yml`) | fixed #270 | release-supply-chain |
+| A004 | low | ci-release-scripts | Auto-reland runs only base-branch code in the step that holds the reland token; PR content is data (`.github/workflows/auto-reland.yml`) | fixed #270 | release-supply-chain |
+| A005 | medium | name-ownership | A first cargo publish under a name the upstream serves is accepted only for `curation.internal_namespaces` (`nora-registry/src/registry/cargo_registry.rs`) | fixed #281 | dates-cargo-hosted |
+| A006 | medium | release-age-quarantine | A proxied crate version younger than cargo `min_release_age` is refused on download, whatever crate metadata was cached before (`nora-registry/src/registry/cargo_registry.rs`) | fixed #281 | dates-cargo-hosted |
+| A007 | unrated | auth-tokens-audit | A client behind a proxy that passes forwarding headers through cannot choose its rate-limit key or the logged `client_ip` (`nora-registry/src/auth/mod.rs`) | fixed #246 | teleport-listener |
+| A008 | unrated | ci-release-scripts | Release signature checks match the signer identity by an anchored pattern (`scripts/post-release-gate.sh`, `dist/install.sh`) | fixed #270 | release-supply-chain |
+| A009 | unrated | ci-release-scripts | install.sh stages files in a private temp directory, never under fixed shared `/tmp` names (`dist/install.sh`) | fixed #270 | release-supply-chain |
+| A010 | low | ci-release-scripts | install.sh installs a binary only after its signature verified; a failed, skipped or unavailable check aborts unless the operator opts out (`dist/install.sh`) | fixed #270 | release-supply-chain |
+| A011 | medium | name-ownership | A Docker push, mount or delete under a name routed to an upstream is refused unless the name is in `curation.internal_namespaces` (`nora-registry/src/registry/docker.rs`) | fixed #238 | docker-write-path |
+| A012 | low | resource-limits | A manifest PUT reads the referenced config blob under a small fixed byte cap (`nora-registry/src/registry/docker.rs`) | fixed #267 | docker-catalog-config |
+| A014 | low | outbound-requests | A Docker upstream's token endpoint is its own host or a configured token host, over https; the upstream credential goes nowhere else (`nora-registry/src/registry/docker_auth.rs`) | fixed #275 | docker-upstream-auth |
+| A015 | low | release-age-quarantine | A Docker Hub tag date dates only the index digests the tag record accounts for; any other digest keeps NORA's first-seen clock (`nora-registry/src/registry/docker_dates.rs`) | fixed #278 | docker-quarantine |
+| A016 | unrated | ci-release-scripts | The Maestra image is built, pushed and signed only for a release tag on `maestra/main` that passed CI, behind a protected release environment (`.github/workflows/maestra-release.yml`) | fixed #258 | maestra-release-gate. Ancestry check and CI on the tag commit fixed #151 (R4-T02); the environment and tag ruleset are repository settings. |
+| A017 | medium | name-ownership | A Maven deploy is accepted only under `curation.internal_namespaces` or `maven.hosted_groups`, checksum files included (`nora-registry/src/registry/maven.rs`) | fixed #282 | maven-hosted |
+| A018 | low | auth-tokens-audit | Audit records of state changes survive a retention that read traffic cannot shorten (`nora-registry/src/audit.rs`) | fixed #253 | audit-file-mode |
+| A019 | low | auth-tokens-audit | After the lockout threshold no further password is checked until the lockout ends, however concurrent the attempts (`nora-registry/src/auth/mod.rs`) | fixed #245 | auth-lockout |
+| A020 | low | auth-tokens-audit | A log line never carries credential material, also when a token arrives in the Basic username (`nora-registry/src/auth/mod.rs`) | fixed #245 | auth-lockout |
+| A021 | medium | auth-tokens-audit | An OIDC `namespace_scope` entry grants writes only in the registry format it names (`nora-registry/src/auth/namespace.rs`) | fixed #305 | oidc-namespace-scope |
+| A022 | unrated | auth-tokens-audit | An OIDC role-rule wildcard matches inside one `:` field of `sub`; only a trailing `*` spans fields (`nora-registry/src/auth/oidc.rs`) | fixed #239 | oidc-role-glob |
+| A023 | unrated | auth-tokens-audit | A token owner key is qualified by its identity source, so Teleport, htpasswd, OIDC and admin-minted owners never share a name (`nora-registry/src/auth/teleport.rs`) | fixed #284 | token-lifecycle |
+| A024 | low | auth-tokens-audit | Every token revoke writes an audit record with caller, route, owner and token id (`nora-registry/src/auth/token_routes.rs`, `nora-registry/src/ui/mod.rs`) | fixed #284 | token-lifecycle |
+| A025 | low | auth-tokens-audit | `nora restore` never makes a revoked token valid again (`nora-registry/src/backup.rs`) | fixed #262 | token-hardening |
+| A026 | unrated | outbound-requests | The shared upstream circuit breaker counts upstream faults only, not a body deadline missed because of the object a reader chose (`nora-registry/src/registry/mod.rs`) | fixed #256 | breaker-body-timeout |
+| A027 | low | config-defaults | A config file that is present but unreadable or invalid stops the start with `EXIT_CONFIG`, never falls back to defaults (`nora-registry/src/config/mod.rs`) | fixed #257 | config-defaults-docs |
+| A028 | low | other | An unreadable stored manifest keeps at most its own repository's objects; it never switches Docker GC off for the others (`nora-registry/src/gc.rs`) | fixed #243 | docker-gc-mark. Push and upstream cache accept only manifests since #156. |
+| A029 | medium | resource-limits | The Docker GC mark phase keeps referenced digests, not manifest documents: its memory does not grow with manifest size (`nora-registry/src/gc.rs`) | fixed #243 | docker-gc-mark |
+| A030 | low | multi-process | GC never deletes a blob a stored manifest references, also with two processes on one bucket (`nora-registry/src/gc.rs`) | fixed #280 | docker-gc-handshake. Same-process variant fixed #153, #217. |
+| A031 | low | cache-fill-import | An npm tarball written by `nora import` has no proxy provenance or stale `.sha256` sidecar: it is served and never evicted as proxy cache (`nora-registry/src/import/transfer.rs`) | fixed #304 | fill-hosted-races. The buffered-tarball 500 fixed #164. |
+| A032 | low | cache-fill-import | A PyPI file written by `nora import` is never evicted as proxy cache (`nora-registry/src/import/transfer.rs`, `nora-registry/src/gc.rs`) | fixed #304 | fill-hosted-races |
+| A033 | low | multi-process | A hosted version answered 200/201 keeps its bytes and its listing whichever process took the push: the publishing write is create-only or compare-and-swap in storage (`nora-registry/src/registry/nuget/hosted.rs`, `nora-registry/src/registry/pypi.rs`) | fixed #277, #326 | storage-cas-primitives (#277: primitives + NuGet), storage-cas-adopters (#326: PyPI, cargo, Maven) |
+| A034 | low | outbound-requests | No upstream fetch follows a redirect hop to a loopback, private, link-local or metadata address unless private hosts are allowed (`nora-registry/src/main.rs`) | fixed #236 | outbound-guard-core |
+| A035 | low | cache-fill-import | A proxy cache fill of an immutable file is create-only: it never replaces a hosted artifact written meanwhile (`nora-registry/src/registry/cargo_registry.rs`, `nora-registry/src/registry/maven.rs`) | fixed #281, #282, #325 | dates-cargo-hosted (#281: cargo), maven-hosted (#282: Maven); spooled fills create-only in the store #325. Maven buffered fills fixed #186. |
+| A036 | low | release-age-quarantine | A Galaxy collection younger than `min_release_age` is refused whether or not its metadata is cached (`nora-registry/src/registry/ansible.rs`) | fixed #287 | dates-ansible |
+| A037 | medium | url-normalization | A cached Galaxy listing is keyed on every query value NORA forwards, and only an allowlisted query NORA re-serialises reaches the upstream (`nora-registry/src/registry/ansible.rs`) | fixed #287 | dates-ansible |
+| A038 | unrated | release-age-quarantine | apk release age and quarantine date a version no earlier than NORA's first sight of it (`nora-registry/src/registry/apk.rs`) | fixed #266 | apk-index |
+| A039 | low | release-age-quarantine | A Conan file is dated by its own revision; an undated revision is held by NORA's first-seen clock (`nora-registry/src/registry/conan.rs`) | fixed #288 | dates-conan-pub |
+| A040 | low | url-normalization | The CPAN path curation judges is byte for byte the one the upstream is asked for, under the configured prefix (`nora-registry/src/registry/cpan.rs`) | fixed #233 | url-path-bytes |
+| A041 | low | deb-apk-index | A hosted deb upload path or repository name with a control character is refused: one upload is one stanza (`nora-registry/src/registry/deb.rs`) | fixed #233 | url-path-bytes |
+| A042 | low | deb-apk-index | A built deb suite is reused for `metadata_ttl`; a permanent namespace hold does not force rebuilds (`nora-registry/src/registry/deb_proxy.rs`) | fixed #298 | deb-rule-holds |
+| A043 | low | deb-apk-index | Only an absent deb first-seen ledger is first sight; an unreadable or unparsable one fails the rebuild and keeps every hold (`nora-registry/src/registry/deb_proxy.rs`) | fixed #276 | deb-generation-guard |
+| A044 | low | release-age-quarantine | A deb pool file of a tracked suite that NORA has not dated is not served as dated (`nora-registry/src/registry/deb_proxy.rs`) | fixed #306 | deb-undated-pool |
+| A045 | low | release-age-quarantine | Every proxied .deb and listed stanza passes the full curation chain (namespace, blocklist, allowlist, age), not only held versions (`nora-registry/src/registry/deb_proxy.rs`) | fixed #298 | deb-rule-holds |
+| A046 | low | release-age-quarantine | A held .deb is refused under every request path that reaches the upstream as that file (`nora-registry/src/registry/os_repo.rs`) | fixed #233 | url-path-bytes |
+| A047 | low | release-age-quarantine | A deb stanza is dated by its content: new bytes under a known Filename are a new version (`nora-registry/src/registry/deb_proxy.rs`) | fixed #330 | deb-content-digest |
+| A048 | low | release-age-quarantine | A deb version keeps the date NORA gave it, and a suite refresh never steps back to an older upstream index (`nora-registry/src/registry/deb_proxy.rs`) | fixed #276 | deb-generation-guard |
+| A049 | low | release-age-quarantine | A held deb version stays held until it matures or is allow-listed, across failed reads and skipped indexes in a rebuild (`nora-registry/src/registry/deb_proxy.rs`) | fixed #276 | deb-generation-guard |
+| A050 | low | deb-apk-index | An upstream InRelease verifies only with an unrevoked, unexpired signing-capable key and an unexpired signature (`nora-registry/src/registry/deb_proxy.rs`) | fixed #241 | deb-keyring |
+| A051 | low | deb-apk-index | Each deb proxy verifies with its own key set, and a Release whose Suite/Codename is not the requested suite is refused (`nora-registry/src/registry/deb_proxy.rs`) | fixed #241 | deb-keyring |
+| A052 | low | auth-tokens-audit | A Docker push, mount or delete audit record names the authenticated principal (`nora-registry/src/registry/docker.rs`) | fixed #238 | docker-write-path |
+| A053 | unrated | resource-limits | `/v2/_catalog` and its UI variants cost bounded work per request: no storage listing per call (`nora-registry/src/registry/docker.rs`, `nora-registry/src/ui/api.rs`) | fixed #267 | docker-catalog-config |
+| A055 | low | resource-limits | Upstream-chosen bodies (Docker token answer, date-lookup answers) are refused past a byte cap counted after decoding (`nora-registry/src/registry/docker_auth.rs`, `nora-registry/src/registry/docker_dates.rs`) | fixed #235, #275 | docker-upstream-auth (#275: token, Docker dates), upstream-date-memo (#235: gems, Terraform, Maven). Proxied manifest cap fixed #156, #207. |
+| A056 | low | name-ownership | A blob mount from a source name curation refuses on GET degrades to an upload session (`nora-registry/src/registry/docker.rs`) | fixed #238 | docker-write-path |
+| A058 | low | release-age-quarantine | While the quarantine ledger is not fully loaded, a cached digest without a record is unknown: never `mature`, never admitted under enforce (`nora-registry/src/registry/docker.rs`, `nora-registry/src/digest_quarantine.rs`) | fixed #278 | docker-quarantine |
+| A059 | low | release-age-quarantine | The number of digests one proxied manifest registers in the quarantine ledger is bounded (`nora-registry/src/registry/docker.rs`) | fixed #278 | docker-quarantine. Byte cap on the manifest read fixed #156. |
+| A060 | low | resource-limits | Docker blob fills are bounded like the artifact spool: size cap, byte budget, free-space floor, concurrency limit (`nora-registry/src/registry/docker/upstream.rs`) | fixed #302 | spool-docker-fill |
+| A061 | low | outbound-requests | Docker blob bytes reach a reader before digest verification only from an address the outbound guard allows (`nora-registry/src/registry/docker/upstream.rs`) | fixed #236, #302 | spool-docker-fill (#302); the redirect variant is closed by outbound-guard-core (#236, A034). |
+| A062 | low | resource-limits | The upstream bearer-token cache is bounded: expired entries dropped, a maximum size (`nora-registry/src/registry/docker_auth.rs`) | fixed #275 | docker-upstream-auth |
+| A063 | low | release-age-quarantine | A proxied gem whose release date is unknown is decided by the registry's unknown-date policy, never served as old (`nora-registry/src/registry/gems.rs`) | fixed #286 | dates-gems |
+| A064 | low | release-age-quarantine | A GitHub release asset is dated by the asset itself (the later of release and asset dates) for release age and quarantine (`nora-registry/src/registry/github.rs`) | fixed #269 | github-releases |
+| A065 | low | outbound-requests | Unknown GitHub releases cost at most one API call per release per TTL, and a rate-limit refusal stops further calls (`nora-registry/src/registry/github.rs`) | fixed #269 | github-releases |
+| A066 | unrated | release-age-quarantine | Go release age and quarantine first-seen are dated no earlier than NORA's first sight of the version (`nora-registry/src/registry/go.rs`) | fixed #234 | dates-go-judged |
+| A067 | low | release-age-quarantine | Under enforce, a Go, Ansible or Terraform version is dated before the download decision whatever file comes first; an unknown date follows the unknown-date policy (`nora-registry/src/registry/go.rs`, `nora-registry/src/curation.rs`) | fixed #234, #287, #300 | dates-go-judged (#234: Go), dates-ansible (#287), dates-terraform (#300) |
+| A068 | low | release-age-quarantine | A chart version first seen in a refreshed index is dated no earlier than that first sight, whatever `created` says (`nora-registry/src/registry/helm.rs`) | fixed #303 | helm-first-sight |
+| A069 | low | resource-limits | Hugging Face fill temp files count against `server.spool_max_mb` with a free-space floor (`nora-registry/src/registry/hf.rs`) | fixed #248 | spool-uploads-hf |
+| A070 | low | release-age-quarantine | A Maven Central artifact whose date lookup gave no date follows the unknown-date policy, never served as old (`nora-registry/src/registry/maven.rs`) | fixed #285 | maven-central-dates |
+| A071 | low | resource-limits | A spooled artifact's reservation stays counted until its response body is sent or dropped, and a stalled reader is cut off (`nora-registry/src/registry/mod.rs`) | fixed #254, #265 | spool-hold (#254: held spool), conn-idle-deadline (#265: stall timeout) |
+| A072 | low | resource-limits | Buffered publish bodies share a byte budget, and a writer outside its scope is refused before the body is read where the URL names the coordinate (`nora-registry/src/registry/mod.rs`) | fixed #237 | publish-body-budget. PyPI text fields capped #165. |
+| A073 | medium | resource-limits | A request with no valid credential is answered without reading its body, npm `-/user/*` included (`nora-registry/src/registry/npm.rs`) | fixed #237 | publish-body-budget |
+| A075 | low | cache-fill-import | An npm proxy fill never overwrites a version published while it ran, and a published tarball is never proxy cache (`nora-registry/src/registry/npm.rs`, `nora-registry/src/gc.rs`) | fixed #304 | fill-hosted-races |
+| A076 | low | multi-process | A NuGet ID with a hosted state document in storage is hosted in every process: never proxied upstream, never hidden (`nora-registry/src/registry/nuget/hosted.rs`) | fixed #247 | nuget-hosted-reads |
+| A077 | low | release-age-quarantine | A pub archive with an unknown release date is dated first or decided by the unknown-date policy (`nora-registry/src/registry/pub_dart.rs`) | fixed #288 | dates-conan-pub |
+| A078 | low | cache-fill-import | A PyPI fill writes the file and all its records as one group under the file's publish lock (`nora-registry/src/registry/pypi.rs`) | fixed #304 | fill-hosted-races |
+| A079 | low | ui-pages | Every value in the PyPI project page is escaped for its position; a project name outside the PEP 503 alphabet is refused on upload (`nora-registry/src/registry/pypi.rs`) | fixed #273 | pypi-hosted |
+| A080 | low | resource-limits | Raw upload temp files take a spool reservation under `server.spool_max_mb` with a free-space floor (`nora-registry/src/registry/raw.rs`) | fixed #248 | spool-uploads-hf |
+| A081 | low | release-age-quarantine | An RPM proxy path holds no URL delimiter, whitespace or control byte, so every request for a package file passes the quarantine (`nora-registry/src/registry/os_repo.rs`, `nora-registry/src/registry/rpm.rs`) | fixed #233 | url-path-bytes |
+| A082 | low | release-age-quarantine | A Terraform provider version whose date lookup gave no date follows the unknown-date policy on every path (`nora-registry/src/registry/terraform.rs`) | fixed #300 | dates-terraform |
+| A083 | low | release-age-quarantine | Terraform module versions are dated before the download decision, or decided as undated (`nora-registry/src/registry/terraform.rs`) | fixed #300 | dates-terraform |
+| A084 | unrated | auth-tokens-audit | An authenticated registry response is never marked `public` for shared caches (`nora-registry/src/auth/mod.rs`) | fixed #255 | auth-edge-headers |
+| A085 | unrated | outbound-requests | Upstream date lookups are shared and memoised: at most one lookup per name per TTL, whatever the read rate (`nora-registry/src/registry/terraform.rs`, `nora-registry/src/registry/gems.rs`, `nora-registry/src/registry/maven.rs`) | fixed #235 | upstream-date-memo. Maven Last-Modified first fixed #160. |
+| A086 | low | deb-apk-index | A deb or apk refresh that yields an index older than the current build is refused (`nora-registry/src/registry/deb_proxy.rs`, `nora-registry/src/registry/apk.rs`) | fixed #266, #276 | apk-index (#266: apk), deb-generation-guard (#276: deb) |
+| A087 | medium | resource-limits | A connection that makes no progress on a request or response body for a configured time is closed and frees its slot (`nora-registry/src/server_conn.rs`) | fixed #265 | conn-idle-deadline |
+| A089 | medium | auth-tokens-audit | Every token can be listed and revoked through an audited admin route, and tokens minted from a UI identity carry a lifetime ceiling (`nora-registry/src/admin.rs`, `nora-registry/src/auth/mod.rs`) | fixed #284 | token-lifecycle |
+| A090 | low | ui-pages | The base-path rewrite applies only to NORA's own UI pages and Swagger initializer; registry downloads stream unmodified (`nora-registry/src/ui/mod.rs`) | fixed #263 | ui-hardening |
+| A091 | medium | name-ownership | An npm publish creates a package only under `curation.internal_namespaces` or a name already published here (`nora-registry/src/registry/npm.rs`) | fixed #283 | npm-publish |
+| A092 | unrated | resource-limits | npm version documents, readme and the assembled packument are size-bounded (`nora-registry/src/registry/npm.rs`) | fixed #283 | npm-publish |
+| A093 | low | name-ownership | An npm GET stores upstream data only under the cache keys of the package it names (`nora-registry/src/registry/npm.rs`) | fixed #233 | url-path-bytes |
+| A094 | low | release-age-quarantine | With trusted upstream dates and enforced `min_release_age`, a young proxied npm tarball is refused on every download, the first included (`nora-registry/src/registry/npm.rs`) | fixed #259 | npm-release-dates |
+| A095 | low | url-normalization | NuGet flat-container answers 400 for an id or version that is not NuGet syntax: policy, storage key and upstream URL name one package (`nora-registry/src/registry/nuget.rs`) | fixed #233 | url-path-bytes |
+| A096 | medium | name-ownership | A NuGet version the registry serves as its own, imported included, is immutable, and a push never drops an ID's other versions (`nora-registry/src/registry/nuget/hosted.rs`) | fixed #244 | nuget-hosted-ownership |
+| A097 | medium | name-ownership | A first NuGet push of an ID outside `curation.internal_namespaces` needs an Admin token (`nora-registry/src/registry/nuget/hosted.rs`) | fixed #244 | nuget-hosted-ownership |
+| A098 | low | outbound-requests | No search or autocomplete request naming an internal-namespace ID (any `q` term or `id`) is forwarded upstream (`nora-registry/src/registry/nuget.rs`, `nora-registry/src/registry/nuget/hosted.rs`) | fixed #247 | nuget-hosted-reads |
+| A099 | low | resource-limits | Proxied go, maven, cargo, gems, ansible and terraform artifacts are size-capped, spooled past the stream threshold and single-flight (`nora-registry/src/registry/mod.rs`) | fixed #325 | artifact-streaming. Global buffered cap #176; Maven artifacts streamed #186. |
+| A100 | low | outbound-requests | A file host a PyPI index names is fetched through the guarded client: no private address on any hop unless allowed (`nora-registry/src/registry/pypi.rs`) | fixed #279 | index-named-urls. Filename from the query fixed #165. |
+| A101 | medium | name-ownership | A PyPI project name belongs to one side: an upload outside `curation.internal_namespaces` is refused when an upstream lists the project (`nora-registry/src/registry/pypi.rs`) | fixed #273 | pypi-hosted. Upload stops the upstream merge since #195 (R4-R04). |
+| A102 | unrated | release-age-quarantine | Versions the public-ID sync brings in pass the same release-age cooldown as proxied ones (`maestra/scripts/import/enumerate.py`) | fixed #268 | import-scripts |
+| A103 | unrated | ci-release-scripts | The scheduled sync installs hash-pinned dependencies in the job that holds the registry write identity (`.github/workflows/maestra-sync-public-ids.yml`) | fixed #268 | import-scripts |
+| A104 | low | outbound-requests | The Terraform upstream credential goes only to its own origin, and URLs named by upstream content are fetched from public addresses only (`nora-registry/src/registry/terraform.rs`) | fixed #279 | index-named-urls |
+| A105 | unrated | url-normalization | The Terraform network mirror answers only for the origin hostnames it is configured for (`nora-registry/src/registry/terraform.rs`) | fixed #260 | terraform-mirror-signing |
+| A106 | low | cache-fill-import | A Terraform provider file is stored only from the URL its own cached metadata names (`nora-registry/src/registry/terraform.rs`) | fixed #279 | index-named-urls |
+| A107 | low | url-normalization | In the Go, Maven, npm and PyPI proxies the coordinate curation judges is byte for byte the one the upstream is asked for (`nora-registry/src/validation.rs`) | fixed #233 | url-path-bytes |
+| B01 | low | outbound-requests | Same invariant as A100 and A034 (`nora-registry/src/registry/pypi.rs`) | fixed #279 | index-named-urls. Dup of A100, A034. |
+| B02 | low | outbound-requests | Same invariant as A014 (`nora-registry/src/registry/docker_auth.rs`) | fixed #275 | docker-upstream-auth. Dup of A014. |
+| B03 | low | url-normalization | Same invariant as A107 (`nora-registry/src/validation.rs`) | fixed #233 | url-path-bytes. Dup of A107. |
+| B04 | info | ui-pages | UI pages hand data to scripts through `data-*` attributes or a JSON encoder, never HTML-escaped into script source (`nora-registry/src/ui/templates.rs`) | fixed #263 | ui-hardening |
+| B05 | info | resource-limits | Unauthenticated `/api/tokens*` bodies are read under a small cap (`nora-registry/src/auth/token_routes.rs`) | fixed #262 | token-hardening |
+| B06 | low | resource-limits | Read paths cost bounded work per request (`nora-registry/src/rate_limit.rs`) | fixed #256 | breaker-body-timeout. Dup of A060, A053, A085, A026; a global read limiter is not built (C58). |
+| B07 | info | auth-tokens-audit | Registry writes that take ambient Basic credentials refuse a cross-site browser request (`nora-registry/src/auth/mod.rs`) | fixed #255 | auth-edge-headers |
+| B08 | info | ui-pages | Responses served over https carry Strict-Transport-Security (`nora-registry/src/main.rs`) | fixed #255 | auth-edge-headers |
+| B09 | info | config-defaults | Reference proxy configs never silently redirect API clients from http to https (`deploy/traefik.yml`) | fixed #257 | config-defaults-docs |
+| B10 | info | ui-pages | A 401 Basic challenge carries a Content-Type (`nora-registry/src/auth/mod.rs`) | fixed #255 | auth-edge-headers |
+| B11 | info | other | A PyPI upload's content matches its extension (ZIP for wheels, gzip for `.tar.gz`) (`nora-registry/src/registry/pypi.rs`) | fixed #273 | pypi-hosted |
+| B12 | info | other | The compensating controls for the absence of in-line content scanning are documented (ASVS V5.4.3) (`docs/`) | fixed #257 | config-defaults-docs |
+| B13 | low | auth-tokens-audit | Same invariant as A023 (`nora-registry/src/auth/mod.rs`) | fixed #284 | token-lifecycle. Dup of A023. |
+| B14 | info | auth-tokens-audit | An htpasswd password past bcrypt's 72-byte input is refused, never truncated (`nora-registry/src/auth/htpasswd.rs`) | fixed #245 | auth-lockout |
+| B15 | medium | auth-tokens-audit | Same invariant as A089 (`nora-registry/src/tokens.rs`) | fixed #284 | token-lifecycle. Dup of A089. |
+| B17 | info | auth-tokens-audit | An `nra_` token secret carries at least 128 bits from a CSPRNG (`nora-registry/src/tokens.rs`) | fixed #262 | token-hardening |
+| B20 | info | deb-apk-index | The apk proxy requires or prefers RSA-SHA256 APKINDEX signatures over legacy SHA-1 (`nora-registry/src/registry/apk.rs`) | fixed #266 | apk-index |
+| B21 | info | auth-tokens-audit | Signed Terraform download URLs use the RustCrypto `hmac` crate (`nora-registry/src/registry/terraform.rs`) | fixed #260 | terraform-mirror-signing |
+| B23 | info | config-defaults | OIDC issuer and JWKS URIs and the Teleport JWKS URL are https (`nora-registry/src/config/mod.rs`, `nora-registry/src/auth/oidc.rs`) | fixed #239 | oidc-role-glob |
+| B24 | info | config-defaults | The chart serves `/health` details and `/metrics` on the internal port by default (`maestra/charts/nora/values.yaml`) | fixed #257 | config-defaults-docs |
+| B25 | info | auth-tokens-audit | A signed Terraform download URL lives no longer than a provider install needs (`nora-registry/src/registry/terraform.rs`) | fixed #260 | terraform-mirror-signing |
+| B26 | info | auth-tokens-audit | Token mint and revoke failures answer a generic error; the storage error goes to the log only (`nora-registry/src/auth/token_routes.rs`, `nora-registry/src/admin.rs`, `nora-registry/src/ui/mod.rs`) | fixed #284 | token-lifecycle |
+| B27 | none | config-defaults | The audit log and `NORA_LOG_FILE` are created owner-only (`nora-registry/src/audit.rs`, `nora-registry/src/main.rs`) | fixed #253 | audit-file-mode |
+| B28 | none | config-defaults | The binary's default audit mode also sends records off-host (stderr) (`nora-registry/src/config/audit_cfg.rs`) | fixed #253 | audit-file-mode |
+| B30 | info | auth-tokens-audit | Responses that carry a token are `Cache-Control: no-store` (`nora-registry/src/auth/token_routes.rs`, `nora-registry/src/auth/oidc_session.rs`) | fixed #262 | token-hardening |
+
+## Security audit fix review (78)
+
+Five review passes over the merged fixes of the security audit: `R01`–`R75`, `On` = the PR reviewed; `T01`–`T03` are test flakes found during the campaign. Each Finding states the invariant, not the defect. Fixed in #289-#294, #296, #297, #299, #307, #308, #322, #323, #331, #333-#339. Open rows wait on an owner decision.
+
+Counts: fixed 73, open 5 (total 78).
+
+| ID | Sev | On | Finding | Status | Notes |
+|---|---|---|---|---|---|
+| R01 | major | #235 | A memoised date answer that lacks a wanted version never dates it as old: the version is held as released now until a lookup dates it | fixed #293 |  |
+| R02 | major | #238 | A push of the bare twin of a routed Docker name never changes what pullers of the routed name get, unless the name is internal | fixed #294 |  |
+| R03 | major | #257 | A SIGHUP reload never replaces a file-defined policy with defaults, and an env-only start can always reload | fixed #290 |  |
+| R04 | major | #258 | The release workflow's comments state where the release boundary actually is | fixed #289 |  |
+| R05 | major | #266 | A generation guard orders upstream indexes only by times NORA's clock can vouch for; a future build time cannot freeze the index | fixed #291 |  |
+| R06 | minor | #235 | The release-date memo bounds each registry on its own; one registry never evicts another's keys or an in-flight lookup | fixed #293 |  |
+| R07 | minor | #236 | The outbound guard also covers endpoints named by upstream content, IP literals included | fixed #297 |  |
+| R08 | minor | #236 | Only the configured outbound proxies are resolved outside the guard; hosts that bypass a proxy are still guarded | fixed #297 |  |
+| R09 | minor | #236 | Every configured upstream the guard would refuse is named at startup, loopback names included | fixed #297 |  |
+| R10 | minor | #237 | The effective buffered-publish cap is never cut silently: start warns when the in-flight budget caps it | fixed #290 |  |
+| R11 | minor | #241 | A deb signing subkey verifies an `InRelease` only while its primary key is unexpired too | fixed #291 |  |
+| R12 | minor | #241 | The deb `Suite`/`Codename` check accepts what apt accepts: no suite named, or a configured alias | fixed #291 |  |
+| R13 | minor | #243 | A test fails if the Docker GC mark phase holds parsed manifests again (A029) | fixed #294 |  |
+| R14 | minor | #244 | An audit-mode OIDC namespace scope does not count as a scope for claiming a proxied NuGet ID | fixed #296 |  |
+| R15 | minor | #246 | Every listener, the Teleport one included, drains for `server.shutdown_timeout` from the shutdown signal | fixed #299 |  |
+| R16 | minor | #248 | Start names the Hugging Face files the artifact cap and spool budget keep out of the cache | fixed #299 |  |
+| R17 | minor | #255 | An answer to a request carrying the bypass token is never `Cache-Control: public`, in every auth mode | fixed #290 |  |
+| R18 | minor | #258 | A release builds, pushes and signs exactly the commit its ancestry check and CI ran on | fixed #289 |  |
+| R19 | minor | #259 | A tarball of a version the npm packument does not list costs one packument fetch, not two | fixed #293 |  |
+| R20 | minor | #262 | A revoked token stays revoked across a plain restore, also after a failed restore left its marker | fixed #299 |  |
+| R21 | minor | #265 | A connection waiting on a client that does not read is closed at `server.body_idle_timeout`, single-frame responses included | fixed #299 |  |
+| R22 | minor | #267 | Ansible UI root and namespace pages read the repository index, not the whole download prefix (A053) | fixed #294 | The collection version page still lists the download prefix (flat storage layout). |
+| R23 | minor | #267 | Maven and Go UI directory pages read the index at every depth; only leaf pages list storage (A053) | fixed #294 |  |
+| R24 | minor | #268 | A NuGet version held only by `nora import` records can be unlisted and relisted | fixed #296 |  |
+| R25 | minor | #268 | The import script pushes only bytes it can check against a source digest, npm included | fixed #296 |  |
+| R26 | minor | #268 | The hash-pinned install guard covers every pip spelling it claims to | fixed #289 |  |
+| R27 | minor | #270 | The reland guard trusts only approvals by reviewers with write access | fixed #289 |  |
+| R28 | minor | #270 | The `FROM` digest check covers every Dockerfile a release builds from | fixed #289 |  |
+| R29 | major | #283 | An npm deprecate keeps the version-document and packument size bounds (A092) | fixed #308 |  |
+| R30 | minor | #275 | Every Docker Hub host gets the built-in token server | fixed #322 |  |
+| R31 | minor | #275 | A `token_hosts` entry with the default port matches its realm | fixed #322 |  |
+| R32 | minor | #275 | An upstream configured through the environment can list its token hosts | fixed #322 |  |
+| R33 | minor | #276 | A deb suite is rebuilt only from a state NORA has read; an unreadable `state.json` is never "no build" | fixed #323 |  |
+| R34 | minor | #278 | A Docker Hub tag date never reaches attestation entries no tag lists (A015) | fixed #322 |  |
+| R35 | minor | #279 | File URLs an upstream names keep the private-address guard and use the configured outbound proxy | fixed #323 |  |
+| R36 | minor | #280 | The cross-process GC handshake fails closed when storage does not answer for a marker | fixed #322 |  |
+| R37 | minor | #280 | An explicit blob `DELETE` checks the same cross-process confirmation as the GC sweep | fixed #322, #335 | Blobs of any age confirmed in storage by #335 (R57). |
+| R38 | minor | #282 | A SNAPSHOT deploy's version metadata counts as its artifact coordinate for the hosted check | fixed #308 |  |
+| R39 | minor | #283 | A name listed in `npm.import_embedded` passes the first-publish claim check | fixed #308 |  |
+| R40 | minor | #286 | Only a real 404 means the upstream does not know a name; any other 4xx is no answer and follows `unknown_date` | fixed #307 |  |
+| R41 | minor | #287 | An Ansible tarball is dated by every cached versions listing page, `?limit=N` included | fixed #307 |  |
+| R42 | minor | #287 | Under `unknown_date = "log"` a cached copy's write time is not a release date | fixed #307 |  |
+| R43 | minor | #288 | The pub listing refresh on download goes through the shared date memo | fixed #307 |  |
+| R44 | minor | #299 | The HTTP/2 keep-alive close never cuts a connection still moving data or holding an open stream | fixed #333 |  |
+| R45 | minor | #299 | A token written back by `restore --include-tokens` stays valid through every later plain restore | fixed #333 |  |
+| R46 | minor | #299 | A resumed plain restore never writes back a token record that is gone since, also without a revocation mark | fixed #333 |  |
+| R47 | major | #298 | Deb name and version rules apply to every download from the moment they load, and suites rebuild under new rules | fixed #334 |  |
+| R48 | major | #298 | An undated deb pool file is judged by its name rules whatever its architecture or extension | fixed #334 |  |
+| R49 | minor | #330 | The cached copy of changed deb content is dropped only after the new hold is committed | fixed #334 |  |
+| R50 | minor | #298 | Config validation rejects only deb rules an unfiltered apt proxy would fail to enforce | fixed #334 |  |
+| R51 | minor | #303 | A cached chart in a `trust_created` repo is dated by the digest of the bytes NORA serves | fixed #336 |  |
+| R52 | minor | #303 | A chart version that leaves the index and returns with the same digest keeps its date | fixed #336 |  |
+| R53 | minor | #300 | The Terraform module date lookup is memoised and charged to the dates breaker | fixed #336 |  |
+| R54 | minor | #304 | A proxy fill never replaces bytes another writer committed under the same key, nor writes its records beside them | fixed #335 |  |
+| R55 | minor | #304 | A spooled immutable proxy fill is create-only in the store itself | fixed #335 | True since #325; #335 adds the regression test. |
+| R56 | minor | #304 | An npm tarball fill never holds the package publish lock across its upload | fixed #335 |  |
+| R57 | minor | #322 | With `gc.enabled`, a blob confirmed to a client is confirmed in storage whatever its age | fixed #335 |  |
+| R58 | minor | #326 | Of two uploads replacing one foreign PyPI file through two processes, at most one succeeds | fixed #335 |  |
+| R59 | minor | #325 | Same item as R60 | fixed #337 | First reported on #325; confirmed as R60. |
+| R60 | minor | #325 | A create-only write never replaces an existing key on an S3 endpoint that ignores the R2 copy header | fixed #337 | Such endpoints take a HEAD before the copy, counted in `nora_storage_conditional_fallback_total`. |
+| R61 | major | #325 | deb and rpm pull-through packages are spooled above the stream threshold and share one upstream fetch (A099) | fixed #338 |  |
+| R62 | minor | #334 | A deb hold committed on one replica reaches downloads on every replica without delay | open | Owner decision. Holds are cached per replica for 30 s. |
+| R63 | minor | #325 | Same as R60 | fixed #337 |  |
+| R64 | minor | #334 | The post-download deb hold recheck sees holds committed on another replica | open | Owner decision. Same 30 s per-replica hold cache as R62. |
+| R65 | minor | #333 | The token revocation-mark design is no larger than its goal needs | open | Owner decision. Simpler mark design proposed. |
+| R66 | major | #334 | A dated deb pool file is judged by its stanza name and version, not by a name parsed from the file name | fixed #338 |  |
+| R67 | minor | #334 | A deb download on another replica never serves new content before its hold is seen there | open | Owner decision. Same 30 s per-replica hold cache as R62. |
+| R68 | minor | #334 | A test covers the deb hold recheck through the download path end to end | fixed #338 |  |
+| R69 | minor | #325 | Same as R60 | fixed #337 |  |
+| R70 | minor | #336 | A kept chart digest counts its 90-day retention from its latest departure from the index | fixed #339 |  |
+| R71 | minor | #338 | A deb or rpm cache hit is streamed, not read whole | open | Owner decision. Same as go, cargo and gems since #325; streaming cache hits is one change for all formats. |
+| R72 | minor | #338 | A deb pool file is judged by a file-name parse only when the name splits as `name_version_arch` | fixed #339 |  |
+| R73 | minor | #336 | Same as R70 | fixed #339 |  |
+| R74 | minor | #336 | Same as R70 | fixed #339 |  |
+| R75 | minor | #336 | A chart `index.yaml` read makes no storage call per version | fixed #339 |  |
+| T01 | - |  | A test's log capture sees every event it asserts, under any load | fixed #331 |  |
+| T02 | - |  | The npm cache-wait helper waits for the background write without a deadline | fixed #331 |  |
+| T03 | - |  | The Go attested-date test is independent of load and time zone | fixed #292 | #331 checked it under four time zones. |
