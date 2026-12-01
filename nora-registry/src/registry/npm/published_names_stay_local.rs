@@ -533,13 +533,14 @@ fn a091_context(up: &MockServer, mode: crate::config::CurationMode) -> TestConte
 const IS_ODD_TGZ: &str = "/npm/is-odd/-/is-odd-3.0.1.tgz";
 
 /// Wait for the background cache write of the proxied `is-odd` tarball and its provenance.
-/// The write holds the package's publish lock from its first poll to its last put, and once
+/// The write holds the tarball's publish lock from its first poll to its last put, and once
 /// this task yields, the test's current-thread runtime polls the spawned write before it.
 async fn is_odd_cached(ctx: &TestContext) {
     tokio::task::yield_now().await;
-    let lock = ctx.state.publish_lock(&super::package_lock_key("is-odd"));
+    let tarball = "npm/is-odd/tarballs/is-odd-3.0.1.tgz";
+    let lock = ctx.state.publish_lock(tarball);
     drop(lock.lock().await);
-    let key = super::origin_key("npm/is-odd/tarballs/is-odd-3.0.1.tgz");
+    let key = super::origin_key(tarball);
     assert!(
         ctx.state.storage.stat(&key).await.is_some(),
         "the proxied tarball was not cached"

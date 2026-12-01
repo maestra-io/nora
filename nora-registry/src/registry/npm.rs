@@ -1584,15 +1584,14 @@ fn spawn_fill_tarball(state: &AppState, key: &str, name: &str, body: ProxyBody, 
     tokio::spawn(async move { fill_tarball(&state, &key, &name, body, &origin).await });
 }
 
-/// The write of [`spawn_fill_tarball`], under the package lock and then the tarball's, in the
-/// order `write_publish` takes them, so it never interleaves with a publish, an import, gc
-/// eviction or the drop of a failing copy. Only a package still not published here is cached:
-/// a version published (or imported) while the upstream was asked keeps its own bytes, and
-/// none of the fill's records lands beside them.
+/// The write of [`spawn_fill_tarball`], under the tarball's publish lock, the one a publish, an
+/// import, gc eviction and the drop of a failing copy take for it. Only a package still not
+/// published here is cached, and only while the key is free in the store itself: a version
+/// published or imported, in this process or another, keeps its own bytes, and none of the
+/// fill's records lands beside them. The package lock is not held: a packument refresh never
+/// waits for an upload (R56).
 async fn fill_tarball(state: &AppState, key: &str, name: &str, body: ProxyBody, origin: &str) {
-    // LOCK-SAFE: package lock, then tarball lock, as publish; nothing else is taken under them.
-    let package_lock = state.publish_lock(&package_lock_key(name));
-    let _package = package_lock.lock().await;
+    // LOCK-SAFE: the tarball lock alone; nothing else is taken under it.
     let tarball_lock = state.publish_lock(key);
     let _tarball = tarball_lock.lock().await;
     // The listing itself, not a remembered "no": a version another process (`nora import`)
@@ -1604,9 +1603,17 @@ async fn fill_tarball(state: &AppState, key: &str, name: &str, body: ProxyBody, 
         return;
     }
     let sha = body.sha256();
-    if let Err(e) = body.cache(state, key, false).await {
-        tracing::warn!(key = %key, error = ?e, "npm proxy: failed to cache artifact");
-        return;
+    // Create-only (R54): what another process committed under the key first stays.
+    match body.cache_locked(&state.storage, key, true).await {
+        Ok(true) => {}
+        Ok(false) => {
+            tracing::info!(key = %key, "npm proxy: a copy is already stored, fetched tarball not cached");
+            return;
+        }
+        Err(e) => {
+            tracing::warn!(key = %key, error = ?e, "npm proxy: failed to cache artifact");
+            return;
+        }
     }
     let storage = &state.storage;
     if let Err(e) = storage.put(&format!("{key}.sha256"), sha.as_bytes()).await {
@@ -1615,6 +1622,23 @@ async fn fill_tarball(state: &AppState, key: &str, name: &str, body: ProxyBody, 
     let record = format!("{origin}\n{sha}");
     if let Err(e) = storage.put(&origin_key(key), record.as_bytes()).await {
         tracing::warn!(key = %key, error = ?e, "npm: failed to record cache provenance");
+    }
+    // An import in another process may have replaced the bytes after they were created, and
+    // dropped the record before the fill wrote it: the records go back to the stored bytes.
+    match storage.try_pin(key).await {
+        Ok(Some(pin)) if pin == sha => {}
+        Ok(pin) => {
+            tracing::warn!(key = %key, "npm proxy: the cached tarball was replaced by another writer; its provenance dropped");
+            let _ = storage.delete(&origin_key(key)).await;
+            let sidecar = format!("{key}.sha256");
+            let _ = match pin {
+                Some(pin) => storage.put(&sidecar, pin.as_bytes()).await,
+                None => storage.delete(&sidecar).await,
+            };
+        }
+        Err(e) => {
+            tracing::warn!(key = %key, error = ?e, "npm proxy: cannot read back the cached tarball's pin");
+        }
     }
     state.repo_index.invalidate("npm");
 }

@@ -4138,6 +4138,37 @@ mod tests {
         assert_eq!(&state.storage.get(key).await.unwrap()[..], b"uploaded");
     }
 
+    /// R55: the same against a commit in another process (`nora import`), which no lock of this
+    /// one orders: a file stored after the fill found the key free and before its upload ended
+    /// stays, and the fill reports no write. Before, it checked, then wrote unconditionally.
+    #[tokio::test]
+    async fn spooled_immutable_cache_write_never_overwrites_another_process() {
+        use crate::registry::nuget::two_process_tests::{bucket, gated_process_with};
+        use sha2::Digest;
+        let bucket = bucket();
+        let key = "pypi/race/race-2.0.tar.gz";
+        let (a, gate) = gated_process_with(&bucket, "put_from_path", key, |_| {});
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spool");
+        std::fs::write(&path, b"upstream").unwrap();
+        let body = ProxyBody::File(std::sync::Arc::new(SpoolFile {
+            path,
+            sha256: hex::encode(sha2::Sha256::digest(b"upstream")),
+            len: 8,
+            _reservation: a.state.spool.reserve(8).unwrap(),
+        }));
+        let fill = tokio::spawn({
+            let state = a.state.clone();
+            async move { body.cache(&state, key, true).await }
+        });
+        gate.wait_reached().await;
+        let import = crate::Storage::from_backend(std::sync::Arc::clone(&bucket));
+        import.put(key, b"imported").await.unwrap();
+        gate.open();
+        assert!(!fill.await.unwrap().unwrap(), "the fill does not write");
+        assert_eq!(&import.get(key).await.unwrap()[..], b"imported");
+    }
+
     /// 404 only when an upstream said "not found"; 502 when upstreams were asked and every
     /// one failed; 404 with no upstream at all.
     #[test]

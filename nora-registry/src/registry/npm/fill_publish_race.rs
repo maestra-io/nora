@@ -179,3 +179,82 @@ async fn publish_during_spooled_fill_keeps_published_bytes() {
         .collect();
     race("race-big", big, Some(1)).await;
 }
+
+/// Fill `name`'s 1.0.0 tarball with `upstream` in process `a` of `bucket`, `nora import`
+/// committing `imported` in another process while the fill's first put on a key containing
+/// `park` waits, as `transfer_artifact` commits it.
+async fn fill_beside_an_import(name: &'static str, park: &str, imported: &'static [u8]) {
+    use crate::registry::nuget::two_process_tests::{bucket, gated_process_with};
+    let bucket = bucket();
+    let key = format!("npm/{name}/tarballs/{name}-1.0.0.tgz");
+    let (a, gate) = gated_process_with(&bucket, "put", park, |_| {});
+    let import = crate::Storage::from_backend(Arc::clone(&bucket));
+    let fill = tokio::spawn({
+        let (state, key) = (a.state.clone(), key.clone());
+        let body = crate::registry::ProxyBody::Mem(b"the upstream's tarball".to_vec().into());
+        async move { super::fill_tarball(&state, &key, name, body, "npm:https://up.example").await }
+    });
+    gate.wait_reached().await;
+    import.put(&key, imported).await.unwrap();
+    let _ = import.delete(&origin_key(&key)).await;
+    let sidecar = format!("{key}.sha256");
+    import
+        .put(&sidecar, sha(imported).as_bytes())
+        .await
+        .unwrap();
+    let version = format!("npm/{name}/versions/1.0.0.json");
+    import.put(&version, b"{}").await.unwrap();
+    gate.open();
+    fill.await.unwrap();
+
+    assert_eq!(
+        &import.get(&key).await.unwrap()[..],
+        imported,
+        "{park}: stored bytes"
+    );
+    assert_eq!(
+        &import.get(&sidecar).await.unwrap()[..],
+        sha(imported).as_bytes(),
+        "{park}: sidecar"
+    );
+    assert!(
+        import.stat(&origin_key(&key)).await.is_none(),
+        "{park}: provenance record beside imported bytes"
+    );
+}
+
+/// R54: an import in another process that commits the tarball while the fill uploads it, or
+/// after the fill created it, keeps its bytes, its sidecar and no provenance record. Before,
+/// the fill's unconditional write replaced the imported bytes and recorded them as upstream's.
+#[tokio::test]
+async fn an_import_in_another_process_during_a_fill_keeps_its_bytes() {
+    fill_beside_an_import("import-race", "import-race-1.0.0.tgz", b"imported first").await;
+    fill_beside_an_import(
+        "import-over",
+        "import-over-1.0.0.tgz.sha256",
+        b"imported over",
+    )
+    .await;
+}
+
+/// R56: a fill uploading a tarball does not hold its package's lock, so a packument refresh
+/// of the package does not wait for the upload. Before, the fill held it throughout.
+#[tokio::test]
+async fn a_fill_upload_leaves_the_package_lock_free() {
+    use crate::registry::nuget::two_process_tests::{bucket, gated_process_with};
+    let name = "lock-free";
+    let key = format!("npm/{name}/tarballs/{name}-1.0.0.tgz");
+    let (a, gate) = gated_process_with(&bucket(), "put", "lock-free-1.0.0.tgz", |_| {});
+    let fill = tokio::spawn({
+        let (state, key) = (a.state.clone(), key.clone());
+        let body = crate::registry::ProxyBody::Mem(b"the upstream's tarball".to_vec().into());
+        async move { super::fill_tarball(&state, &key, name, body, "npm:https://up.example").await }
+    });
+    gate.wait_reached().await;
+    let package = a.state.publish_lock(&super::package_lock_key(name));
+    let free = package.try_lock().is_ok();
+    gate.open();
+    fill.await.unwrap();
+    assert!(free, "the package lock was held during the upload");
+    assert!(a.state.storage.stat(&key).await.is_some());
+}
