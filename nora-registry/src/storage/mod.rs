@@ -794,6 +794,7 @@ impl Storage {
             // The reader failed (a stall past its idle bound, a reset): the object is read
             // again whole under the buffered `get`'s own retries (review R71).
             tracing::warn!(key, error = %e, "bounded read failed, reading the object again whole");
+            drop((buf, reader));
             return self.get_verified(key).await.map(BoundedRead::Buffered);
         }
         Self::verify_pinned(key, Bytes::from(buf), pin)

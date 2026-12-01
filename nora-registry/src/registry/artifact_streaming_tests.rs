@@ -602,3 +602,25 @@ async fn a_go_zip_over_max_zip_size_is_413_before_it_is_read() {
         assert!(!spool.exists(), "nothing of it was spooled");
     }
 }
+
+/// Review R71: a deb pool file read whole on a hit (below the stream threshold) that fails its
+/// pin is dropped before the refetch, so the refetched bytes are cached again instead of the
+/// rotten copy being read, missed and refetched on every request.
+#[cfg(feature = "deb")]
+#[tokio::test]
+async fn a_rotten_buffered_deb_copy_is_dropped_and_cached_again() {
+    let server = upstream(DEB.upstream, b"package".to_vec()).await;
+    let ctx = context(&DEB, server.uri(), None, QuarantineMode::Off);
+    let holders = ctx.state.storage.holders();
+    let resp = send(&ctx.app, Method::GET, DEB.request, "").await;
+    assert_eq!(&body_bytes(resp).await[..], b"package");
+    crate::test_helpers::background_writes_done(&ctx.state.storage, holders).await;
+    let stored = std::path::Path::new(&ctx.state.config.storage.path).join(DEB.key);
+    std::fs::write(&stored, b"rotten!").unwrap();
+
+    let resp = send(&ctx.app, Method::GET, DEB.request, "").await;
+    assert_eq!(&body_bytes(resp).await[..], b"package", "refetched");
+    crate::test_helpers::background_writes_done(&ctx.state.storage, holders).await;
+    let cached = ctx.state.storage.get(DEB.key).await.unwrap();
+    assert_eq!(&cached[..], b"package", "cached again");
+}

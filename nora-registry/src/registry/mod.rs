@@ -3205,14 +3205,10 @@ pub(crate) async fn repo_proxy_download(
 
     // A package is always fresh once cached: read with bounded memory, streamed above
     // `stream_threshold_mb` (review R71). A store that cannot be read is a retryable 503,
-    // not a miss answered by the upstream.
+    // not a miss answered by the upstream. A copy failing its pin is dropped first, so the
+    // refetch can cache the upstream's bytes again (a pull-through repository holds only fills).
     if immutable {
-        match cache_read(
-            read_bounded(state, registry, &key).await,
-            registry,
-            &key,
-            false,
-        ) {
+        match read_cached_artifact_pinned(state, registry, &key, false).await {
             Ok(Some((package, _))) => {
                 record_hit(display);
                 // Quarantine only immutable packages — metadata is rewritten
