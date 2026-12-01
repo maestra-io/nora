@@ -581,9 +581,13 @@ workload identity from CI, send the JWT as a `Bearer` token (e.g.
   re-read and re-applied when another process wrote it first; a package blob is
   published by a store-side copy with `cf-copy-destination-if-none-match: *` (R2;
   GCS natively), so two pushes of one version through two servers store one set of
-  bytes. A store that ignores that copy header (AWS S3, MinIO) is checked with a HEAD
-  right before the copy, which narrows but does not close the window. A store that
-  refuses conditional writes outright is written unconditionally and counted in
-  `nora_storage_conditional_fallback_total`. Temp upload objects live under
+  bytes. That header is sent only to an R2 endpoint (`*.r2.cloudflarestorage.com`):
+  other S3 stores (AWS S3, MinIO, Ceph RGW, R2 behind a custom domain) ignore it and
+  would copy over the key. There the key is checked with a HEAD after the temp upload,
+  right before a plain copy, which narrows but does not close the window, and every such
+  write is counted in `nora_storage_conditional_fallback_total`. The same applies to the
+  package files of PyPI uploads and to cached proxy downloads, which publish through the
+  same copy. A store that refuses conditional writes outright is written unconditionally
+  and counted there too. Temp upload objects live under
   `.nora-uploads/` (hidden from listings); one is left only by a process killed
   mid-upload, so a lifecycle rule on that prefix collects them.
