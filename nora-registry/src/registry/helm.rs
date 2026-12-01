@@ -833,10 +833,14 @@ async fn chart(
     // stale copy will do) is required, as serving without the date would skip the
     // release age; elsewhere a cached chart is served without asking the upstream.
     let lookup = |index: IndexFile| {
-        index
-            .entries
-            .get(&name)
-            .and_then(|versions| versions.iter().find(|v| v.version == version).cloned())
+        index.entries.get(&name).and_then(|versions| {
+            // The entry [`listed`] and the index name: the first with a digest.
+            versions
+                .iter()
+                .filter(|v| v.version == version)
+                .min_by_key(|v| v.sha256().is_none())
+                .cloned()
+        })
     };
     let dated = dated(&state, &repo);
     let mut entry = None;
@@ -2109,6 +2113,26 @@ mod integration_tests {
                 (field("version"), field("digest"))
             })
             .collect()
+    }
+
+    /// A version listed twice, first with no digest: the chart served is the entry the
+    /// index lists (the one with a digest), not a 404 for the one it leaves out.
+    #[tokio::test]
+    async fn a_duplicate_version_serves_the_listed_entry() {
+        let undigested = "  - name: demo\n    version: 1.0.0\n    urls:\n    - demo-1.0.0.tgz\n";
+        let index = dated_index(&[("1.0.0", Some("2019-06-01T00:00:00Z"), b"one")]).replacen(
+            "entries:\n  demo:\n",
+            &format!("entries:\n  demo:\n{undigested}"),
+            1,
+        );
+        let up = staged_upstream(&[index], &[("1.0.0", b"one")]).await;
+        let (_dir, storage) = backends().remove(0);
+        let ctx = dated_context(&up, storage);
+        assert_eq!(listed(&index_json(&ctx).await), ["1.0.0"]);
+        assert_eq!(
+            get_chart(&ctx, "1.0.0").await,
+            (StatusCode::OK, "one".into())
+        );
     }
 
     /// R51: an old version re-pushed with other bytes stays listed and served while NORA
