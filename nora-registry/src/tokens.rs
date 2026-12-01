@@ -41,6 +41,23 @@ const IMPORTED_KEY: &str = ".nora-tokens/legacy_imported.json";
 /// whatever the store held before. `--include-tokens` removes the mark of each record it
 /// writes back, before the write, so the next plain restore keeps that token (review R45).
 const REVOKED_PREFIX: &str = ".nora-tokens/revoked/";
+/// `<LIFTING_PREFIX><16hex>`: written by `nora restore --include-tokens` before it lifts a
+/// token's revocation mark, removed once the record is in or the mark is back. One left over
+/// (the write and the mark's put back both failed) puts the mark back at the next restore,
+/// unless the record is in (backup.rs).
+const LIFTING_PREFIX: &str = ".nora-tokens/lifting/";
+
+/// The lifting key of the token whose record is `key`, if `key` is a record key.
+pub fn lifting_key(key: &str) -> Option<String> {
+    record_id(key).map(|id| format!("{LIFTING_PREFIX}{id}"))
+}
+
+/// The record key of the token a lifting key is for.
+pub fn lifted_record(key: &str) -> Option<String> {
+    key.strip_prefix(LIFTING_PREFIX)
+        .filter(|id| is_valid_hash_prefix(id))
+        .map(record_key)
+}
 
 /// Whether `key` is a token's revocation mark.
 pub fn is_revocation_mark(key: &str) -> bool {
@@ -54,7 +71,7 @@ pub fn revoked_key(key: &str) -> Option<String> {
 
 /// Whether the token whose record is `key` is marked revoked; a store failure is an error,
 /// never "no".
-async fn marked_revoked(storage: &Storage, key: &str) -> Result<bool, String> {
+pub async fn marked_revoked(storage: &Storage, key: &str) -> Result<bool, String> {
     let Some(mark) = revoked_key(key) else {
         return Ok(false);
     };

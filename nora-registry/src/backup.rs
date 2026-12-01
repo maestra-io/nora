@@ -392,20 +392,58 @@ async fn resumable(storage: &Storage, archive: &str) -> Result<Option<usize>, St
 /// `--include-tokens` puts the record `key` back on purpose with `write`: its revocation
 /// mark goes first, so the next plain restore keeps it (review R45), and a revoke that lands
 /// from here on marks it again and is seen after the write ([`tokens::write_unless_revoked`]).
-/// A write that fails puts the mark back. `Ok(false)`: a revoke landed, not written.
+/// A write that fails puts the mark back; until the record or the mark is in, a lifting key
+/// says to ([`settle_lifts`]). `Ok(false)`: a revoke landed, not written.
 async fn write_lifted<F>(storage: &Storage, key: &str, write: F) -> Result<bool, String>
 where
     F: std::future::Future<Output = Result<(), String>>,
 {
-    let lifted = tokens::clear_revoked(storage, key).await?;
+    let (Some(mark), Some(lifting)) = (tokens::revoked_key(key), tokens::lifting_key(key)) else {
+        return tokens::write_unless_revoked(storage, key, write).await;
+    };
+    let lifted = tokens::marked_revoked(storage, key).await?;
+    if lifted {
+        storage
+            .put(&lifting, b"")
+            .await
+            .map_err(|e| format!("Failed to store {lifting}: {e}"))?;
+        tokens::clear_revoked(storage, key).await?;
+    }
     let written = tokens::write_unless_revoked(storage, key, write).await;
-    if let (Err(_), true, Some(mark)) = (&written, lifted, tokens::revoked_key(key)) {
-        // The write's failure is the error returned; a failed put back is logged.
-        if let Err(e) = storage.put(&mark, b"").await {
-            tracing::warn!(error = %e, mark = %mark, "could not put a revocation mark back");
+    if lifted {
+        let settled = written.is_ok() || storage.put(&mark, b"").await.is_ok();
+        if !settled {
+            tracing::warn!(mark = %mark, "revocation mark not put back; the next restore does");
+        } else if let Err(e) = storage.delete(&lifting).await {
+            tracing::warn!(error = %e, key = %lifting, "lifting key left; the next restore drops it");
         }
     }
     written
+}
+
+/// Finish what [`write_lifted`] left: a token whose record is not in `listed` gets its
+/// revocation mark back, and every lifting key goes. Returns `listed` without them.
+async fn settle_lifts(storage: &Storage, listed: Vec<String>) -> Result<Vec<String>, String> {
+    let all: std::collections::HashSet<String> = listed.iter().cloned().collect();
+    let mut kept = Vec::with_capacity(listed.len());
+    for key in listed {
+        let Some(record) = tokens::lifted_record(&key) else {
+            kept.push(key);
+            continue;
+        };
+        if let Some(mark) = tokens::revoked_key(&record).filter(|_| !all.contains(&record)) {
+            storage
+                .put(&mark, b"")
+                .await
+                .map_err(|e| format!("Failed to store {mark}: {e}"))?;
+            kept.push(mark);
+        }
+        match storage.delete(&key).await {
+            Ok(()) | Err(crate::storage::StorageError::NotFound) => {}
+            Err(e) => return Err(format!("Failed to drop {key}: {e}")),
+        }
+    }
+    Ok(kept)
 }
 
 /// Restore artifacts from a backup file.
@@ -492,6 +530,7 @@ pub async fn restore_backup(
     // as one: the records it wrote do not make the store the authority. Whatever mode
     // this run is, finishing it drops the marker.
     let found_marker = listed.iter().any(|k| k == RESTORE_MARKER);
+    listed = settle_lifts(storage, listed).await?;
     // A record whose token is marked revoked goes first, and is not one of the store's.
     if !include_tokens {
         listed = drop_revoked_records(storage, listed).await?;
@@ -621,7 +660,7 @@ pub async fn restore_backup(
             pb.inc(1);
             continue;
         }
-        if path == RESTORE_MARKER {
+        if path == RESTORE_MARKER || tokens::lifted_record(&path).is_some() {
             pb.inc(1);
             continue;
         }
@@ -1732,7 +1771,8 @@ mod tests {
     }
 
     /// An `--include-tokens` write that fails leaves the token's revocation mark in place; one
-    /// that succeeds lifts it.
+    /// that succeeds lifts it. When the mark cannot be put back either, the next restore puts
+    /// it back before it writes the record.
     #[tokio::test]
     async fn a_failed_include_tokens_write_keeps_the_revocation_mark() {
         let dir = tempfile::tempdir().unwrap();
@@ -1749,6 +1789,57 @@ mod tests {
         };
         assert!(write_lifted(&storage, &key, write).await.unwrap());
         assert!(storage.stat(&mark).await.is_none(), "the mark stayed");
+        let lifting = tokens::lifting_key(&key).unwrap();
+        assert!(
+            storage.stat(&lifting).await.is_none(),
+            "the lifting key stayed"
+        );
+    }
+
+    /// The write and the mark's put back both fail: the lifting key left over makes the next
+    /// plain restore put the mark back before it writes the record, so the token stays revoked.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_lift_whose_mark_cannot_be_put_back_is_settled_by_the_next_restore() {
+        use crate::tokens::{Role, TokenError, TokenStore};
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new_local(dir.path().join("data").to_str().unwrap());
+        let store = TokenStore::new(storage.clone());
+        let raw = store
+            .create_token("ci", 30, None, Role::Read)
+            .await
+            .unwrap();
+        let id = store.list_tokens("ci").await[0].file_id.clone();
+        let key = format!("{}{id}.json", tokens::STORAGE_PREFIX);
+        let backup_file = dir.path().join("backup.tar.gz");
+        create_backup(&storage, &backup_file).await.unwrap();
+        store.revoke_token(&id).await.unwrap();
+
+        let marks = dir.path().join("data").join(".nora-tokens").join("revoked");
+        let set = |mode| fs::set_permissions(&marks, fs::Permissions::from_mode(mode)).unwrap();
+        let failed = async {
+            set(0o555);
+            Err::<(), String>("store down".into())
+        };
+        assert!(write_lifted(&storage, &key, failed).await.is_err());
+        set(0o755);
+
+        let stats = restore_backup(&storage, &backup_file, false).await.unwrap();
+        assert_eq!(stats.tokens_skipped, 1);
+        assert!(matches!(
+            TokenStore::new(storage.clone()).verify_token(&raw).await,
+            Err(TokenError::NotFound)
+        ));
+        assert!(storage
+            .stat(&tokens::revoked_key(&key).unwrap())
+            .await
+            .is_some());
+        let lifting = tokens::lifting_key(&key).unwrap();
+        assert!(
+            storage.stat(&lifting).await.is_none(),
+            "the lifting key stayed"
+        );
     }
 
     /// A plain restore that writes records puts the archive's revocation marks first: a run
