@@ -11,7 +11,8 @@
 //! upstream URLs untouched). On serve, internal-namespace charts and versions whose
 //! digest the quarantine holds (enforce, already seen and not yet mature) are left out,
 //! and so are versions younger than `min_release_age` by the index's `created`, for the
-//! repos in `[helm] trust_created` only (others re-stamp `created` on every rebuild).
+//! repos in `[helm] trust_created` only (others re-stamp `created` on every rebuild). A
+//! re-digested version NORA holds a cached copy of is dated by that copy's digest.
 //! Every chart URL becomes the relative `charts/{name}/{name}-{version}.tgz`, so clients
 //! download through NORA whatever host the upstream names. The answer is JSON, which is
 //! YAML: Helm, Flux and Renovate read it as `index.yaml`.
@@ -142,6 +143,32 @@ struct Sighting {
     /// [`ledger_digest`] form.
     digest: String,
     seen: i64,
+    /// The digest was listed before the ledger tracked it, so its `created` dates it: kept
+    /// when it is re-digested or leaves the index, so its return is not new (R52). `seen`
+    /// is then when the row was written, for pruning only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    listed_before: bool,
+    /// The rows a re-digest replaced: a cached copy of those bytes keeps their date (R51).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    earlier: Vec<Sighting>,
+}
+
+impl Sighting {
+    fn new(digest: String, seen: i64, listed_before: bool) -> Self {
+        Sighting {
+            digest,
+            seen,
+            listed_before,
+            earlier: Vec::new(),
+        }
+    }
+
+    /// The row (this one, or one it replaced) recording `digest`.
+    fn of(&self, digest: &str) -> Option<&Sighting> {
+        std::iter::once(self)
+            .chain(&self.earlier)
+            .find(|row| row.digest == digest)
+    }
 }
 
 /// `name/version` → its first sighting: the repo's first-seen ledger.
@@ -157,14 +184,17 @@ fn first_seen_key(repo: &str) -> String {
     super::npm::first_seen_key(&index_key(repo))
 }
 
-/// The release date of version `v` of chart `name`: its `created`, but never earlier
-/// than NORA's first sight of its digest, as the publisher writes `created` (A068).
+/// The release date of version `v` of chart `name` with the bytes of its `digest`: its
+/// `created`, but never earlier than NORA's first sight of that digest, as the publisher
+/// writes `created` (A068).
 fn effective_date(seen: &FirstSeen, name: &str, v: &ChartVersion) -> Option<i64> {
     let created = v.created_unix();
-    match (seen.get(&sighting_key(name, &v.version)), v.sha256()) {
-        (Some(row), Some(d)) if row.digest == ledger_digest(d) => {
-            Some(created.map_or(row.seen, |c| c.max(row.seen)))
-        }
+    let row = seen
+        .get(&sighting_key(name, &v.version))
+        .zip(v.sha256())
+        .and_then(|(row, d)| row.of(&ledger_digest(d)));
+    match row {
+        Some(row) if !row.listed_before => Some(created.map_or(row.seen, |c| c.max(row.seen))),
         _ => created,
     }
 }
@@ -185,7 +215,10 @@ fn digests(index: &IndexFile) -> BTreeMap<String, String> {
 
 /// Record `now` for every version `refreshed` lists with a digest `previous` did not:
 /// new, or re-pushed with other bytes. A digest already recorded keeps its earlier time;
-/// rows past the quarantine ledger's prune age go. Whether `seen` changed.
+/// the row a re-digest replaces is kept with it (R51). A digest `previous` listed with no
+/// row of its own is kept as listed before (`created` dates it) when it is re-digested or
+/// leaves the index, so one refresh without a version does not make it new (R52). Rows
+/// past the quarantine ledger's prune age go. Whether `seen` changed.
 fn record_sightings(
     seen: &mut FirstSeen,
     previous: &IndexFile,
@@ -193,19 +226,45 @@ fn record_sightings(
     now: i64,
 ) -> bool {
     let before = digests(previous);
+    let after = digests(refreshed);
     let mut changed = false;
-    for (key, digest) in digests(refreshed) {
+    for (key, digest) in &before {
+        if !after.contains_key(key) && !seen.contains_key(key) {
+            seen.insert(key.clone(), Sighting::new(digest.clone(), now, true));
+            changed = true;
+        }
+    }
+    for (key, digest) in after {
         if before.get(&key) == Some(&digest)
-            || seen.get(&key).is_some_and(|row| row.digest == digest)
+            || seen.get(&key).is_some_and(|row| row.of(&digest).is_some())
         {
             continue;
         }
-        seen.insert(key, Sighting { digest, seen: now });
+        let mut row = Sighting::new(digest, now, false);
+        if let Some(mut replaced) = seen.remove(&key) {
+            row.earlier = std::mem::take(&mut replaced.earlier);
+            row.earlier.push(replaced);
+        }
+        if let Some(prev) = before.get(&key) {
+            if !row.earlier.iter().any(|r| &r.digest == prev) {
+                row.earlier.push(Sighting::new(prev.clone(), now, true));
+            }
+        }
+        seen.insert(key, row);
         changed = true;
     }
-    let rows = seen.len();
-    seen.retain(|_, row| row.seen >= now - crate::digest_quarantine::PRUNE_TTL_SECS);
-    changed || seen.len() != rows
+    let rows = |seen: &FirstSeen| {
+        seen.values()
+            .map(|row| 1 + row.earlier.len())
+            .sum::<usize>()
+    };
+    let count = rows(seen);
+    let cutoff = now - crate::digest_quarantine::PRUNE_TTL_SECS;
+    seen.retain(|_, row| row.seen >= cutoff);
+    for row in seen.values_mut() {
+        row.earlier.retain(|r| r.seen >= cutoff);
+    }
+    changed || rows(seen) != count
 }
 
 /// Parse an upstream `index.yaml` under a budget sized for large repositories; aliases
@@ -250,6 +309,32 @@ fn is_valid_chart_version(version: &str) -> bool {
 
 fn chart_file(name: &str, version: &str) -> String {
     format!("{name}-{version}.tgz")
+}
+
+/// Where a chart of `repo` is cached.
+fn chart_key(repo: &str, name: &str, file: &str) -> String {
+    format!("helm/charts/{name}/{repo}/{file}")
+}
+
+/// Every version the first-sight bound alone would leave out of a dated index (its
+/// `created` would not) takes the digest of NORA's cached copy, if it holds one: that copy,
+/// dated by its own digest, is what [`chart`] serves, not the bytes a re-digest names (R51).
+/// Only these few versions ask the store.
+async fn list_cached_copies(state: &AppState, repo: &str, index: &mut IndexFile, seen: &FirstSeen) {
+    let engine = &state.curation().curation_engine;
+    for (name, versions) in index.entries.iter_mut() {
+        for v in versions.iter_mut() {
+            let hides =
+                |date| engine.hides_from_metadata(RegistryType::Helm, name, &v.version, date);
+            if hides(v.created_unix()) || !hides(effective_date(seen, name, v)) {
+                continue;
+            }
+            let key = chart_key(repo, name, &chart_file(name, &v.version));
+            if let Some(pin) = state.storage.pin(&key).await {
+                v.digest = Some(pin);
+            }
+        }
+    }
 }
 
 /// Hide internal-namespace charts, versions whose digest is `held`, and (when the
@@ -532,6 +617,10 @@ async fn index(State(state): State<AppState>, Path(repo): Path<String>) -> Respo
         Ok(loaded) => loaded,
         Err(response) => return response,
     };
+    let dated = dated(&state, &repo);
+    if dated {
+        list_cached_copies(&state, &repo, &mut index, &seen).await;
+    }
     let (q_mode, q_secs) = quarantine(&state);
     let enforce = matches!(q_mode, crate::digest_quarantine::QuarantineMode::Enforce);
     // Only a digest already seen and still young is held: an unseen one must stay
@@ -548,7 +637,7 @@ async fn index(State(state): State<AppState>, Path(repo): Path<String>) -> Respo
     render_index(
         &state.curation().curation_engine,
         &mut index,
-        dated(&state, &repo),
+        dated,
         &seen,
         held,
     );
@@ -629,6 +718,21 @@ async fn chart(
             Err(response) => return response,
         }
     }
+    let (q_mode, q_secs) = quarantine(&state);
+    let key = chart_key(&repo, &name, &file);
+    let label = format!("{repo}/{file}");
+
+    // Integrity-gated: a copy failing its pin is dropped and refetched, a storage
+    // fault answers 503.
+    let cached = match crate::registry::read_cached_artifact(&state, "helm", &key, false).await {
+        Ok(cached) => cached,
+        Err(response) => return response,
+    };
+    // A cached copy is dated by its own digest, not by the bytes a re-digest names (R51).
+    if let (Some(cached), Some(Some(v))) = (&cached, &mut entry) {
+        v.digest = Some(cached.digest());
+    }
+
     // `created` dates a chart only in a repo that does not re-stamp it: there it is the
     // release age, and with `trust_upstream_dates` also the quarantine's first seen.
     // Never earlier than NORA first saw that version's digest (A068).
@@ -650,16 +754,6 @@ async fn chart(
         return response;
     }
 
-    let (q_mode, q_secs) = quarantine(&state);
-    let key = format!("helm/charts/{name}/{repo}/{file}");
-    let label = format!("{repo}/{file}");
-
-    // Integrity-gated: a copy failing its pin is dropped and refetched, a storage
-    // fault answers 503.
-    let cached = match crate::registry::read_cached_artifact(&state, "helm", &key, false).await {
-        Ok(cached) => cached,
-        Err(response) => return response,
-    };
     if let Some(cached) = cached {
         let digest = cached.digest();
         if let Some(response) = crate::curation::verify_integrity_by_hash(
@@ -1108,6 +1202,55 @@ serverInfo:
         let later = now + crate::digest_quarantine::PRUNE_TTL_SECS + 1;
         assert!(record_sightings(&mut seen, &refreshed, &refreshed, later));
         assert!(seen.is_empty());
+    }
+
+    /// R51/R52: the ledger keeps the digests a re-digest replaced and the digests of versions
+    /// that leave the index, each with the date it had; rows written before these fields read.
+    #[test]
+    fn the_ledger_keeps_replaced_and_departed_digests() {
+        let index = |rows: &[(&str, &str)]| {
+            let mut s = String::from("apiVersion: v1\nentries:\n  a:\n");
+            for (version, digest) in rows {
+                s.push_str(&format!(
+                    "  - version: {version}\n    created: 2019-01-01T00:00:00Z\n    digest: {digest}\n"
+                ));
+            }
+            parse_index_yaml(s.as_bytes()).unwrap()
+        };
+        let old = crate::curation::parse_iso8601_to_unix("2019-01-01T00:00:00Z");
+        let now = 2_000_000_000;
+        let base = index(&[("1.0.0", "aa"), ("2.0.0", "bb")]);
+        let redigested = index(&[("1.0.0", "cc")]);
+        let mut seen = FirstSeen::new();
+        assert!(record_sightings(&mut seen, &base, &redigested, now));
+        let date = |seen: &FirstSeen, i: &IndexFile, n: usize| {
+            effective_date(seen, "a", &i.entries["a"][n])
+        };
+        assert_eq!(date(&seen, &redigested, 0), Some(now), "new bytes");
+        assert_eq!(date(&seen, &base, 0), old, "the bytes it replaced");
+        assert_eq!(date(&seen, &base, 1), old, "departed");
+        // Back to the earlier bytes, and 2.0.0 back: nothing new.
+        assert!(!record_sightings(&mut seen, &redigested, &base, now + 60));
+        assert_eq!(date(&seen, &base, 0), old);
+        assert_eq!(date(&seen, &base, 1), old);
+        // A re-digest of a recorded digest keeps that row's date with it.
+        let again = index(&[("1.0.0", "dd")]);
+        assert!(record_sightings(&mut seen, &redigested, &again, now + 120));
+        assert_eq!(date(&seen, &redigested, 0), Some(now));
+        assert_eq!(date(&seen, &again, 0), Some(now + 120));
+        // Every row, replaced ones included, goes past the prune age.
+        let later = now + 120 + crate::digest_quarantine::PRUNE_TTL_SECS + 1;
+        assert!(record_sightings(&mut seen, &again, &again, later));
+        assert!(seen.is_empty());
+
+        let written: FirstSeen =
+            serde_json::from_str(r#"{"a/1.0.0":{"digest":"sha256:cc","seen":5}}"#).unwrap();
+        assert_eq!(
+            written["a/1.0.0"],
+            Sighting::new("sha256:cc".into(), 5, false)
+        );
+        let json = serde_json::to_string(&written).unwrap();
+        assert_eq!(json, r#"{"a/1.0.0":{"digest":"sha256:cc","seen":5}}"#);
     }
 
     #[test]
@@ -1664,6 +1807,108 @@ mod integration_tests {
                     (StatusCode::OK, bytes.into())
                 );
             }
+        }
+    }
+
+    /// An upstream serving each of `indexes` once in turn (the last one from then on), and
+    /// the chart `demo-{version}.tgz` of every `charts` entry.
+    async fn staged_upstream(indexes: &[String], charts: &[(&str, &[u8])]) -> MockServer {
+        let up = MockServer::start().await;
+        for (n, index) in indexes.iter().enumerate() {
+            let mock = Mock::given(method("GET"))
+                .and(path("/repo/index.yaml"))
+                .respond_with(ResponseTemplate::new(200).set_body_string(index.as_str()));
+            let mock = if n + 1 < indexes.len() {
+                mock.up_to_n_times(1)
+            } else {
+                mock
+            };
+            mock.mount(&up).await;
+        }
+        for (version, body) in charts {
+            Mock::given(method("GET"))
+                .and(path(format!("/repo/demo-{version}.tgz")))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(body.to_vec()))
+                .mount(&up)
+                .await;
+        }
+        up
+    }
+
+    /// The digests the served index lists for `demo`, by version.
+    fn listed_digests(doc: &serde_json::Value) -> Vec<(String, String)> {
+        doc["entries"]["demo"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|v| {
+                let field = |f: &str| v[f].as_str().unwrap().to_string();
+                (field("version"), field("digest"))
+            })
+            .collect()
+    }
+
+    /// R51: an old version re-pushed with other bytes stays listed and served while NORA
+    /// holds a copy of the bytes it had: the index names that copy's digest, and the copy
+    /// is dated by it. A cached copy of the new bytes is still held by their first sight.
+    #[tokio::test]
+    async fn a_cached_copy_of_the_bytes_before_a_re_digest_stays_served() {
+        const OLD: &str = "2019-06-01T00:00:00Z";
+        for (_dir, storage) in backends() {
+            let first = dated_index(&[
+                ("1.0.0", Some(OLD), b"one"),
+                ("1.1.0", Some(OLD), b"eleven"),
+            ]);
+            let then = dated_index(&[
+                ("1.0.0", Some(OLD), b"one, re-pushed"),
+                ("1.1.0", Some(OLD), b"eleven, re-pushed"),
+            ]);
+            let up = staged_upstream(&[first, then], &[]).await;
+            let ctx = dated_context(&up, storage.clone());
+            assert_eq!(listed(&index_json(&ctx).await), ["1.0.0", "1.1.0"]);
+            // NORA holds the bytes 1.0.0 had, and the new bytes of 1.1.0.
+            for (version, body) in [("1.0.0", &b"one"[..]), ("1.1.0", b"eleven, re-pushed")] {
+                let key = super::chart_key("demo", "demo", &format!("demo-{version}.tgz"));
+                storage.put(&key, body).await.unwrap();
+            }
+
+            let doc = index_json(&ctx).await;
+            let one = hex::encode(sha2::Sha256::digest(b"one"));
+            assert_eq!(listed_digests(&doc), [("1.0.0".to_string(), one)]);
+            assert_eq!(
+                get_chart(&ctx, "1.0.0").await,
+                (StatusCode::OK, "one".into())
+            );
+            let (status, body) = get_chart(&ctx, "1.1.0").await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+            assert!(body.contains("min-release-age"), "{body}");
+        }
+    }
+
+    /// R52: a version one refresh leaves out is not new when the next one lists it again
+    /// with the same digest: it keeps its `created` date, listed and served.
+    #[tokio::test]
+    async fn a_version_back_after_one_refresh_without_it_keeps_its_date() {
+        const OLD: &str = "2019-06-01T00:00:00Z";
+        for (_dir, storage) in backends() {
+            let full = dated_index(&[
+                ("1.0.0", Some(OLD), b"one"),
+                ("1.1.0", Some(OLD), b"eleven"),
+            ]);
+            let without = dated_index(&[("1.1.0", Some(OLD), b"eleven")]);
+            let up = staged_upstream(
+                &[full.clone(), without, full],
+                &[("1.0.0", b"one"), ("1.1.0", b"eleven")],
+            )
+            .await;
+            let ctx = dated_context(&up, storage.clone());
+            assert_eq!(listed(&index_json(&ctx).await), ["1.0.0", "1.1.0"]);
+            assert_eq!(listed(&index_json(&ctx).await), ["1.1.0"]);
+            assert_eq!(listed(&index_json(&ctx).await), ["1.0.0", "1.1.0"]);
+            assert_eq!(
+                get_chart(&ctx, "1.0.0").await,
+                (StatusCode::OK, "one".into())
+            );
         }
     }
 
