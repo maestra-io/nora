@@ -353,7 +353,9 @@ pub async fn create_backup(storage: &Storage, output: &Path) -> Result<BackupSta
 /// Delete every record in `listed` (keys under [`tokens::STORAGE_PREFIX`]) whose token is
 /// marked revoked in the same listing, and return the other keys. Such a record is left
 /// over from a write that raced a revoke in a run that then failed, or was written from an
-/// archive taken between a revoke's mark and its delete (review R20).
+/// archive taken between a revoke's mark and its delete (review R20). The mark is read again
+/// right before the delete: one an `--include-tokens` run removed since the listing keeps the
+/// record it wrote.
 async fn drop_revoked_records(
     storage: &Storage,
     listed: Vec<String>,
@@ -361,7 +363,8 @@ async fn drop_revoked_records(
     let all: std::collections::HashSet<String> = listed.iter().cloned().collect();
     let mut kept = Vec::with_capacity(listed.len());
     for key in listed {
-        if !tokens::revoked_key(&key).is_some_and(|mark| all.contains(&mark)) {
+        let listed_mark = tokens::revoked_key(&key).is_some_and(|mark| all.contains(&mark));
+        if !listed_mark || !tokens::marked_revoked(storage, &key).await? {
             kept.push(key);
             continue;
         }
@@ -1792,6 +1795,24 @@ mod tests {
             .verify_token(&raw)
             .await
             .expect("a token restored on purpose does not verify");
+    }
+
+    /// A plain restore drops a record whose mark it listed only while the mark is still there:
+    /// `--include-tokens` may have written the record and removed the mark since the listing.
+    #[tokio::test]
+    async fn a_mark_removed_since_the_listing_keeps_the_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new_local(dir.path().join("data").to_str().unwrap());
+        let key = format!("{}0123456789abcdef.json", tokens::STORAGE_PREFIX);
+        let mark = tokens::revoked_key(&key).unwrap();
+        storage.put(&key, b"{}").await.unwrap();
+        storage.put(&mark, b"").await.unwrap();
+        let listed = storage.list_internal(tokens::STORAGE_PREFIX).await.unwrap();
+        storage.delete(&mark).await.unwrap();
+
+        let kept = drop_revoked_records(&storage, listed).await.unwrap();
+        assert!(kept.contains(&key));
+        assert!(storage.stat(&key).await.is_some(), "the record was dropped");
     }
 
     /// A record beside a revocation mark is revoked, whatever cleanup a revoke or a restore
