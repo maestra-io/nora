@@ -1866,6 +1866,36 @@ pub(crate) async fn serve(
     }
 }
 
+/// [`package_gate`]'s hold check again, once the download has its answer. A build commits
+/// the hold of new content under a known Filename, then drops the cached copy of the old: a
+/// download that passed the gate before the commit and missed the cache would serve the held
+/// content (review R49). Audit-only holds were logged by the gate.
+pub(crate) async fn held_gate(
+    state: &AppState,
+    headers: &HeaderMap,
+    repo: &str,
+    path: &str,
+) -> Option<Response> {
+    let Ok((Sighting::Held((name, version, first_seen)), _)) = sighting(state, repo, path).await
+    else {
+        return None;
+    };
+    let curation = state.curation();
+    let engine = &curation.curation_engine;
+    if !engine.refuses(RegistryType::Deb, &name, &version, Some(first_seen)) {
+        return None;
+    }
+    crate::curation::check_download(
+        engine,
+        state.bypass_token().as_deref(),
+        headers,
+        RegistryType::Deb,
+        &name,
+        crate::curation::RequestVersion::Known(version),
+        Some(first_seen),
+    )
+}
+
 /// The curation check of a package download, by the file's date (audit A044): a version
 /// any repository holds is refused (403 in enforce, logged in audit); any other is judged
 /// by the rules on its name and version (review R47, R48); a `.deb` of a configured
@@ -3842,6 +3872,44 @@ mod integration_tests {
         let resp = send(&ctx.app, Method::GET, &format!("/deb/debian/{f1}"), "").await;
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(&body_bytes(resp).await[..], b"F-OLD");
+    }
+
+    /// review R49: a download whose gate passed before a build committed the file's hold
+    /// is refused once its read is answered (the hold check runs again then).
+    #[tokio::test]
+    async fn a_hold_committed_during_a_download_refuses_it() {
+        let (key, keydir) = upstream_key();
+        let server = MockServer::start().await;
+        publish(&server, &key, &[("a", "1")]).await;
+        let ctx = content_ctx(&server, &keydir);
+        served(&ctx).await;
+        let file = "pool/main/a_1_amd64.deb";
+        let headers = axum::http::HeaderMap::new();
+        let recheck = || super::held_gate(&ctx.state, &headers, "debian", file);
+        assert!(recheck().await.is_none(), "dated, not held");
+        let now = crate::cache_ttl::now_unix() as i64;
+        let held = [(
+            "bookworm/main/amd64".to_string(),
+            [(file.to_string(), ("a".to_string(), "1".to_string(), now))].into(),
+        )]
+        .into();
+        let none = std::collections::HashSet::new();
+        let age = Some(3 * 86_400);
+        super::update_young(
+            &ctx.state,
+            "debian",
+            "bookworm",
+            held,
+            &Default::default(),
+            &none,
+            age,
+            now,
+            true,
+        )
+        .await
+        .unwrap();
+        let refused = recheck().await.expect("held now");
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
     }
 
     /// A ledger that cannot be read fails the dating, so the build fails and keeps the

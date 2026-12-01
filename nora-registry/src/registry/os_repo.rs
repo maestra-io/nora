@@ -93,6 +93,17 @@ pub(super) trait OsRepo {
     ) -> impl Future<Output = Option<Response>> + Send + 'a {
         std::future::ready(None)
     }
+
+    /// Runs once a pull-through package read has its answer; `Some` replaces it: what the gate
+    /// passed may have been held while the read ran.
+    fn proxy_recheck<'a>(
+        _state: &'a AppState,
+        _headers: &'a HeaderMap,
+        _repo: &'a str,
+        _path: &'a str,
+    ) -> impl Future<Output = Option<Response>> + Send + 'a {
+        std::future::ready(None)
+    }
 }
 
 /// GET: a pull-through repo proxies every path; a hosted one serves the signing
@@ -129,7 +140,7 @@ pub(super) async fn download<F: OsRepo>(
             return response;
         }
         let url = format!("{}/{}", entry.url().trim_end_matches('/'), path);
-        return crate::registry::repo_proxy_download(
+        let response = crate::registry::repo_proxy_download(
             &state,
             F::NAME,
             F::REGISTRY_TYPE,
@@ -143,6 +154,12 @@ pub(super) async fn download<F: OsRepo>(
             F::content_type(&path),
         )
         .await;
+        if immutable && response.status() == StatusCode::OK {
+            if let Some(refused) = F::proxy_recheck(&state, &headers, &repo, &path).await {
+                return refused;
+            }
+        }
+        return response;
     }
     if path == F::PUBKEY_PATH {
         return match &state.signer {
