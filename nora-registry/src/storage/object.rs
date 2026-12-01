@@ -363,15 +363,10 @@ impl ObjectStorage {
             // options with_allow_http would have accumulated.
             .with_client_options(streaming_client_options().with_allow_http(allow_http))
             .with_virtual_hosted_style_request(virtual_hosted)
-            .with_retry(streaming_retry_config())
-            // A store-side copy that refuses an existing destination, for
-            // `put_from_path_if_absent` (R2's CopyObject precondition header). A store
-            // that ignores the header copies over the key: only the HEAD before the
-            // temp upload guards it there, not a check at the copy.
-            .with_copy_if_not_exists(S3CopyIfNotExists::Header(
-                "cf-copy-destination-if-none-match".into(),
-                "*".into(),
-            ));
+            .with_retry(streaming_retry_config());
+        if let Some(mode) = copy_if_not_exists_for(url) {
+            builder = builder.with_copy_if_not_exists(mode);
+        }
 
         // `s3_credentials_dir = ""` in TOML means unset, as the env override does.
         let credentials_dir = credentials_dir.filter(|d| !d.is_empty());
@@ -597,6 +592,17 @@ fn update_version(token: &str) -> object_store::UpdateVersion {
     }
 }
 
+/// The create-only copy for `put_from_path_if_absent`: R2's CopyObject precondition
+/// header, sent to an R2 endpoint only. Other S3 stores ignore an unknown header and copy
+/// over the key, so they get none: the copy then reports itself unsupported and the
+/// re-HEAD fallback runs, counted in `nora_storage_conditional_fallback_total`.
+fn copy_if_not_exists_for(endpoint: &str) -> Option<S3CopyIfNotExists> {
+    let url = reqwest::Url::parse(endpoint).ok()?;
+    let host = url.host_str()?.to_ascii_lowercase();
+    host.ends_with(".r2.cloudflarestorage.com")
+        .then(|| S3CopyIfNotExists::Header("cf-copy-destination-if-none-match".into(), "*".into()))
+}
+
 /// A conditional write the store cannot do, done unconditionally: counted and logged,
 /// so a push never fails for it and the metric shows a store without the guarantee.
 fn conditional_fallback(operation: &'static str, key: &str, why: &dyn std::fmt::Display) {
@@ -751,17 +757,19 @@ impl StorageBackend for ObjectStorage {
             Err(object_store::Error::AlreadyExists { .. }) => Ok(false),
             // Checked again after the upload, so a key published while it ran is kept: what
             // stays open is the gap between this HEAD and the copy, not the whole upload. A
-            // HEAD that fails is no answer about the key, so nothing is copied over it.
-            Err(e @ object_store::Error::NotImplemented { .. }) => {
-                match bounded_edge_retry(METADATA_OP_TIMEOUT, || self.store.head(&to)).await {
-                    Ok(_) => Ok(false),
-                    Err(object_store::Error::NotFound { .. }) => {
-                        conditional_fallback("put_from_path_if_absent", key, &e);
-                        self.copy(&tmp, key, Some(sha256)).await.map(|()| true)
-                    }
-                    Err(head) => Err(map_err(head)),
+            // HEAD that fails is no answer about the key, so nothing is copied over it. An S3
+            // store without a create-only copy (any endpoint but R2) answers NotSupported.
+            Err(
+                e @ (object_store::Error::NotImplemented { .. }
+                | object_store::Error::NotSupported { .. }),
+            ) => match bounded_edge_retry(METADATA_OP_TIMEOUT, || self.store.head(&to)).await {
+                Ok(_) => Ok(false),
+                Err(object_store::Error::NotFound { .. }) => {
+                    conditional_fallback("put_from_path_if_absent", key, &e);
+                    self.copy(&tmp, key, Some(sha256)).await.map(|()| true)
                 }
-            }
+                Err(head) => Err(map_err(head)),
+            },
             Err(e) => Err(map_err(e)),
         };
         if let Err(e) = self.delete(&tmp).await {
@@ -1874,6 +1882,159 @@ mod tests {
             }
             assert_eq!(&storage.get(key).await.unwrap().0[..], b"published");
             assert!(storage.list(".nora-uploads/").await.unwrap().is_empty());
+        }
+    }
+
+    const IGNORED_KEY: &str = "pypi/p/p-1.0.tar.gz";
+
+    /// An S3 store that, like AWS S3 or MinIO, ignores R2's copy header and answers 200 to
+    /// every CopyObject. The first HEAD of [`IGNORED_KEY`] finds it absent; every later one
+    /// answers `later_head` (200: another writer published it during the temp upload).
+    async fn header_ignoring_s3(later_head: u16) -> (wiremock::MockServer, ObjectStorage) {
+        use wiremock::matchers::{
+            header_exists, method, path, query_param, query_param_is_missing,
+        };
+        use wiremock::{Mock, ResponseTemplate};
+        let server = wiremock::MockServer::start().await;
+        let key = format!("/b/{IGNORED_KEY}");
+        let ok = || ResponseTemplate::new(200);
+        Mock::given(method("HEAD"))
+            .and(path(key.as_str()))
+            .respond_with(ResponseTemplate::new(404))
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("HEAD"))
+            .and(path(key.as_str()))
+            .respond_with(
+                ResponseTemplate::new(later_head)
+                    .insert_header("last-modified", "Tue, 01 Dec 2026 00:00:00 GMT")
+                    .insert_header("etag", "\"pub\"")
+                    .set_body_bytes(b"published".to_vec()),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(query_param_is_missing("uploadId"))
+            .respond_with(ok().set_body_raw(
+                "<InitiateMultipartUploadResult><UploadId>u1</UploadId></InitiateMultipartUploadResult>",
+                "application/xml",
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(query_param("uploadId", "u1"))
+            .respond_with(ok().insert_header("etag", "\"p1\""))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(query_param("uploadId", "u1"))
+            .respond_with(ok().set_body_raw(
+                "<CompleteMultipartUploadResult><ETag>\"t\"</ETag></CompleteMultipartUploadResult>",
+                "application/xml",
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(header_exists("x-amz-copy-source"))
+            .respond_with(ok().set_body_raw(
+                "<CopyObjectResult><ETag>\"c\"</ETag></CopyObjectResult>",
+                "application/xml",
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+        let storage = ObjectStorage::new(&server.uri(), "b", "r", Some("a"), Some("s"), false);
+        (server, storage)
+    }
+
+    async fn ignored_key_put(storage: &ObjectStorage) -> Result<bool> {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("f");
+        std::fs::write(&file, b"late").unwrap();
+        storage
+            .put_from_path_if_absent(IGNORED_KEY, &file, "dd")
+            .await
+    }
+
+    /// The CopyObject requests that reached the store, with whether each carried R2's
+    /// create-only header.
+    async fn copies(server: &wiremock::MockServer) -> Vec<bool> {
+        let requests = server.received_requests().await.unwrap();
+        requests
+            .iter()
+            .filter(|r| r.headers.contains_key("x-amz-copy-source"))
+            .map(|r| r.headers.contains_key("cf-copy-destination-if-none-match"))
+            .collect()
+    }
+
+    /// Audit R63: on an S3 store that ignores R2's copy header, a key another writer
+    /// published while the temp upload ran is kept, and nothing is copied over it.
+    #[tokio::test]
+    async fn a_store_ignoring_the_copy_header_keeps_a_key_published_during_the_upload() {
+        let (server, storage) = header_ignoring_s3(200).await;
+        assert!(!ignored_key_put(&storage).await.unwrap());
+        assert!(copies(&server).await.is_empty(), "copied over the key");
+    }
+
+    /// Audit R60: an absent key on such a store goes through the counted fallback, a HEAD
+    /// after the temp upload then a plain copy, not through a header the store ignores.
+    #[tokio::test]
+    async fn a_store_ignoring_the_copy_header_takes_the_counted_fallback() {
+        let count = || {
+            crate::metrics::STORAGE_CONDITIONAL_FALLBACK
+                .with_label_values(&["put_from_path_if_absent"])
+                .get()
+        };
+        let before = count();
+        let (server, storage) = header_ignoring_s3(404).await;
+        assert!(ignored_key_put(&storage).await.unwrap());
+        assert_eq!(copies(&server).await, vec![false]);
+        let heads = server.received_requests().await.unwrap();
+        let key = format!("/b/{IGNORED_KEY}");
+        let heads = heads
+            .iter()
+            .filter(|r| r.method.as_str() == "HEAD" && r.url.path() == key)
+            .count();
+        assert_eq!(heads, 2, "one HEAD of the key before the upload, one after");
+        assert!(count() > before);
+    }
+
+    /// Audit R69: on such a store a HEAD that fails after the upload is the answer, and
+    /// nothing is copied (the header-only path reported success over the key).
+    #[tokio::test]
+    async fn a_store_ignoring_the_copy_header_copies_nothing_when_the_head_fails() {
+        let (server, storage) = header_ignoring_s3(403).await;
+        assert!(ignored_key_put(&storage).await.is_err());
+        assert!(copies(&server).await.is_empty());
+    }
+
+    /// Production on R2 keeps its create-only copy header; no other endpoint gets it.
+    #[test]
+    fn only_an_r2_endpoint_gets_the_r2_copy_header() {
+        for r2 in [
+            "https://0123abcd.r2.cloudflarestorage.com",
+            "https://0123abcd.eu.r2.cloudflarestorage.com/",
+            "https://bucket.0123abcd.R2.cloudflarestorage.com",
+        ] {
+            assert!(
+                matches!(copy_if_not_exists_for(r2), Some(S3CopyIfNotExists::Header(k, v))
+                    if k == "cf-copy-destination-if-none-match" && v == "*"),
+                "{r2}"
+            );
+        }
+        for other in [
+            "https://s3.us-east-1.amazonaws.com",
+            "http://minio:9000",
+            "https://r2.cloudflarestorage.com.example.org",
+            "https://example.org/x.r2.cloudflarestorage.com",
+            "not a url",
+        ] {
+            assert!(copy_if_not_exists_for(other).is_none(), "{other}");
         }
     }
 
