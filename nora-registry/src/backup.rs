@@ -514,13 +514,13 @@ pub async fn restore_backup(
     // as one: the records it wrote do not make the store the authority. Whatever mode
     // this run is, finishing it drops the marker.
     let found_marker = listed.iter().any(|k| k == RESTORE_MARKER);
-    // `--include-tokens` lifts only the revocation marks the store has now: a revoke during
-    // the run wins.
+    // `--include-tokens` lifts only the revocation marks the store has now, of the archive's
+    // records: a revoke during the run wins.
     let mut marks_at_start = std::collections::HashMap::new();
-    for mark in listed
-        .iter()
-        .filter(|k| include_tokens && tokens::is_revocation_mark(k))
-    {
+    for mark in listed.iter().filter(|k| {
+        include_tokens
+            && tokens::marked_record(k).is_some_and(|r| archive_tokens.records.contains(&r))
+    }) {
         match storage.get_versioned(mark).await {
             Ok((_, version)) => {
                 marks_at_start.insert(mark.clone(), version);
@@ -566,6 +566,8 @@ pub async fn restore_backup(
     // Token records of the archive met so far, in its order.
     let mut position = 0;
     let mut tokens_skipped = 0;
+    // Records a resumed run had done that the store still had when listed.
+    let mut done_kept = Vec::new();
     // A restore that writes token records puts the archive's marks first, so no record is in
     // the store without the mark the archive holds for it, whatever the order or a failure.
     let writes_tokens = marked || include_tokens;
@@ -636,6 +638,8 @@ pub async fn restore_backup(
                         if lacks(&key) {
                             keep_revoked(storage, &key).await?;
                             tokens_skipped += 1;
+                        } else {
+                            done_kept.push(key);
                         }
                         pb.inc(1);
                         continue;
@@ -702,6 +706,8 @@ pub async fn restore_backup(
                 if lacks(&path) {
                     keep_revoked(storage, &path).await?;
                     tokens_skipped += 1;
+                } else {
+                    done_kept.push(path);
                 }
                 pb.inc(1);
                 continue;
@@ -773,6 +779,15 @@ pub async fn restore_backup(
             .await
             .map_err(|e| format!("storage list failed: {}", e))?;
         drop_revoked_records(storage, listed).await?;
+    }
+
+    // One revoked since the listing (by a release that leaves no mark) is marked too, right
+    // before the marker goes.
+    for key in &done_kept {
+        if !tokens::record_exists(storage, key).await? {
+            keep_revoked(storage, key).await?;
+            tokens_skipped += 1;
+        }
     }
 
     if found_marker || (marked && !unmarked) {

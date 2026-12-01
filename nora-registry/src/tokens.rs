@@ -78,7 +78,7 @@ pub async fn marked_revoked(storage: &Storage, key: &str) -> Result<bool, String
 }
 
 /// Whether the record `key` is in the store; a store failure is an error, never "no".
-async fn record_exists(storage: &Storage, key: &str) -> Result<bool, String> {
+pub async fn record_exists(storage: &Storage, key: &str) -> Result<bool, String> {
     match storage.get(key).await {
         Ok(_) => Ok(true),
         Err(StorageError::NotFound) => Ok(false),
@@ -344,7 +344,8 @@ pub struct TokenStore {
     revocations: Arc<AtomicU64>,
     /// Single-flight of the verify slow path: SHA256(token) -> the lock its
     /// verifications take in turn. The requests that miss the cache together
-    /// (TTL expiry, restart) do one storage read and one Argon2, the rest read
+    /// (TTL expiry, restart) do one read of the record (and, when it is there, one of its
+    /// revocation mark) and one Argon2, the rest read
     /// the cache the first one filled. An entry lives while a request holds it.
     verify_flights: Arc<parking_lot::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
 }
@@ -492,7 +493,8 @@ impl TokenStore {
             return verdict;
         }
 
-        // Slow path: one storage read and Argon2, one request at a time per token;
+        // Slow path: the record read (then its revocation mark's when it is there) and Argon2,
+        // one request at a time per token;
         // a request that waited its turn reads the cache the one before it filled.
         // Misses are not cached (no negative cache): an unknown token costs a read
         // each time, and brute force is bounded by the auth rate limiter, not here.
