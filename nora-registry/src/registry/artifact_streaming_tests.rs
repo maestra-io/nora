@@ -2,11 +2,11 @@
 // SPDX-License-Identifier: MIT
 
 //! Audit A099: the cold-miss go zip, cargo crate, gem file, ansible tarball and terraform
-//! provider and module archives go through the spool under single-flight, as Maven's artifacts
-//! do: a body over `stream_threshold_mb` is spooled, served whole and still held by the
+//! provider and module archives (review R61: and the deb and rpm pull-through package) go
+//! through the spool under single-flight, as Maven's artifacts do: a body over `stream_threshold_mb` is spooled, served whole and still held by the
 //! quarantine by its digest.
 
-use crate::config::Config;
+use crate::config::{Config, RepoProxyEntry};
 use crate::digest_quarantine::QuarantineMode;
 use crate::test_helpers::{body_bytes, create_test_context_with_config, send};
 use axum::http::{Method, StatusCode};
@@ -43,7 +43,7 @@ struct Case {
     seed: Option<(&'static str, fn(&str) -> String)>,
 }
 
-const CASES: [Case; 6] = [
+const CASES: &[Case] = &[
     Case {
         upstream: "/example.com/big/@v/v1.0.0.zip",
         request: "/go/example.com/big/@v/v1.0.0.zip",
@@ -105,7 +105,35 @@ const CASES: [Case; 6] = [
             |uri| format!("{uri}/m.tar.gz"),
         )),
     },
+    #[cfg(feature = "deb")]
+    DEB,
+    #[cfg(feature = "rpm")]
+    Case {
+        upstream: "/Packages/b/big-1.0-1.x86_64.rpm",
+        request: "/rpm/fedora/Packages/b/big-1.0-1.x86_64.rpm",
+        key: "rpm/fedora/Packages/b/big-1.0-1.x86_64.rpm",
+        configure: |c, uri| {
+            c.rpm.enabled = true;
+            c.rpm.proxies.insert("fedora".into(), RepoProxyEntry::Simple(uri));
+        },
+        seed: None,
+    },
 ];
+
+/// A pool file of a per-repo deb pull-through proxy.
+#[cfg(feature = "deb")]
+const DEB: Case = Case {
+    upstream: "/pool/main/b/big/big_1.0_amd64.deb",
+    request: "/deb/debian/pool/main/b/big/big_1.0_amd64.deb",
+    key: "deb/debian/pool/main/b/big/big_1.0_amd64.deb",
+    configure: |c, uri| {
+        c.deb.enabled = true;
+        c.deb
+            .proxies
+            .insert("debian".into(), RepoProxyEntry::Simple(uri));
+    },
+    seed: None,
+};
 
 /// Every format: an artifact over the spool threshold is spooled, served whole with its length
 /// and cached under quarantine `off`, and held by its digest under `enforce`. Before, it was
@@ -113,7 +141,7 @@ const CASES: [Case; 6] = [
 #[tokio::test]
 async fn artifacts_over_the_threshold_are_spooled_and_still_quarantined() {
     let big = big();
-    for case in &CASES {
+    for case in CASES {
         let server = upstream(case.upstream, big.clone()).await;
         for (mode, want) in [
             (QuarantineMode::Off, StatusCode::OK),
@@ -183,13 +211,44 @@ async fn concurrent_misses_of_a_go_zip_share_one_upstream_fetch() {
     server.verify().await;
 }
 
+/// review R61: concurrent cold misses of one deb pool file make one upstream request, and each
+/// gets the whole body.
+#[cfg(feature = "deb")]
+#[tokio::test]
+async fn concurrent_misses_of_a_deb_pool_file_share_one_upstream_fetch() {
+    let big = big();
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(DEB.upstream))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(big.clone())
+                .set_delay(std::time::Duration::from_millis(300)),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let uri = server.uri();
+    let ctx = create_test_context_with_config(move |c| {
+        c.server.stream_threshold_mb = 1;
+        (DEB.configure)(c, uri);
+    });
+    let get = || send(&ctx.app, Method::GET, DEB.request, "");
+    let answers = futures::future::join_all([get(), get(), get()]).await;
+    for resp in answers {
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(body_bytes(resp).await[..] == big[..]);
+    }
+    server.verify().await;
+}
+
 /// Every format: an artifact over `proxy_max_buffered_mb` is served from the spool but not
 /// cached, because its cache hit would read the copy whole (above the bound such a read was
 /// always under).
 #[tokio::test]
 async fn artifacts_over_the_buffer_cap_are_served_but_not_cached() {
     let big = big();
-    for case in &CASES {
+    for case in CASES {
         let server = upstream(case.upstream, big.clone()).await;
         let (uri, configure) = (server.uri(), case.configure);
         let ctx = create_test_context_with_config(move |c| {

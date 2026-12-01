@@ -3098,14 +3098,14 @@ pub(crate) async fn repo_proxy_download(
             .or(state.config.curation.quarantine_ttl.as_deref()),
     );
 
-    let serve = |data: Bytes| {
+    let serve = |data: Body| {
         let mut builder = axum::http::Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, content_type);
         if !immutable {
             builder = builder.header(header::CACHE_CONTROL, "no-cache");
         }
-        builder.body(Body::from(data)).expect("valid response")
+        builder.body(data).expect("valid response")
     };
 
     // A store that cannot be read is a retryable 503, not a miss answered by the upstream.
@@ -3154,22 +3154,34 @@ pub(crate) async fn repo_proxy_download(
                     return resp;
                 }
             }
-            return serve(data.clone()).into_response();
+            return serve(Body::from(data.clone())).into_response();
         }
     }
 
-    match proxy_fetch(
-        &state.http_client,
-        &url,
-        Duration::from_secs(timeout_secs),
-        auth,
-        &state.circuit_breaker,
-        rt,
-    )
-    .await
-    {
-        Ok(data) => {
+    // A package is spooled above `stream_threshold_mb`, one upstream fetch per key (review
+    // R61, as A099's formats); the TTL-bounded metadata stays a buffered read.
+    let fetched = if immutable {
+        proxy_fetch_artifact(state, &key, registry, &url, timeout_secs, auth, rt)
+            .await
+            .map(|(data, duty)| (data, Ok(duty)))
+    } else {
+        let timeout = Duration::from_secs(timeout_secs);
+        proxy_fetch(
+            &state.http_client,
+            &url,
+            timeout,
+            auth,
+            &state.circuit_breaker,
+            rt,
+        )
+        .await
+        .map(|data| {
             let data = Bytes::from(data);
+            (ProxyBody::Mem(data.clone()), Err(data))
+        })
+    };
+    match fetched {
+        Ok((data, duty)) => {
             state.metrics.record_download(registry);
             state.metrics.record_cache_miss(registry);
             state.activity.push(ActivityEntry::new(
@@ -3181,27 +3193,36 @@ pub(crate) async fn repo_proxy_download(
             state
                 .audit
                 .log(AuditEntry::new("proxy_fetch", "proxy", "", registry, ""));
-            if immutable {
-                state.spawn_cache_immutable(registry, key, data.clone());
-                if let Some(resp) = crate::digest_quarantine::proxy_gate_dated(
-                    &state.digest_store,
-                    registry,
-                    &data,
-                    &q_mode,
-                    q_secs,
-                    &url,
-                    None,
-                )
-                .await
-                {
-                    return resp;
+            match duty {
+                Ok(duty) => {
+                    // Only the request whose fetch ran caches; a cache hit reads its copy whole.
+                    let buffered = state.config.server.proxy_max_buffered();
+                    if duty.settle() && data.fits_whole_read(buffered) {
+                        spawn_cache_body(state, registry, key.clone(), data.clone());
+                    }
+                    if !matches!(q_mode, crate::digest_quarantine::QuarantineMode::Off) {
+                        if let Some(resp) = crate::digest_quarantine::proxy_gate_digest(
+                            &state.digest_store,
+                            registry,
+                            &data.digest(),
+                            &q_mode,
+                            q_secs,
+                            &url,
+                            None,
+                        )
+                        .await
+                        {
+                            return resp;
+                        }
+                    }
                 }
-            } else {
-                state.spawn_cache(registry, key, data.clone());
+                Err(metadata) => state.spawn_cache(registry, key.clone(), metadata),
             }
-            serve(data).into_response()
+            data.serve(registry, &key, serve).await
         }
         Err(ProxyError::CircuitOpen(reg)) => circuit_open_response(&reg),
+        // NORA refused the body itself (cap, spool busy, local disk): never upstream's fault.
+        Err(ProxyError::Spool(e)) => e.response(registry),
         Err(e) => {
             // Upstream failed — serve the stale cached copy if we have one.
             if let Some(data) = cached {
@@ -3223,7 +3244,7 @@ pub(crate) async fn repo_proxy_download(
                         return resp;
                     }
                 }
-                let mut response = serve(data).into_response();
+                let mut response = serve(Body::from(data)).into_response();
                 response.headers_mut().insert(
                     header::HeaderName::from_static("x-nora-stale"),
                     header::HeaderValue::from_static("true"),

@@ -5374,7 +5374,7 @@ mod unreadable_sidecar;
 /// A075: a version published while its tarball is fetched from an upstream keeps its bytes.
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
-mod fill_publish_race;
+pub(crate) mod fill_publish_race;
 
 /// A version whose tarball an upstream document places outside that upstream (another host, or
 /// a URL that only starts like the upstream's) is no version NORA serves: npm would download it

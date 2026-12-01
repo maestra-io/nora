@@ -26,13 +26,13 @@ fn sha(b: &[u8]) -> String {
 
 /// Whether the tarball was asked for, and whether its answer may go.
 #[derive(Default)]
-struct Gate {
+pub(crate) struct Gate {
     state: Mutex<(bool, bool)>,
     changed: Condvar,
 }
 
 impl Gate {
-    fn set(&self, asked: Option<bool>, open: Option<bool>) {
+    pub(crate) fn set(&self, asked: Option<bool>, open: Option<bool>) {
         let mut state = self.state.lock().unwrap();
         state.0 |= asked.unwrap_or(false);
         state.1 |= open.unwrap_or(false);
@@ -40,7 +40,7 @@ impl Gate {
     }
 
     /// Wait (at most 30 s) until `done` holds of (asked, open).
-    fn wait(&self, done: impl Fn(&(bool, bool)) -> bool) -> bool {
+    pub(crate) fn wait(&self, done: impl Fn(&(bool, bool)) -> bool) -> bool {
         let state = self.state.lock().unwrap();
         let (state, _) = self
             .changed
@@ -52,7 +52,7 @@ impl Gate {
 
 /// The upstream's tarball, answered once the test opens the gate. wiremock runs each server on
 /// a thread of its own, so the wait blocks only the upstream.
-struct GatedTarball(Vec<u8>, Arc<Gate>);
+pub(crate) struct GatedTarball(pub(crate) Vec<u8>, pub(crate) Arc<Gate>);
 
 impl Respond for GatedTarball {
     fn respond(&self, _: &Request) -> ResponseTemplate {
