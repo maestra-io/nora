@@ -253,8 +253,6 @@ fn record_sightings(
     refreshed: &IndexFile,
     now: i64,
 ) -> bool {
-    // First, so an expired row never stands for its digest (it is recorded anew).
-    let pruned = prune(seen, now - crate::digest_quarantine::PRUNE_TTL_SECS);
     let before = listed(previous);
     let after: BTreeMap<String, String> = listed(refreshed)
         .into_iter()
@@ -287,6 +285,9 @@ fn record_sightings(
             }
         }
     }
+    // After the departures read their dates, before the arrivals: an expired row never
+    // stands for a digest that comes back (it is recorded anew).
+    let pruned = prune(seen, now - crate::digest_quarantine::PRUNE_TTL_SECS);
     for (key, digest) in after {
         if before
             .get(&key)
@@ -566,8 +567,8 @@ async fn record_first_sight(
     Ok(seen)
 }
 
-/// A row about to pass the prune age for other bytes than `refreshed` names, while NORA
-/// still holds a cached copy of them, is kept another prune age: the index keeps naming
+/// A kept row about to pass the prune age for other bytes than `refreshed` names, while
+/// NORA still holds a cached copy of them, is kept another prune age: the index keeps naming
 /// the copy [`chart`] serves, and the copy its date (R51). Only versions with such a row
 /// ask the store. Whether any was kept.
 async fn keep_cached_rows(
@@ -593,10 +594,12 @@ async fn keep_cached_rows(
         let Some(pin) = state.storage.pin(&chart_key(repo, name, &file)).await else {
             continue;
         };
-        if let Some(r) = row.of_mut(&ledger_digest(&pin)).filter(|r| expiring(r)) {
-            if !r.is_kept() {
-                r.kept = Some(r.seen);
-            }
+        // A row not kept yet is the one this refresh replaces: [`record_sightings`] keeps it
+        // with the date it had.
+        if let Some(r) = row
+            .of_mut(&ledger_digest(&pin))
+            .filter(|r| r.is_kept() && expiring(r))
+        {
             r.seen = now;
             kept = true;
         }
@@ -828,14 +831,19 @@ async fn chart(
     let label = format!("{repo}/{file}");
 
     // Integrity-gated: a copy failing its pin is dropped and refetched, a storage
-    // fault answers 503.
-    let cached = match crate::registry::read_cached_artifact(&state, "helm", &key, false).await {
-        Ok(cached) => cached,
-        Err(response) => return response,
-    };
+    // fault answers 503. Read before the download policy only where the date needs the
+    // copy's digest (`trust_created`).
+    let read = || crate::registry::read_cached_artifact(&state, "helm", &key, false);
+    let mut cached = None;
+    if dated {
+        cached = match read().await {
+            Ok(cached) => cached,
+            Err(response) => return response,
+        };
+    }
     // A cached copy is dated by its own digest, not by the bytes a re-digest names (R51).
     // One the loaded entry and ledger know nothing of (filled meanwhile from a newer index)
-    // has them read again first: never another digest's date.
+    // has them read again first when a release age reads the date: never another digest's.
     if let Some(cached) = &cached {
         let digest = cached.digest();
         let unknown = |entry: &Option<Option<ChartVersion>>, seen: &FirstSeen| {
@@ -850,7 +858,7 @@ async fn chart(
                 None => false,
             }
         };
-        if unknown(&entry, &seen) {
+        if engine.reads_release_date(RegistryType::Helm) && unknown(&entry, &seen) {
             match load_index(&state, &repo, up).await {
                 Ok((index, ledger, _)) => {
                     entry = Some(lookup(index));
@@ -896,6 +904,12 @@ async fn chart(
         return response;
     }
 
+    if !dated {
+        cached = match read().await {
+            Ok(cached) => cached,
+            Err(response) => return response,
+        };
+    }
     if let Some(cached) = cached {
         let digest = cached.digest();
         if let Some(response) = crate::curation::verify_integrity_by_hash(
@@ -1437,6 +1451,39 @@ serverInfo:
         );
         let json = serde_json::to_string(&written).unwrap();
         assert_eq!(json, r#"{"a/1.0.0":{"digest":"sha256:cc","seen":5}}"#);
+    }
+
+    /// R51 review: a digest leaving the index past its first sight's prune age keeps the date
+    /// it had then (its first sight, or a later `created`), not the bare `created`.
+    #[test]
+    fn a_departing_digest_past_the_prune_age_keeps_its_date() {
+        let index = |rows: &[(&str, &str, &str)]| {
+            let mut s = String::from("apiVersion: v1\nentries:\n  a:\n");
+            for (version, created, digest) in rows {
+                s.push_str(&format!(
+                    "  - version: {version}\n    created: {created}\n    digest: {digest}\n"
+                ));
+            }
+            parse_index_yaml(s.as_bytes()).unwrap()
+        };
+        const OLD: &str = "2019-01-01T00:00:00Z";
+        const LATE: &str = "2099-01-01T00:00:00Z";
+        let now = 2_000_000_000;
+        let first_sight = now - crate::digest_quarantine::PRUNE_TTL_SECS - 1;
+        let previous = index(&[("1.0.0", OLD, "aa"), ("2.0.0", LATE, "cc")]);
+        let refreshed = index(&[("1.0.0", OLD, "bb"), ("2.0.0", OLD, "dd")]);
+        let mut seen = FirstSeen::new();
+        for (key, digest) in [("a/1.0.0", "sha256:aa"), ("a/2.0.0", "sha256:cc")] {
+            seen.insert(key.into(), Sighting::new(digest.into(), first_sight, None));
+        }
+        assert!(record_sightings(&mut seen, &previous, &refreshed, now));
+        let date = |n: usize, digest: &str| {
+            let mut copy = refreshed.entries["a"][n].clone();
+            serve_cached(&mut copy, digest.into());
+            effective_date(&seen, "a", &copy)
+        };
+        assert_eq!(date(0, "aa"), Some(first_sight));
+        assert_eq!(date(1, "cc"), crate::curation::parse_iso8601_to_unix(LATE));
     }
 
     #[test]
