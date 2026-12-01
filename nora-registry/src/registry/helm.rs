@@ -100,6 +100,10 @@ struct ChartVersion {
     urls: Vec<String>,
     #[serde(flatten)]
     extra: Map<String, Value>,
+    /// `digest` is NORA's cached copy's, not the index's: `created` describes other bytes and
+    /// dates nothing, only the ledger does ([`serve_cached`]).
+    #[serde(skip)]
+    cached_other: bool,
 }
 
 fn null_as_default<'de, D, T>(d: D) -> Result<T, D::Error>
@@ -149,6 +153,9 @@ struct Sighting {
     /// (R51) and when the version comes back (R52).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     kept: Option<i64>,
+    /// Kept with no date: the digest was undated when the index stopped naming it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    undated: bool,
     /// The rows a re-digest replaced.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     earlier: Vec<Sighting>,
@@ -160,8 +167,13 @@ impl Sighting {
             digest,
             seen,
             kept,
+            undated: false,
             earlier: Vec::new(),
         }
+    }
+
+    fn is_kept(&self) -> bool {
+        self.kept.is_some() || self.undated
     }
 
     /// The row (this one, or one it replaced) recording `digest`.
@@ -196,12 +208,13 @@ fn first_seen_key(repo: &str) -> String {
 /// `created`, but never earlier than NORA's first sight of that digest, as the publisher
 /// writes `created` (A068); a digest the index stopped naming keeps the date it had then.
 fn effective_date(seen: &FirstSeen, name: &str, v: &ChartVersion) -> Option<i64> {
-    let created = v.created_unix();
+    let created = v.created_unix().filter(|_| !v.cached_other);
     let row = seen
         .get(&sighting_key(name, &v.version))
         .zip(v.sha256())
         .and_then(|(row, d)| row.of(&ledger_digest(d)));
     match row {
+        Some(row) if row.undated => None,
         Some(Sighting {
             kept: Some(date), ..
         }) => Some(*date),
@@ -255,16 +268,15 @@ fn record_sightings(
         }
         let date = effective_date(seen, name, v);
         match seen.get_mut(key).and_then(|row| row.of_mut(&digest)) {
-            Some(row) if row.kept.is_some() => {}
+            Some(row) if row.is_kept() => {}
             Some(row) => {
                 row.kept = date;
                 row.seen = now;
                 changed = true;
             }
-            // Undated while listed: nothing to keep.
             None => {
-                let Some(date) = date else { continue };
-                let row = Sighting::new(digest, now, Some(date));
+                let mut row = Sighting::new(digest, now, date);
+                row.undated = date.is_none();
                 match seen.get_mut(key) {
                     Some(current) => current.earlier.push(row),
                     None => {
@@ -299,12 +311,9 @@ fn record_sightings(
 fn prune(seen: &mut FirstSeen, cutoff: i64) -> bool {
     let mut pruned = false;
     seen.retain(|_, row| {
-        let mut rows = std::mem::take(&mut row.earlier);
-        rows.push(Sighting::new(
-            std::mem::take(&mut row.digest),
-            row.seen,
-            row.kept,
-        ));
+        let mut current = std::mem::replace(row, Sighting::new(String::new(), 0, None));
+        let mut rows = std::mem::take(&mut current.earlier);
+        rows.push(current);
         let all = rows.len();
         rows.retain(|r| r.seen >= cutoff);
         pruned |= rows.len() != all;
@@ -385,10 +394,17 @@ async fn list_cached_copies(state: &AppState, repo: &str, index: &mut IndexFile,
             }
             let key = chart_key(repo, name, &chart_file(name, &v.version));
             if let Some(pin) = state.storage.pin(&key).await {
-                v.digest = Some(pin);
+                serve_cached(v, pin);
             }
         }
     }
+}
+
+/// `v` as NORA serves it from a cached copy with `digest` (hex sha256, `sha256:` accepted).
+fn serve_cached(v: &mut ChartVersion, digest: String) {
+    let own = |d: &str| ledger_digest(d.strip_prefix("sha256:").unwrap_or(d));
+    v.cached_other = v.sha256().map(own) != Some(own(&digest));
+    v.digest = Some(digest);
 }
 
 /// Hide internal-namespace charts, versions whose digest is `held`, and (when the
@@ -805,8 +821,19 @@ async fn chart(
                 Err(response) => return response,
             }
         }
-        if let Some(Some(v)) = &mut entry {
-            v.digest = Some(digest);
+        match &mut entry {
+            Some(Some(v)) => serve_cached(v, digest),
+            // Gone from the index: a date the ledger kept for these bytes still dates them.
+            Some(None) => {
+                let gone = serde_json::json!({"name": name, "version": version, "digest": digest});
+                entry = serde_json::from_value(gone)
+                    .ok()
+                    .map(|mut v: ChartVersion| {
+                        v.cached_other = true;
+                        Some(v)
+                    });
+            }
+            None => {}
         }
     }
 
@@ -1325,14 +1352,28 @@ serverInfo:
         assert!(record_sightings(&mut seen, &redigested, &again, now + 120));
         assert_eq!(date(&seen, &redigested, 0), Some(now));
         assert_eq!(date(&seen, &again, 0), Some(now + 120));
-        // A version undated while listed keeps nothing.
+        // A version undated while listed is kept undated: re-pushed with a `created`, its
+        // earlier bytes still take no date from it.
         let undated = parse_index_yaml(
             b"apiVersion: v1\nentries:\n  a:\n  - version: 3.0.0\n    digest: ee\n",
         )
         .unwrap();
         let mut fresh = FirstSeen::new();
-        assert!(!record_sightings(&mut fresh, &undated, &index(&[]), now));
-        assert!(fresh.is_empty());
+        assert!(record_sightings(
+            &mut fresh,
+            &undated,
+            &index(&[("3.0.0", NEW, "ff")]),
+            now
+        ));
+        let mut copy = index(&[("3.0.0", NEW, "ff")]).entries["a"][0].clone();
+        serve_cached(&mut copy, "ee".into());
+        assert_eq!(effective_date(&fresh, "a", &copy), None);
+        assert!(!record_sightings(
+            &mut fresh,
+            &undated,
+            &index(&[("3.0.0", NEW, "ff")]),
+            now + 1
+        ));
         // A row past the prune age never stands for its digest: one coming back is new.
         let gone = index(&[]);
         let mut expired = FirstSeen::new();
@@ -2041,6 +2082,46 @@ mod integration_tests {
             let key = super::chart_key("demo", "demo", "demo-1.0.0.tgz");
             storage.put(&key, b"one, re-pushed").await.unwrap();
             let (status, body) = get_chart(&ctx, "1.0.0").await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+            assert!(body.contains("min-release-age"), "{body}");
+        }
+    }
+
+    /// R51 review: a cached copy keeps the date of its own digest. Undated bytes take no date
+    /// from the `created` of the bytes that replaced them, and stay listed and served; a
+    /// version gone from the index is dated by the date the ledger kept for its cached bytes.
+    #[tokio::test]
+    async fn a_cached_copy_keeps_the_date_of_its_own_digest() {
+        let sha = |body: &[u8]| hex::encode(sha2::Sha256::digest(body));
+        for (_dir, storage) in backends() {
+            let today = now_iso();
+            let first = dated_index(&[
+                ("1.0.0", None, b"one"),
+                ("2.0.0", Some("2019-06-01T00:00:00Z"), b"two"),
+            ]);
+            let future = dated_index(&[
+                ("1.0.0", None, b"one"),
+                ("2.0.0", Some("2099-01-01T00:00:00Z"), b"two"),
+            ]);
+            let then = dated_index(&[("1.0.0", Some(&today), b"one, re-pushed")]);
+            let up = staged_upstream(&[first, future, then], &[]).await;
+            let ctx = dated_context(&up, storage.clone());
+            assert_eq!(listed(&index_json(&ctx).await), ["1.0.0", "2.0.0"]);
+            for (version, body) in [("1.0.0", &b"one"[..]), ("2.0.0", b"two")] {
+                let key = super::chart_key("demo", "demo", &format!("demo-{version}.tgz"));
+                storage.put(&key, body).await.unwrap();
+            }
+            // 2.0.0 re-dated to a future `created` (same bytes), then gone with 1.0.0 re-pushed.
+            assert_eq!(listed(&index_json(&ctx).await), ["1.0.0"]);
+            assert_eq!(
+                listed_digests(&index_json(&ctx).await),
+                [("1.0.0".to_string(), sha(b"one"))]
+            );
+            assert_eq!(
+                get_chart(&ctx, "1.0.0").await,
+                (StatusCode::OK, "one".into())
+            );
+            let (status, body) = get_chart(&ctx, "2.0.0").await;
             assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
             assert!(body.contains("min-release-age"), "{body}");
         }

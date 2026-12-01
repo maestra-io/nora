@@ -5659,7 +5659,7 @@ mod terraform_dates_judged {
             cfg.curation.mode = crate::config::CurationMode::Enforce;
             cfg.curation.terraform.min_release_age = Some("3d".into());
             cfg.circuit_breaker.enabled = true;
-            cfg.circuit_breaker.failure_threshold = 2;
+            cfg.circuit_breaker.failure_threshold = 1;
             cfg.circuit_breaker.reset_timeout = 3600;
         });
         let source = format!("{}/young.tar.gz", server.uri());
@@ -5674,7 +5674,13 @@ mod terraform_dates_judged {
                 StatusCode::NO_CONTENT
             );
         }
-        assert!(ctx.state.circuit_breaker.check("terraform").is_ok());
+        let cb = &ctx.state.circuit_breaker;
+        assert!(cb.check("terraform").is_ok());
+        let dates = super::super::upstream_dates::breaker_key(
+            crate::registry_type::RegistryType::Terraform,
+            &server.uri(),
+        );
+        assert!(cb.check(&dates).is_err(), "the lookup reports to {dates}");
     }
 
     /// R42: under `log` the write time of NORA's copy dates nothing: an undated provider file
