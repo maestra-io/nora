@@ -410,6 +410,20 @@ async fn resumable(storage: &Storage, archive: &str) -> Result<Option<usize>, St
         .map(|p| p.done))
 }
 
+/// A record a resumed restore had written and the store lost since was revoked, maybe by a
+/// release that leaves no mark: it gets one, so the archive never brings it back once the
+/// restore marker goes. A failure keeps the marker (the restore stops).
+async fn keep_revoked(storage: &Storage, key: &str) -> Result<(), String> {
+    let Some(mark) = tokens::revoked_key(key) else {
+        return Ok(());
+    };
+    storage
+        .put_if_absent(&mark, axum::body::Bytes::new())
+        .await
+        .map(|_| ())
+        .map_err(|e| format!("Failed to store {mark}: {e}"))
+}
+
 /// Restore artifacts from a backup file.
 ///
 /// A store that already holds token records is the authority on which tokens exist: a
@@ -559,10 +573,14 @@ pub async fn restore_backup(
         // A mark the store has (a lifted one) is its own state: kept.
         for (mark, body) in archive_tokens.marks_first(include_tokens) {
             mark_token_restore(storage, &mut unmarked, &progress).await?;
-            storage
+            let put = storage
                 .put_if_absent(mark, body.clone().into())
                 .await
                 .map_err(|e| format!("Failed to store {mark}: {e}"))?;
+            if put {
+                total_bytes += body.len() as u64;
+                artifact_count += 1;
+            }
         }
     }
 
@@ -615,7 +633,10 @@ pub async fn restore_backup(
                     tokens::check_record(record, &data)?;
                     position += 1;
                     if marked && position <= progress.done {
-                        tokens_skipped += usize::from(lacks(&key));
+                        if lacks(&key) {
+                            keep_revoked(storage, &key).await?;
+                            tokens_skipped += 1;
+                        }
                         pb.inc(1);
                         continue;
                     }
@@ -671,7 +692,10 @@ pub async fn restore_backup(
         if record {
             position += 1;
             if marked && position <= progress.done {
-                tokens_skipped += usize::from(lacks(&path));
+                if lacks(&path) {
+                    keep_revoked(storage, &path).await?;
+                    tokens_skipped += 1;
+                }
                 pb.inc(1);
                 continue;
             }
@@ -1739,6 +1763,19 @@ mod tests {
             );
             assert_eq!(stats.tokens_skipped, if resumes { 1 } else { 2 }, "{name}");
             assert!(storage.stat(RESTORE_MARKER).await.is_none(), "{name}");
+            if resumes {
+                // The marker is gone: with the records lost too, the revoke still holds.
+                storage.delete(kept).await.unwrap();
+                storage.delete(pending).await.unwrap();
+                restore_backup(&storage, &backup_file, false).await.unwrap();
+                assert!(
+                    matches!(
+                        fresh.verify_token(&raw[revoked]).await,
+                        Err(TokenError::NotFound)
+                    ),
+                    "{name}: a revoked token came back on the next restore"
+                );
+            }
         }
     }
 

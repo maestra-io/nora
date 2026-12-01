@@ -95,8 +95,8 @@ async fn record_exists(storage: &Storage, key: &str) -> Result<bool, String> {
 /// The mark becomes [`LIFTED`] first (conditional on its version), and a record the store
 /// has is never written over: a revoke takes a record that is in, and one that is not cannot
 /// be revoked until this write, after which a revoke writes a revoked mark again that the
-/// check after the write sees. A write that fails leaves the token revoked (the lifted mark
-/// counts while the record is missing). `Ok(false)`: a revoke won.
+/// check after the write sees. A write that fails and leaves the record absent leaves the
+/// token revoked (the lifted mark counts while the record is missing). `Ok(false)`: a revoke won.
 pub async fn write_lifted<F>(
     storage: &Storage,
     key: &str,
