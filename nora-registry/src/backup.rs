@@ -643,7 +643,14 @@ pub async fn restore_backup(
                     mark_token_restore(storage, &mut unmarked, &progress).await?;
                     let write = tokens::import_record(storage, record, &data);
                     let written = if include_tokens {
-                        tokens::write_lifted(storage, &key, write, at_start(&key)).await?
+                        match tokens::write_lifted(storage, &key, write, at_start(&key)).await? {
+                            tokens::Lift::Written => true,
+                            tokens::Lift::Revoked => false,
+                            tokens::Lift::Kept => {
+                                pb.inc(1);
+                                continue;
+                            }
+                        }
                     } else {
                         tokens::write_unless_revoked(storage, &key, write).await?
                     };
@@ -711,7 +718,14 @@ pub async fn restore_backup(
                 .map_err(|e| format!("Failed to store {}: {}", path, e))
         };
         let written = if record && include_tokens {
-            tokens::write_lifted(storage, &path, write, at_start(&path)).await?
+            match tokens::write_lifted(storage, &path, write, at_start(&path)).await? {
+                tokens::Lift::Written => true,
+                tokens::Lift::Revoked => false,
+                tokens::Lift::Kept => {
+                    pb.inc(1);
+                    continue;
+                }
+            }
         } else if record {
             tokens::write_unless_revoked(storage, &path, write).await?
         } else {
@@ -1804,9 +1818,8 @@ mod tests {
             storage.put(&key, b"{}").await.unwrap();
             Ok(())
         };
-        assert!(tokens::write_lifted(&storage, &key, write, None)
-            .await
-            .unwrap());
+        let lift = tokens::write_lifted(&storage, &key, write, None).await;
+        assert_eq!(lift.unwrap(), tokens::Lift::Written);
         assert!(!tokens::marked_revoked(&storage, &key).await.unwrap());
 
         // A revoke during the run: a new mark, then the record goes. Not lifted.
@@ -1814,9 +1827,8 @@ mod tests {
         assert!(tokens::marked_revoked(&storage, &key).await.unwrap());
         storage.delete(&key).await.unwrap();
         let unused = async { Err::<(), String>("written over a revoke of the run".into()) };
-        assert!(!tokens::write_lifted(&storage, &key, unused, Some(&start))
-            .await
-            .unwrap());
+        let lift = tokens::write_lifted(&storage, &key, unused, Some(&start)).await;
+        assert_eq!(lift.unwrap(), tokens::Lift::Revoked);
 
         // A revoke that lands during the write is seen after it.
         let start = version(storage.clone(), mark.clone()).await;
@@ -1825,11 +1837,8 @@ mod tests {
             storage.put(&mark, b"a revoke").await.unwrap();
             Ok(())
         };
-        assert!(
-            !tokens::write_lifted(&storage, &key, revoked_meanwhile, Some(&start))
-                .await
-                .unwrap()
-        );
+        let lift = tokens::write_lifted(&storage, &key, revoked_meanwhile, Some(&start)).await;
+        assert_eq!(lift.unwrap(), tokens::Lift::Revoked);
         assert!(storage.stat(&key).await.is_none(), "the record stayed");
 
         // A stale mark beside its record (a revoke that did not delete it, or one in
@@ -1837,15 +1846,39 @@ mod tests {
         storage.put(&key, b"{}").await.unwrap();
         let start = version(storage.clone(), mark.clone()).await;
         let unused = async { Err::<(), String>("written over a record in the store".into()) };
-        assert!(tokens::write_lifted(&storage, &key, unused, Some(&start))
-            .await
-            .unwrap());
+        let lift = tokens::write_lifted(&storage, &key, unused, Some(&start)).await;
+        assert_eq!(lift.unwrap(), tokens::Lift::Kept);
         assert!(!tokens::marked_revoked(&storage, &key).await.unwrap());
         storage.delete(&key).await.unwrap();
         assert!(
             tokens::marked_revoked(&storage, &key).await.unwrap(),
             "a revoke in progress that takes the record leaves the token revoked"
         );
+    }
+
+    /// A record beside a revoked mark is revoked, whatever cleanup a revoke or a restore did
+    /// not finish; beside a lifted mark it verifies.
+    #[tokio::test]
+    async fn a_record_beside_a_revoked_mark_does_not_verify() {
+        use crate::tokens::{Role, TokenError, TokenStore};
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::new_local(dir.path().join("data").to_str().unwrap());
+        let raw = TokenStore::new(storage.clone())
+            .create_token("ci", 30, None, Role::Read)
+            .await
+            .unwrap();
+        let key = storage.list_internal(tokens::STORAGE_PREFIX).await.unwrap()[0].clone();
+        let mark = tokens::revoked_key(&key).unwrap();
+        storage.put(&mark, b"a revoke").await.unwrap();
+        assert!(matches!(
+            TokenStore::new(storage.clone()).verify_token(&raw).await,
+            Err(TokenError::NotFound)
+        ));
+        storage.put(&mark, tokens::LIFTED).await.unwrap();
+        TokenStore::new(storage.clone())
+            .verify_token(&raw)
+            .await
+            .unwrap();
     }
 
     /// A plain restore that writes records puts the archive's revocation marks first: a run

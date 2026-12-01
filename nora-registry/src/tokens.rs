@@ -96,32 +96,33 @@ async fn record_exists(storage: &Storage, key: &str) -> Result<bool, String> {
 /// has is never written over: a revoke takes a record that is in, and one that is not cannot
 /// be revoked until this write, after which a revoke writes a revoked mark again that the
 /// check after the write sees. A write that fails and leaves the record absent leaves the
-/// token revoked (the lifted mark counts while the record is missing). `Ok(false)`: a revoke won.
+/// token revoked (the lifted mark counts while the record is missing), and a revoked mark
+/// beside a record revokes it ([`TokenStore::verify_token`]) whatever this cleanup reaches.
 pub async fn write_lifted<F>(
     storage: &Storage,
     key: &str,
     write: F,
     at_start: Option<&str>,
-) -> Result<bool, String>
+) -> Result<Lift, String>
 where
     F: std::future::Future<Output = Result<(), String>>,
 {
     let Some(mark) = revoked_key(key) else {
         write.await?;
-        return Ok(true);
+        return Ok(Lift::Written);
     };
     match storage.get_versioned(&mark).await {
         Ok((body, _)) if body.as_ref() == LIFTED => {}
         Ok((_, version)) => {
             if at_start != Some(version.as_str()) {
-                return Ok(false);
+                return Ok(Lift::Revoked);
             }
             let lifted = storage
                 .put_if_version(&mark, Bytes::from_static(LIFTED), Some(&version))
                 .await
                 .map_err(|e| format!("Failed to lift {mark}: {e}"))?;
             if !lifted {
-                return Ok(false);
+                return Ok(Lift::Revoked);
             }
         }
         Err(StorageError::NotFound) => {}
@@ -129,18 +130,40 @@ where
     }
     // A record the store has stays as it is; a revoke that marked it since is reported.
     if record_exists(storage, key).await? {
-        return Ok(!revoked_since(storage, &mark).await?);
+        return Ok(if revoked_since(storage, &mark).await? {
+            Lift::Revoked
+        } else {
+            Lift::Kept
+        });
     }
     // Checked after a write that failed too: it may have landed.
     let written = write.await;
-    if revoked_since(storage, &mark).await? {
-        match storage.delete(key).await {
-            Ok(()) | Err(StorageError::NotFound) => {}
-            Err(e) => return Err(format!("Failed to drop revoked {key}: {e}")),
+    let after = async {
+        if !revoked_since(storage, &mark).await? {
+            return Ok(Lift::Written);
         }
-        return written.map(|()| false);
+        match storage.delete(key).await {
+            Ok(()) | Err(StorageError::NotFound) => Ok(Lift::Revoked),
+            Err(e) => Err(format!("Failed to drop revoked {key}: {e}")),
+        }
     }
-    written.map(|()| true)
+    .await;
+    match (written, after) {
+        (Ok(()), after) => after,
+        (Err(write), Ok(_)) => Err(write),
+        (Err(write), Err(after)) => Err(format!("{write}; {after}")),
+    }
+}
+
+/// What [`write_lifted`] did with a record.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Lift {
+    /// Written, its token's revocation lifted.
+    Written,
+    /// The store had it: left as it is, its revocation lifted.
+    Kept,
+    /// A revoke during the restore won: not in the store.
+    Revoked,
 }
 
 /// Whether `mark` is a revoked mark (not [`LIFTED`]): after a lift, a revoke wrote it.
@@ -489,6 +512,16 @@ impl TokenStore {
             Err(StorageError::NotFound) => return Err(TokenError::NotFound),
             Err(e) => return Err(TokenError::Storage(e.to_string())),
         };
+
+        // A revoke marks the token before it deletes the record: a record beside a revoked
+        // mark is revoked, also when the delete or a restore's cleanup did not finish.
+        if let Some(mark) = revoked_key(&key) {
+            match self.storage.get(&mark).await {
+                Ok(body) if body.as_ref() != LIFTED => return Err(TokenError::NotFound),
+                Ok(_) | Err(StorageError::NotFound) => {}
+                Err(e) => return Err(TokenError::Storage(e.to_string())),
+            }
+        }
 
         let mut info: TokenInfo =
             serde_json::from_slice(&content).map_err(|e| TokenError::Storage(e.to_string()))?;
