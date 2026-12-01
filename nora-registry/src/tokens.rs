@@ -88,7 +88,9 @@ async fn record_exists(storage: &Storage, key: &str) -> Result<bool, String> {
 
 /// `nora restore --include-tokens`: write the record `key` with `write`, its token's
 /// revocation lifted (review R45). `at_start` is the version its mark had when the restore
-/// began (`None`: no mark); only that mark is lifted, a revoke during the run wins.
+/// began (`None`: no mark); only that mark is lifted, a revoke during the run wins. The run
+/// is meant for a quiet token API: a revoke that lands while the start versions are read is
+/// taken as one before the run.
 ///
 /// The mark becomes [`LIFTED`] first (conditional on its version), and a record the store
 /// has is never written over: a revoke takes a record that is in, and one that is not cannot
@@ -125,19 +127,27 @@ where
         Err(StorageError::NotFound) => {}
         Err(e) => return Err(format!("Failed to read {mark}: {e}")),
     }
+    // A record the store has stays as it is; a revoke that marked it since is reported.
     if record_exists(storage, key).await? {
-        return Ok(true);
+        return Ok(!revoked_since(storage, &mark).await?);
     }
-    write.await?;
-    match storage.get(&mark).await {
-        Ok(body) if body.as_ref() != LIFTED => {
-            match storage.delete(key).await {
-                Ok(()) | Err(StorageError::NotFound) => {}
-                Err(e) => return Err(format!("Failed to drop revoked {key}: {e}")),
-            }
-            Ok(false)
+    // Checked after a write that failed too: it may have landed.
+    let written = write.await;
+    if revoked_since(storage, &mark).await? {
+        match storage.delete(key).await {
+            Ok(()) | Err(StorageError::NotFound) => {}
+            Err(e) => return Err(format!("Failed to drop revoked {key}: {e}")),
         }
-        Ok(_) | Err(StorageError::NotFound) => Ok(true),
+        return written.map(|()| false);
+    }
+    written.map(|()| true)
+}
+
+/// Whether `mark` is a revoked mark (not [`LIFTED`]): after a lift, a revoke wrote it.
+async fn revoked_since(storage: &Storage, mark: &str) -> Result<bool, String> {
+    match storage.get(mark).await {
+        Ok(body) => Ok(body.as_ref() != LIFTED),
+        Err(StorageError::NotFound) => Ok(false),
         Err(e) => Err(format!("Failed to read {mark}: {e}")),
     }
 }

@@ -594,9 +594,12 @@ impl<S> CountingIo<S> {
             left -= take;
         }
         if data > 0 {
+            // DATA leaving is the client moving: a response frame that h2 still sends as the
+            // window opens is not a stall, however long hyper takes to poll the body again.
             let streams = &self.writing.streams;
             let ms = millis_since(self.writing.accepted);
             streams.last_data_ms.store(ms, Ordering::Release);
+            streams.wait_began_ms.store(ms, Ordering::Release);
         }
     }
 }
@@ -917,6 +920,14 @@ mod tests {
                 get(|| async { axum::body::Bytes::from(vec![b'x'; 64 * 1024 * 1024]) }),
             )
             .route(
+                "/chunks",
+                get(|| async {
+                    axum::body::Body::from_stream(futures::stream::iter(0..4u32).map(|_| {
+                        Ok::<_, io::Error>(axum::body::Bytes::from(vec![b'x'; 64 * 1024]))
+                    }))
+                }),
+            )
+            .route(
                 "/mid",
                 get(|| async { axum::body::Bytes::from(vec![b'x'; 2 * 1024 * 1024]) }),
             )
@@ -1168,6 +1179,34 @@ mod tests {
             "a client that took no data held its connection"
         );
         drop(response);
+    }
+
+    /// Review R44: a streamed response frame larger than the client's window waits on hyper
+    /// while h2 sends it as the window opens; an HTTP/2 client that keeps reading it within
+    /// each body idle window gets the whole body.
+    #[tokio::test(start_paused = true)]
+    async fn an_h2_response_frame_sent_as_the_window_opens_is_not_a_stall() {
+        use http_body_util::BodyExt;
+        let (client, _task) = serve_stall_app(Duration::from_secs(10));
+        let (mut send, conn) =
+            hyper::client::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+                .initial_stream_window_size(16 * 1024)
+                .initial_connection_window_size(16 * 1024)
+                .handshake(TokioIo::new(client))
+                .await
+                .unwrap();
+        tokio::spawn(conn);
+        let request = hyper::Request::get("http://x/chunks")
+            .body(http_body_util::Empty::<axum::body::Bytes>::new())
+            .unwrap();
+        let mut body = send.send_request(request).await.unwrap().into_body();
+        let mut got = 0;
+        while let Some(frame) = body.frame().await {
+            let frame = frame.expect("the response was cut");
+            got += frame.data_ref().map_or(0, |d| d.len());
+            tokio::time::sleep(Duration::from_secs(4)).await;
+        }
+        assert_eq!(got, 4 * 64 * 1024);
     }
 
     /// Before its first stream a connection is kept the header timeout from the accept.
