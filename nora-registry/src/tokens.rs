@@ -36,15 +36,12 @@ const LAST_USED_KEY: &str = ".nora-tokens/last_used.json";
 /// Ids of the `auth.token_storage` files already imported once, so a token revoked
 /// after the import is not brought back by the next boot.
 const IMPORTED_KEY: &str = ".nora-tokens/legacy_imported.json";
-/// `<REVOKED_PREFIX><16hex>`: what a revoke writes (a unique body) before it deletes the
-/// record. `nora restore` writes no record that has one (backup.rs), so a revoked token stays
-/// revoked whatever the store held before. `nora restore --include-tokens` turns the mark of
-/// a record it writes back into [`LIFTED`] first; a lifted mark counts only while its record
-/// is missing, so a failed write leaves the token revoked and the next plain restore keeps a
-/// written one (review R45). A later revoke writes a revoked mark again.
+/// `<REVOKED_PREFIX><16hex>`: what a revoke writes before it deletes the record, and a
+/// tombstone from then on: any body means revoked. `nora restore` writes no record that has
+/// one (backup.rs), so a revoked token stays revoked whatever the store held before, and a
+/// record beside one does not verify. Only `nora restore --include-tokens` removes one, right
+/// after it wrote that token's record back ([`write_unrevoked`], review R45).
 const REVOKED_PREFIX: &str = ".nora-tokens/revoked/";
-/// The body of a revocation mark that `--include-tokens` lifted.
-pub const LIFTED: &[u8] = b"lifted";
 
 /// Whether `key` is a token's revocation mark.
 pub fn is_revocation_mark(key: &str) -> bool {
@@ -63,115 +60,34 @@ pub fn marked_record(mark: &str) -> Option<String> {
         .map(record_key)
 }
 
-/// Whether the token whose record is `key` is marked revoked: a mark, unless it is
-/// [`LIFTED`] and the record is in. A store failure is an error, never "no".
+/// Whether the token whose record is `key` is marked revoked; a store failure is an error,
+/// never "no".
 pub async fn marked_revoked(storage: &Storage, key: &str) -> Result<bool, String> {
     let Some(mark) = revoked_key(key) else {
         return Ok(false);
     };
     match storage.get(&mark).await {
-        Ok(body) if body.as_ref() == LIFTED => Ok(!record_exists(storage, key).await?),
         Ok(_) => Ok(true),
         Err(StorageError::NotFound) => Ok(false),
         Err(e) => Err(format!("Failed to read {mark}: {e}")),
     }
 }
 
-/// Whether the record `key` is in the store; a store failure is an error, never "no".
-pub async fn record_exists(storage: &Storage, key: &str) -> Result<bool, String> {
-    match storage.get(key).await {
-        Ok(_) => Ok(true),
-        Err(StorageError::NotFound) => Ok(false),
-        Err(e) => Err(format!("Failed to read {key}: {e}")),
-    }
-}
-
-/// `nora restore --include-tokens`: write the record `key` with `write`, its token's
-/// revocation lifted (review R45). `at_start` is the version its mark had when the restore
-/// began (`None`: no mark); only that mark is lifted, a revoke during the run wins. The run
-/// is meant for a quiet token API: a revoke that lands while the start versions are read is
-/// taken as one before the run.
-///
-/// The mark becomes [`LIFTED`] first (conditional on its version), and a record the store
-/// has is never written over: a revoke takes a record that is in, and one that is not cannot
-/// be revoked until this write, after which a revoke writes a revoked mark again that the
-/// check after the write sees. A write that fails and leaves the record absent leaves the
-/// token revoked (the lifted mark counts while the record is missing), and a revoked mark
-/// beside a record revokes it ([`TokenStore::verify_token`]) whatever this cleanup reaches.
-pub async fn write_lifted<F>(
-    storage: &Storage,
-    key: &str,
-    write: F,
-    at_start: Option<&str>,
-) -> Result<Lift, String>
+/// `nora restore --include-tokens`: write the record `key` with `write`, then delete its
+/// token's revocation mark, so the next plain restore keeps it (review R45). A failure in
+/// between leaves the record beside its mark, which does not verify; a rerun finishes. A
+/// revoke that lands between the two writes is lost (README): run it with no revokes going on.
+pub async fn write_unrevoked<F>(storage: &Storage, key: &str, write: F) -> Result<(), String>
 where
     F: std::future::Future<Output = Result<(), String>>,
 {
+    write.await?;
     let Some(mark) = revoked_key(key) else {
-        write.await?;
-        return Ok(Lift::Written);
+        return Ok(());
     };
-    match storage.get_versioned(&mark).await {
-        Ok((body, _)) if body.as_ref() == LIFTED => {}
-        Ok((_, version)) => {
-            if at_start != Some(version.as_str()) {
-                return Ok(Lift::Revoked);
-            }
-            let lifted = storage
-                .put_if_version(&mark, Bytes::from_static(LIFTED), Some(&version))
-                .await
-                .map_err(|e| format!("Failed to lift {mark}: {e}"))?;
-            if !lifted {
-                return Ok(Lift::Revoked);
-            }
-        }
-        Err(StorageError::NotFound) => {}
-        Err(e) => return Err(format!("Failed to read {mark}: {e}")),
-    }
-    // A record the store has stays as it is; a revoke that marked it since is reported.
-    if record_exists(storage, key).await? {
-        return Ok(if revoked_since(storage, &mark).await? {
-            Lift::Revoked
-        } else {
-            Lift::Kept
-        });
-    }
-    // Checked after a write that failed too: it may have landed.
-    let written = write.await;
-    let after = async {
-        if !revoked_since(storage, &mark).await? {
-            return Ok(Lift::Written);
-        }
-        match storage.delete(key).await {
-            Ok(()) | Err(StorageError::NotFound) => Ok(Lift::Revoked),
-            Err(e) => Err(format!("Failed to drop revoked {key}: {e}")),
-        }
-    }
-    .await;
-    match (written, after) {
-        (Ok(()), after) => after,
-        (Err(write), Ok(_)) => Err(write),
-        (Err(write), Err(after)) => Err(format!("{write}; {after}")),
-    }
-}
-
-/// What [`write_lifted`] did with a record.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Lift {
-    /// Written, its token's revocation lifted.
-    Written,
-    /// The store had it: left as it is, its revocation lifted.
-    Kept,
-    /// A revoke during the restore won: not in the store.
-    Revoked,
-}
-
-/// Whether `mark` is a revoked mark (not [`LIFTED`]): after a lift, a revoke wrote it.
-async fn revoked_since(storage: &Storage, mark: &str) -> Result<bool, String> {
-    match storage.get(mark).await {
-        Ok(body) => Ok(body.as_ref() != LIFTED),
-        Err(StorageError::NotFound) => Ok(false),
-        Err(e) => Err(format!("Failed to read {mark}: {e}")),
+    match storage.delete(&mark).await {
+        Ok(()) | Err(StorageError::NotFound) => Ok(()),
+        Err(e) => Err(format!("Failed to drop {mark}: {e}")),
     }
 }
 
@@ -519,8 +435,8 @@ impl TokenStore {
         // mark is revoked, also when the delete or a restore's cleanup did not finish.
         if let Some(mark) = revoked_key(&key) {
             match self.storage.get(&mark).await {
-                Ok(body) if body.as_ref() != LIFTED => return Err(TokenError::NotFound),
-                Ok(_) | Err(StorageError::NotFound) => {}
+                Ok(_) => return Err(TokenError::NotFound),
+                Err(StorageError::NotFound) => {}
                 Err(e) => return Err(TokenError::Storage(e.to_string())),
             }
         }
@@ -830,10 +746,8 @@ impl TokenStore {
             Err(StorageError::NotFound) => return Err(TokenError::NotFound),
             Err(e) => return Err(TokenError::Storage(e.to_string())),
         }
-        // A unique body, so a restore lifting an older mark sees it was rewritten.
-        let body = format!("{:032x}", rand::random::<u128>());
         self.storage
-            .put(&format!("{REVOKED_PREFIX}{hash_prefix}"), body.as_bytes())
+            .put(&format!("{REVOKED_PREFIX}{hash_prefix}"), b"")
             .await
             .map_err(|e| TokenError::Storage(e.to_string()))?;
         // `delete` answers NotFound for a missing record on every backend and a
