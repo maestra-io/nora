@@ -553,12 +553,9 @@ async fn record_first_sight(
     let Some(previous) = previous else {
         return Ok(seen);
     };
-    if record_sightings(
-        &mut seen,
-        &previous,
-        refreshed,
-        chrono::Utc::now().timestamp(),
-    ) {
+    let now = chrono::Utc::now().timestamp();
+    let held = keep_cached_rows(state, repo, &mut seen, refreshed, now).await;
+    if record_sightings(&mut seen, &previous, refreshed, now) || held {
         let bytes = serde_json::to_vec(&seen).map_err(|e| e.to_string())?;
         state
             .storage
@@ -567,6 +564,44 @@ async fn record_first_sight(
             .map_err(|e| e.to_string())?;
     }
     Ok(seen)
+}
+
+/// A row about to pass the prune age for other bytes than `refreshed` names, while NORA
+/// still holds a cached copy of them, is kept another prune age: the index keeps naming
+/// the copy [`chart`] serves, and the copy its date (R51). Only versions with such a row
+/// ask the store. Whether any was kept.
+async fn keep_cached_rows(
+    state: &AppState,
+    repo: &str,
+    seen: &mut FirstSeen,
+    refreshed: &IndexFile,
+    now: i64,
+) -> bool {
+    let cutoff = now - crate::digest_quarantine::PRUNE_TTL_SECS;
+    let named = listed(refreshed);
+    let mut kept = false;
+    for (key, row) in seen.iter_mut() {
+        let other = named.get(key).map(|(_, v)| listed_digest(v));
+        let expiring = |r: &Sighting| r.seen < cutoff && Some(&r.digest) != other.as_ref();
+        if !std::iter::once(&*row).chain(&row.earlier).any(expiring) {
+            continue;
+        }
+        let Some((name, version)) = key.split_once('/') else {
+            continue;
+        };
+        let file = chart_file(name, version);
+        let Some(pin) = state.storage.pin(&chart_key(repo, name, &file)).await else {
+            continue;
+        };
+        if let Some(r) = row.of_mut(&ledger_digest(&pin)).filter(|r| expiring(r)) {
+            if !r.is_kept() {
+                r.kept = Some(r.seen);
+            }
+            r.seen = now;
+            kept = true;
+        }
+    }
+    kept
 }
 
 /// The upstream index of `repo` (JSON form), its first-seen ledger (empty unless the
@@ -803,14 +838,17 @@ async fn chart(
     // has them read again first: never another digest's date.
     if let Some(cached) = &cached {
         let digest = cached.digest();
-        let unknown = |entry: &Option<Option<ChartVersion>>, seen: &FirstSeen| match entry {
-            Some(Some(v)) => {
-                v.sha256().map(ledger_digest).as_ref() != Some(&digest)
-                    && seen
-                        .get(&sighting_key(&name, version))
-                        .is_none_or(|row| row.of(&digest).is_none())
+        let unknown = |entry: &Option<Option<ChartVersion>>, seen: &FirstSeen| {
+            let unrecorded = seen
+                .get(&sighting_key(&name, version))
+                .is_none_or(|row| row.of(&digest).is_none());
+            match entry {
+                Some(Some(v)) => {
+                    unrecorded && v.sha256().map(ledger_digest).as_ref() != Some(&digest)
+                }
+                Some(None) => unrecorded,
+                None => false,
             }
-            _ => false,
         };
         if unknown(&entry, &seen) {
             match load_index(&state, &repo, up).await {
@@ -2056,14 +2094,27 @@ mod integration_tests {
                 .put(&ledger, &serde_json::to_vec(&seen).unwrap())
                 .await
                 .unwrap();
-            assert_eq!(
-                listed_digests(&index_json(&ctx).await),
-                [
-                    row("1.0.0", b"one"),
-                    row("1.1.0", b"eleven, re-pushed"),
-                    row("1.2.0", b"twelve")
-                ]
-            );
+            let all = [
+                row("1.0.0", b"one"),
+                row("1.1.0", b"eleven, re-pushed"),
+                row("1.2.0", b"twelve"),
+            ];
+            assert_eq!(listed_digests(&index_json(&ctx).await), all);
+            // Past the ledger's prune age, the rows of the cached copies stay.
+            let mut seen: super::FirstSeen =
+                serde_json::from_slice(&storage.get(&ledger).await.unwrap()).unwrap();
+            let past = crate::digest_quarantine::PRUNE_TTL_SECS + 86_400;
+            for row in seen.values_mut() {
+                row.seen -= past;
+                for earlier in &mut row.earlier {
+                    earlier.seen -= past;
+                }
+            }
+            storage
+                .put(&ledger, &serde_json::to_vec(&seen).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(listed_digests(&index_json(&ctx).await), all);
         }
     }
 
@@ -2121,6 +2172,25 @@ mod integration_tests {
                 get_chart(&ctx, "1.0.0").await,
                 (StatusCode::OK, "one".into())
             );
+            let (status, body) = get_chart(&ctx, "2.0.0").await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+            assert!(body.contains("min-release-age"), "{body}");
+        }
+    }
+
+    /// R51 review: a cached copy of a version the loaded index does not list, with no ledger
+    /// row, has the index read again before it is dated: a newer index dates it.
+    #[tokio::test]
+    async fn a_cached_copy_of_an_unlisted_version_is_dated_by_a_fresh_read() {
+        const OLD: &str = "2019-06-01T00:00:00Z";
+        for (_dir, storage) in backends() {
+            let first = dated_index(&[("1.0.0", Some(OLD), b"one")]);
+            let then = dated_index(&[("1.0.0", Some(OLD), b"one"), ("2.0.0", Some(OLD), b"two")]);
+            let up = staged_upstream(&[first.clone(), first, then], &[]).await;
+            let ctx = dated_context(&up, storage.clone());
+            assert_eq!(listed(&index_json(&ctx).await), ["1.0.0"]);
+            let key = super::chart_key("demo", "demo", "demo-2.0.0.tgz");
+            storage.put(&key, b"two").await.unwrap();
             let (status, body) = get_chart(&ctx, "2.0.0").await;
             assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
             assert!(body.contains("min-release-age"), "{body}");
