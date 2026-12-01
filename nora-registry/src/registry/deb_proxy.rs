@@ -666,6 +666,9 @@ struct SuiteState {
     /// The upstream Release `Date` (unix seconds) of the build: an older one is refused.
     #[serde(default)]
     upstream_date: Option<i64>,
+    /// The curation rules of the build ([`crate::curation::CurationEngine::rules_id`]).
+    #[serde(default)]
+    rules: String,
 }
 
 /// Held versions per index: filename → (name, version, first_seen).
@@ -908,11 +911,11 @@ async fn build_suite(
     let curation = arc_swap::Guard::into_inner(state.curation());
     let engine = &curation.curation_engine;
     if let Some(cur) = current {
-        // Rules can change with no new upstream (a reload, a restart): a build under
-        // other rules is rebuilt (review R47).
+        // Rules can change with no new upstream (a reload, a restart, another replica's
+        // configuration): a build under other rules is rebuilt (review R47).
         if cur.upstream_sha == upstream_sha
             && cur.matures_at.is_none_or(|t| now < t)
-            && engine.built(&state_key)
+            && cur.rules == engine.rules_id()
         {
             // Unchanged: rewrite the state to restart its TTL.
             return put_json(state, &state_key, cur)
@@ -1307,15 +1310,14 @@ async fn build_suite(
         prev_files,
         plain,
         upstream_date: upstream_date.or(served_date),
+        rules: engine.rules_id().to_string(),
     };
     put_json(state, &state_key, &new_state)
         .await
         .map_err(BuildError::Internal)?;
     clear_served(state, repo, &served)
         .await
-        .map_err(BuildError::Internal)?;
-    engine.note_built(&state_key);
-    Ok(())
+        .map_err(BuildError::Internal)
 }
 
 fn release_text(
@@ -1866,7 +1868,16 @@ pub(crate) async fn serve(
     }
 }
 
-/// [`package_gate`]'s hold check again, once the download has its answer. A build commits
+/// A download while the holds cannot be read: none passes (audit A043).
+fn holds_unknown() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [(header::RETRY_AFTER, "30")],
+    )
+        .into_response()
+}
+
+/// [`package_gate`]'s hold checks again, once the download has its answer. A build commits
 /// the hold of new content under a known Filename, then drops the cached copy of the old: a
 /// download that passed the gate before the commit and missed the cache would serve the held
 /// content (review R49). Audit-only holds were logged by the gate.
@@ -1876,24 +1887,34 @@ pub(crate) async fn held_gate(
     repo: &str,
     path: &str,
 ) -> Option<Response> {
-    let Ok((Sighting::Held((name, version, first_seen)), _)) = sighting(state, repo, path).await
-    else {
-        return None;
+    let Ok((found, foreign)) = sighting(state, repo, path).await else {
+        return Some(holds_unknown());
+    };
+    let own = match found {
+        Sighting::Held(hold) => Some(hold),
+        Sighting::Dated | Sighting::Undated => None,
     };
     let curation = state.curation();
     let engine = &curation.curation_engine;
-    if !engine.refuses(RegistryType::Deb, &name, &version, Some(first_seen)) {
-        return None;
+    let bypass = state.bypass_token();
+    for (name, version, first_seen) in own.into_iter().chain(foreign) {
+        if !engine.refuses(RegistryType::Deb, &name, &version, Some(first_seen)) {
+            continue;
+        }
+        let refused = crate::curation::check_download(
+            engine,
+            bypass.as_deref(),
+            headers,
+            RegistryType::Deb,
+            &name,
+            crate::curation::RequestVersion::Known(version),
+            Some(first_seen),
+        );
+        if refused.is_some() {
+            return refused;
+        }
     }
-    crate::curation::check_download(
-        engine,
-        state.bypass_token().as_deref(),
-        headers,
-        RegistryType::Deb,
-        &name,
-        crate::curation::RequestVersion::Known(version),
-        Some(first_seen),
-    )
+    None
 }
 
 /// The curation check of a package download, by the file's date (audit A044): a version
@@ -1922,13 +1943,7 @@ pub(crate) async fn package_gate(
     }
     // Unknown holds: no download passes (audit A043).
     let Ok((found, foreign)) = found else {
-        return Some(
-            (
-                StatusCode::SERVICE_UNAVAILABLE,
-                [(header::RETRY_AFTER, "30")],
-            )
-                .into_response(),
-        );
+        return Some(holds_unknown());
     };
     let curation = state.curation();
     let engine = &curation.curation_engine;
@@ -1953,7 +1968,8 @@ pub(crate) async fn package_gate(
     }
     match found {
         Sighting::Held((name, version, first_seen)) => check(&name, version, Some(first_seen)),
-        // Dated and held by no age: the rules on its name and version decide.
+        // Dated and held by no age: the rules on its name and version decide. The file name
+        // has no epoch; curation compares Debian versions without one.
         Sighting::Dated => check(name, version.to_string(), None),
         Sighting::Undated if judged => {
             tracing::warn!(repo, path, "[AUDIT] deb: undated pool file");
@@ -3875,41 +3891,81 @@ mod integration_tests {
     }
 
     /// review R49: a download whose gate passed before a build committed the file's hold
-    /// is refused once its read is answered (the hold check runs again then).
+    /// (its own repository's, or a young one of another upstream's) is refused once its read
+    /// is answered; with the holds unreadable it waits.
     #[tokio::test]
     async fn a_hold_committed_during_a_download_refuses_it() {
         let (key, keydir) = upstream_key();
         let server = MockServer::start().await;
-        publish(&server, &key, &[("a", "1")]).await;
-        let ctx = content_ctx(&server, &keydir);
+        publish(&server, &key, &[("a", "1"), ("b", "1")]).await;
+        let ctx = rule_ctx(&server, &keydir, |cfg| {
+            cfg.deb.metadata_ttl = 0;
+            cfg.curation.deb.min_release_age = Some("3d".into());
+            let other = RepoProxyEntry::Simple("http://127.0.0.1:9".into());
+            cfg.deb.proxies.insert("other".into(), other);
+        });
         served(&ctx).await;
-        let file = "pool/main/a_1_amd64.deb";
         let headers = axum::http::HeaderMap::new();
-        let recheck = || super::held_gate(&ctx.state, &headers, "debian", file);
-        assert!(recheck().await.is_none(), "dated, not held");
+        let recheck = |file: &'static str| super::held_gate(&ctx.state, &headers, "debian", file);
+        // c 1: in no index of `debian`, so another repository's hold decides.
+        let (a1, c1) = ("pool/main/a_1_amd64.deb", "pool/main/c_1_amd64.deb");
+        assert!(recheck(a1).await.is_none(), "dated, not held");
+        assert!(recheck(c1).await.is_none(), "not held");
         let now = crate::cache_ttl::now_unix() as i64;
-        let held = [(
-            "bookworm/main/amd64".to_string(),
-            [(file.to_string(), ("a".to_string(), "1".to_string(), now))].into(),
-        )]
-        .into();
-        let none = std::collections::HashSet::new();
-        let age = Some(3 * 86_400);
-        super::update_young(
-            &ctx.state,
-            "debian",
-            "bookworm",
-            held,
-            &Default::default(),
-            &none,
-            age,
-            now,
-            true,
-        )
-        .await
-        .unwrap();
-        let refused = recheck().await.expect("held now");
+        let hold = |repo: &'static str, file: &'static str, name: &str| {
+            let held = [(
+                "bookworm/main/amd64".to_string(),
+                [(file.to_string(), (name.to_string(), "1".to_string(), now))].into(),
+            )]
+            .into();
+            let state = &ctx.state;
+            async move {
+                let none = std::collections::HashSet::new();
+                let (age, d) = (Some(3 * 86_400), Default::default());
+                super::update_young(state, repo, "bookworm", held, &d, &none, age, now, true)
+                    .await
+                    .unwrap();
+            }
+        };
+        hold("debian", a1, "a").await;
+        let refused = recheck(a1).await.expect("its own hold");
         assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+        hold("other", c1, "c").await;
+        let refused = recheck(c1).await.expect("another upstream's young hold");
+        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+
+        let ykey = super::young_key("debian");
+        ctx.state.storage.put(&ykey, b"not json").await.unwrap();
+        ctx.state.deb_young.lock().clear();
+        let waits = recheck(c1).await.expect("unreadable holds");
+        assert_eq!(waits.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    /// review R47: the rules identity a suite is built under follows the configuration
+    /// and the rule files' content, and is the same for engines built from the same ones.
+    #[test]
+    fn the_rules_id_follows_the_rules() {
+        let rules = tempfile::tempdir().unwrap();
+        let body = |name: &str| {
+            format!(
+                r#"{{"version": 1, "rules": [{{"registry": "deb", "name": "{name}", "version": "*", "reason": "t"}}]}}"#
+            )
+        };
+        let path = rules_file(&rules, "blocklist.json", &body("x"));
+        let mut cfg = crate::config::Config::default();
+        cfg.curation.mode = CurationMode::Enforce;
+        cfg.curation.blocklist_path = Some(path.clone());
+        let id = |cfg: &crate::config::Config| {
+            let engine = crate::build_curation_engine(cfg).unwrap();
+            engine.rules_id().to_string()
+        };
+        let first = id(&cfg);
+        assert_eq!(id(&cfg), first, "the same rules");
+        rules_file(&rules, "blocklist.json", &body("y"));
+        let edited = id(&cfg);
+        assert_ne!(edited, first, "the file's content");
+        cfg.curation.mode = CurationMode::Audit;
+        assert_ne!(id(&cfg), edited, "the mode");
     }
 
     /// A ledger that cannot be read fails the dating, so the build fails and keeps the

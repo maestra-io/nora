@@ -141,9 +141,10 @@ its dates.
    upstream checksums, and lists only its own `Packages` / `Packages.gz` with
    `Acquire-By-Hash: yes`. Translations, Contents and other index files are not served.
    It is signed as `InRelease` and `Release.gpg`. A suite is rebuilt when the upstream
-   `InRelease` changes, an age-held version matures, or on its first refresh after a
-   curation reload or a restart (rules can change with no new upstream generation; the
-   stored upstream indexes are reused).
+   `InRelease` changes, an age-held version matures, or at its next refresh (under
+   `metadata_ttl`) once the curation rules differ from those it was built under (a reload,
+   a restart or another replica with other rules: the build records an identity of the
+   configuration and rule files; the stored upstream indexes are reused).
 4. A `.deb` download is judged by the file's date, looked up in two passes (a pool can
    be served through an entry other than the one whose suites list it, such as a
    `debian-archive-security` beside `debian-security`):
