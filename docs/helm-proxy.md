@@ -95,11 +95,10 @@ spec:
   migrate): a version that appears in a refreshed index, or whose digest changes, is
   dated no earlier than that sighting, whatever its `created` says or when it has none.
   The repo's first fetch records nothing, so adding a repo holds none of its history.
-  A digest is dated by its own sighting: when a version's digest changes while NORA holds
-  a cached copy of the earlier bytes, that copy keeps its date, stays listed (with its own
-  digest) and is served. A version that one refresh leaves out and a later one lists again
-  with the same digest is not new: the ledger keeps the digests of versions that leave
-  the index until the prune age (90 days).
+  A digest the index stops naming (the version re-pushed with other bytes, or left out of
+  a refresh) keeps the date it had until the prune age (90 days): NORA's cached copy of
+  the earlier bytes keeps that date, is listed with its own digest and is served, whatever
+  `created` the re-push names; a version that comes back with the same digest is not new.
   The ledger is written before the refreshed index; if it cannot be, the cached index
   stays in service (stale, with `serve_stale`) until it can.
 - **Cached charts and the index**: a cached chart of a repo outside `trust_created` is
