@@ -76,8 +76,9 @@ struct ArchiveTokens {
     /// [`RestoreProgress`].
     state: sha2::Sha256,
     records: std::collections::HashSet<String>,
-    /// The revocation marks the archive holds, with their bodies.
-    marks: Vec<(String, Vec<u8>)>,
+    /// The revocation marks the archive holds, lifted or not: only what a body means is kept,
+    /// so an archive of large mark bodies costs no memory here.
+    marks: Vec<(String, bool)>,
 }
 
 impl ArchiveTokens {
@@ -97,7 +98,7 @@ impl ArchiveTokens {
         } else if tokens::is_revocation_mark(path) {
             let lifted = data == tokens::LIFTED;
             self.state.update(format!("m {path} {lifted}\n"));
-            self.marks.push((path.to_string(), data.to_vec()));
+            self.marks.push((path.to_string(), lifted));
         }
     }
 
@@ -110,11 +111,19 @@ impl ArchiveTokens {
     /// record the archive lacks, as they are, and, unless `include_tokens` brings the record
     /// back on purpose, a revoked one of a record it has (taken between a revoke's mark and
     /// its delete). A lifted mark of a record it has is no mark once the record is in.
-    fn marks_first(&self, include_tokens: bool) -> impl Iterator<Item = &(String, Vec<u8>)> {
-        self.marks.iter().filter(move |(mark, body)| {
-            let has_record = tokens::marked_record(mark).is_some_and(|r| self.records.contains(&r));
-            !has_record || (!include_tokens && body.as_slice() != tokens::LIFTED)
-        })
+    /// Each with the body it is written with: [`tokens::LIFTED`] or an empty (revoked) one.
+    fn marks_first(&self, include_tokens: bool) -> impl Iterator<Item = (&str, &'static [u8])> {
+        self.marks
+            .iter()
+            .filter(move |(mark, lifted)| {
+                let has_record =
+                    tokens::marked_record(mark).is_some_and(|r| self.records.contains(&r));
+                !has_record || (!include_tokens && !lifted)
+            })
+            .map(|(mark, lifted)| {
+                let body: &'static [u8] = if *lifted { tokens::LIFTED } else { b"" };
+                (mark.as_str(), body)
+            })
     }
 }
 
@@ -133,7 +142,8 @@ pub struct RestoreStats {
     pub total_bytes: u64,
     pub local_files: usize,
     /// Token records the archive has and the store lacks, left out because the store
-    /// holds live token state: a revoked token is one of them.
+    /// holds live token state or the restore found the token revoked: a revoked token is one
+    /// of them. A revoke after the restore wrote a record takes it, uncounted.
     pub tokens_skipped: usize,
 }
 
@@ -576,7 +586,7 @@ pub async fn restore_backup(
         for (mark, body) in archive_tokens.marks_first(include_tokens) {
             mark_token_restore(storage, &mut unmarked, &progress).await?;
             let put = storage
-                .put_if_absent(mark, body.clone().into())
+                .put_if_absent(mark, axum::body::Bytes::from_static(body))
                 .await
                 .map_err(|e| format!("Failed to store {mark}: {e}"))?;
             if put {
