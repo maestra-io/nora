@@ -60,6 +60,8 @@ mod migrate;
 mod mirror;
 mod openapi;
 mod packument_memo;
+// The raise runs on Linux only; elsewhere its readers are unused (the local gates run on macOS).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod process_limits;
 mod proxy_coalesce;
 mod quarantine_exceptions;
