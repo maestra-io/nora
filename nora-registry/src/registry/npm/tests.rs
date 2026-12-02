@@ -4,16 +4,33 @@
 
 use super::*;
 
+/// npm `time` entries are written as under chrono (#1282): milliseconds, three digits, cut
+/// rather than rounded, `Z`; and a stored entry reads back to its instant.
+#[test]
+fn npm_time_is_spelled_and_read_as_before() {
+    let at = |s, n| crate::datetime::UtcTime::from_unix(s, n).unwrap();
+    assert_eq!(
+        npm_time(at(1_700_000_000, 123_456_789)),
+        "2023-11-14T22:13:20.123Z"
+    );
+    assert_eq!(npm_time(at(1_700_000_000, 0)), "2023-11-14T22:13:20.000Z");
+    assert_eq!(
+        npm_time(at(1_700_000_000, 999_999_999)),
+        "2023-11-14T22:13:20.999Z"
+    );
+    assert_eq!(npm_time(at(0, 5_000_000)), "1970-01-01T00:00:00.005Z");
+    assert_eq!(
+        crate::curation::parse_iso8601_to_unix("2023-11-14T22:13:20.123Z"),
+        Some(1_700_000_000)
+    );
+}
+
 /// The slim parse serves the same abbreviated packument as the whole-document parse,
 /// with and without the Q04 filter, and never builds the skipped fields.
 #[tokio::test]
 async fn test_install_v1_view_matches_full_parse() {
     use crate::test_helpers::create_test_context_with_config;
-    let ago = |secs: i64| {
-        (chrono::Utc::now() - chrono::Duration::seconds(secs))
-            .format("%Y-%m-%dT%H:%M:%S%.3fZ")
-            .to_string()
-    };
+    let ago = |secs: i64| crate::registry::npm::npm_time(crate::datetime::ago(secs));
     let manifest = |v: &str| {
         serde_json::json!({
             "name": "pkg", "version": v, "description": "x".repeat(4096),

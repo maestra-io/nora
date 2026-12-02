@@ -2388,9 +2388,7 @@ mod release_date_refresh {
     const ARCHIVE_KEY: &str = "pub/packages/vpkg/versions/3.2.1.tar.gz";
 
     fn ago(days: i64) -> String {
-        (chrono::Utc::now() - chrono::Duration::hours(1) - chrono::Duration::days(days))
-            .format("%Y-%m-%dT%H:%M:%S.000Z")
-            .to_string()
+        crate::registry::npm::npm_time(crate::datetime::ago(3_600 + days * 86_400))
     }
 
     fn listing(row: &str) -> String {

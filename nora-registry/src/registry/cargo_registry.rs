@@ -5762,8 +5762,8 @@ mod release_dates_and_fills {
     const NEW: &str = "/cargo/api/v1/crates/oldcrate/1.0.1/download";
     const CACHED: &[u8] = br#"{"crate":{"name":"oldcrate"},"versions":[{"num":"1.0.0","created_at":"2019-01-01T00:00:00Z"}]}"#;
 
-    fn listing_new(age: chrono::Duration) -> Vec<u8> {
-        let at = (chrono::Utc::now() - age).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    fn listing_new(age: i64) -> Vec<u8> {
+        let at = crate::datetime::ago(age).rfc3339_secs();
         format!(
             r#"{{"crate":{{"name":"oldcrate"}},"versions":[{{"num":"1.0.1","created_at":"{at}"}},{{"num":"1.0.0","created_at":"2019-01-01T00:00:00Z"}}]}}"#
         )
@@ -5832,10 +5832,7 @@ mod release_dates_and_fills {
     /// refetched, 1.0.1 is dated 30 minutes old and held, and nothing is downloaded.
     #[tokio::test]
     async fn a_version_published_after_metadata_was_cached_is_held() {
-        let up = upstream(
-            ResponseTemplate::new(200).set_body_bytes(listing_new(chrono::Duration::minutes(30))),
-        )
-        .await;
+        let up = upstream(ResponseTemplate::new(200).set_body_bytes(listing_new(30 * 60))).await;
         let ctx = min_age(&up, None);
         put_written_days_ago(&ctx, META_KEY, CACHED, 1).await;
         assert_eq!(status(&ctx, NEW).await, StatusCode::FORBIDDEN);
@@ -5860,10 +5857,8 @@ mod release_dates_and_fills {
     /// A006: a cached copy younger than the miss TTL is not refetched for a version it lacks.
     #[tokio::test]
     async fn a_miss_refetches_at_most_once_per_miss_ttl() {
-        let up = upstream(
-            ResponseTemplate::new(200).set_body_bytes(listing_new(chrono::Duration::days(30))),
-        )
-        .await;
+        let up =
+            upstream(ResponseTemplate::new(200).set_body_bytes(listing_new(30 * 86_400))).await;
         let ctx = min_age(&up, None);
         ctx.state.storage.put(META_KEY, CACHED).await.unwrap();
         assert_eq!(status(&ctx, NEW).await, StatusCode::OK);

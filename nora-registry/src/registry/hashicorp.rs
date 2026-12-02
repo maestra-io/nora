@@ -431,9 +431,7 @@ mod integration_tests {
 
     #[tokio::test]
     async fn min_release_age_dates_by_timestamp_created() {
-        let young = chrono::Utc::now()
-            .format("%Y-%m-%dT%H:%M:%S%.3fZ")
-            .to_string();
+        let young = crate::registry::npm::npm_time(crate::datetime::UtcTime::now());
         for (created, want) in [
             (young.as_str(), StatusCode::FORBIDDEN),
             ("2024-10-16T14:25:00.739Z", StatusCode::OK),

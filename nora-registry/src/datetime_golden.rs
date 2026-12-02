@@ -262,13 +262,14 @@ fn the_openapi_document_is_unchanged() {
         doc["components"]["schemas"]["ActivityEntry"]["properties"]["timestamp"].to_string(),
         r#"{"format":"date-time","type":"string"}"#
     );
-    // The whole served document, less the release number a release bumps.
+    // The whole served document, less the release number a release bumps. Maestra fork: the
+    // fork's document (its own endpoints), as the fork served it on chrono (1.4.6 sync head).
     let mut api = crate::openapi::ApiDoc::openapi();
     api.info.version = String::new();
     let json = api.to_json().unwrap();
     assert_eq!(
         hex::encode(sha2::Sha256::digest(json.as_bytes())),
-        "9764d2111ef2fa77b63ee0a688395d007e0da1cbc76c5fb24c45f1cd307701c0",
+        "61271ca04788cc217ee0394b11bcaea02c6fea182dfc6458301d87da08c620cf",
         "the served /api-docs/openapi.json changed"
     );
 }

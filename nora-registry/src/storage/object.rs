@@ -2089,7 +2089,7 @@ mod tests {
     fn a_version_token_round_trips() {
         let meta = |e_tag: Option<&str>, version: Option<&str>| object_store::ObjectMeta {
             location: Path::from("k"),
-            last_modified: chrono::Utc::now(),
+            last_modified: Default::default(),
             size: 0,
             e_tag: e_tag.map(str::to_string),
             version: version.map(str::to_string),

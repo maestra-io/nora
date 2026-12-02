@@ -365,9 +365,7 @@ async fn last_modified(
         .get(header::LAST_MODIFIED)
         .ok_or(DateMiss::Missing)?;
     let lm = lm.to_str().map_err(|_| DateMiss::Parse)?;
-    chrono::DateTime::parse_from_rfc2822(lm)
-        .map(|at| at.timestamp())
-        .map_err(|_| DateMiss::Parse)
+    crate::datetime::parse_rfc2822_to_unix(lm).ok_or(DateMiss::Parse)
 }
 
 /// Upload timestamp of a GAV from the Central search API, read through

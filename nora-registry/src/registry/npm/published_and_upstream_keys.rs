@@ -475,7 +475,7 @@ async fn a_failed_listing_reads_the_release_date_from_the_published_packument() 
         "time": { "1.0.0": "2020-01-01T00:00:00.000Z" } });
     let squatted = serde_json::json!({ "name": "corp-lib",
         "versions": { "1.0.0": { "name": "corp-lib", "version": "1.0.0" } },
-        "time": { "1.0.0": chrono::Utc::now().to_rfc3339() } });
+        "time": { "1.0.0": crate::datetime::UtcTime::now().rfc3339() } });
     for (key, body) in [
         ("npm/corp-lib/metadata.json", own.to_string()),
         ("npm/corp-lib/upstream/packument.json", squatted.to_string()),

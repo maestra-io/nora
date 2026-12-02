@@ -43,9 +43,7 @@ async fn packument_ops(n: usize) -> (usize, String) {
 }
 
 fn iso_ago(secs: i64) -> String {
-    (chrono::Utc::now() - chrono::Duration::seconds(secs))
-        .format("%Y-%m-%dT%H:%M:%S%.3fZ")
-        .to_string()
+    crate::registry::npm::npm_time(crate::datetime::ago(secs))
 }
 
 /// R2-11/R2-17/R2-40: with the Q04 filter on, a cold packument miss fetches the

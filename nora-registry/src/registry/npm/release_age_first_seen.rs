@@ -71,7 +71,7 @@ impl Backend {
 }
 
 fn now() -> i64 {
-    chrono::Utc::now().timestamp()
+    crate::datetime::now_unix()
 }
 
 fn packument(upstream: &str, versions: &[&str]) -> String {

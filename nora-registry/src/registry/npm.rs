@@ -4414,7 +4414,15 @@ pub(crate) fn time_key(name: &str, ver: &str) -> String {
 
 /// Now, as npm writes `time` entries (`2024-01-15T10:30:00.000Z`).
 pub(crate) fn npm_time_now() -> String {
-    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    npm_time(crate::datetime::UtcTime::now())
+}
+
+/// `at` as npm writes `time` entries: RFC 3339 to the millisecond (always three digits, cut,
+/// not rounded), with `Z`. The spelling stored in published packuments and `time/` keys.
+pub(crate) fn npm_time(at: crate::datetime::UtcTime) -> String {
+    let secs = at.rfc3339_secs();
+    let secs = secs.strip_suffix('Z').unwrap_or(&secs);
+    format!("{secs}.{:03}Z", at.subsec_nanos() / 1_000_000 % 1000)
 }
 
 /// Point (`Some(version)`) or remove (`None`) a dist-tag of a package published here.

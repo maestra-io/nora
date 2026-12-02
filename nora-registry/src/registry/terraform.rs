@@ -6277,10 +6277,9 @@ mod terraform_dates_judged {
 
     fn iso(ago_secs: i64) -> String {
         let at = crate::cache_ttl::now_unix() as i64 - ago_secs;
-        chrono::DateTime::from_timestamp(at, 0)
+        crate::datetime::UtcTime::from_unix(at, 0)
             .unwrap()
-            .format("%Y-%m-%dT%H:%M:%SZ")
-            .to_string()
+            .rfc3339_secs()
     }
 
     fn ctx(upstream: String, unknown: Option<UnknownDate>) -> TestContext {
@@ -6852,10 +6851,9 @@ mod maestra_tests {
     fn registry_dates_and_hiding() {
         let now = crate::cache_ttl::now_unix() as i64;
         let iso = |ts: i64| {
-            chrono::DateTime::from_timestamp(ts, 0)
+            crate::datetime::UtcTime::from_unix(ts, 0)
                 .unwrap()
-                .format("%Y-%m-%dT%H:%M:%SZ")
-                .to_string()
+                .rfc3339_secs()
         };
         let v2 = serde_json::json!({"included": [
             {"attributes": {"version": "1.0.0", "published-at": iso(now - 10 * 86400)}},

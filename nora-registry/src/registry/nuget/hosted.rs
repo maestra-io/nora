@@ -432,15 +432,12 @@ pub(crate) async fn repo_summary(state: &AppState) -> Option<Vec<(String, usize,
                 let published = pkg
                     .versions
                     .iter()
-                    .filter_map(|v| chrono::DateTime::parse_from_rfc3339(&v.published).ok());
+                    .filter_map(|v| crate::datetime::parse_rfc3339_relaxed(&v.published));
                 (
                     id.clone(),
                     pkg.versions.len(),
                     pkg.versions.iter().map(|v| v.package_size).sum(),
-                    published
-                        .map(|t| t.timestamp().max(0) as u64)
-                        .max()
-                        .unwrap_or(0),
+                    published.map(|t| t.unix().max(0) as u64).max().unwrap_or(0),
                 )
             })
             .collect(),
@@ -869,7 +866,7 @@ async fn store(
     let entry = HostedVersion {
         version: version.clone(),
         listed: true,
-        published: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        published: crate::datetime::UtcTime::now().rfc3339_secs(),
         semver2,
         package_size: size,
         authors: spec.authors,
@@ -1893,20 +1890,21 @@ fn is_pr_version(version: &str) -> bool {
 /// (by publish time) of the ID. `days == 0` disables expiry. Anything else is kept.
 fn expired_pr_versions(
     versions: &[HostedVersion],
-    now: chrono::DateTime<chrono::Utc>,
+    now: crate::datetime::UtcTime,
     days: u32,
     keep_last: u32,
 ) -> Vec<String> {
     if days == 0 {
         return Vec::new();
     }
-    let cutoff = now - chrono::Duration::days(i64::from(days));
+    let cutoff = crate::datetime::UtcTime::from_unix(
+        now.unix() - i64::from(days) * 86_400,
+        now.subsec_nanos(),
+    )
+    .unwrap_or(crate::datetime::UtcTime::EPOCH);
     // An unparsable timestamp counts as new: never delete on a guess.
-    let published = |v: &HostedVersion| {
-        chrono::DateTime::parse_from_rfc3339(&v.published)
-            .map(|t| t.with_timezone(&chrono::Utc))
-            .unwrap_or(now)
-    };
+    let published =
+        |v: &HostedVersion| crate::datetime::parse_rfc3339_relaxed(&v.published).unwrap_or(now);
     let mut pr: Vec<&HostedVersion> = versions
         .iter()
         .filter(|v| is_pr_version(&v.version))
@@ -1988,8 +1986,8 @@ pub(crate) async fn run_retention(state: &AppState, dry_run: bool) -> RetentionS
     ids.dedup();
 
     let cfg = &state.config.nuget;
-    let now = chrono::Utc::now();
-    let now_secs = u64::try_from(now.timestamp()).unwrap_or(0);
+    let now = crate::datetime::UtcTime::now();
+    let now_secs = u64::try_from(now.unix()).unwrap_or(0);
     let mut changed = false;
     for id in ids {
         let lock = state.publish_lock(&meta_key(&id));
@@ -2372,9 +2370,9 @@ async fn version_from_blobs(
             spec.id
         )));
     }
-    let published = chrono::DateTime::from_timestamp(nupkg.modified as i64, 0)
-        .unwrap_or_default()
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let published = crate::datetime::UtcTime::from_unix(nupkg.modified as i64, 0)
+        .unwrap_or(crate::datetime::UtcTime::EPOCH)
+        .rfc3339_secs();
     let v = HostedVersion {
         listed: true,
         version,
@@ -3052,11 +3050,34 @@ mod tests {
         assert!(!in_scope(&scoped, "vscode"));
     }
 
+    /// A hosted version's `published` is written and read as under chrono (#1282): RFC 3339 to
+    /// the second with `Z`, and a record an earlier release stored reads back to its instant.
+    #[test]
+    fn published_is_spelled_and_read_as_before() {
+        let at = crate::datetime::UtcTime::from_unix(1_700_000_000, 987_654_321).unwrap();
+        assert_eq!(at.rfc3339_secs(), "2023-11-14T22:13:20Z");
+        let epoch = crate::datetime::UtcTime::EPOCH;
+        assert_eq!(epoch.rfc3339_secs(), "1970-01-01T00:00:00Z");
+        for stored in [
+            "2023-11-14T22:13:20Z",
+            "2023-11-14T22:13:20+00:00",
+            "2023-11-14T23:13:20+01:00",
+        ] {
+            assert_eq!(
+                crate::datetime::parse_rfc3339_relaxed(stored).map(|t| t.unix()),
+                Some(1_700_000_000),
+                "{stored}"
+            );
+        }
+    }
+
     #[test]
     fn pr_retention_keeps_young_and_newest_pr_versions_only() {
-        let now = chrono::Utc::now();
+        let now = crate::datetime::UtcTime::now();
         let ago = |d: i64| {
-            (now - chrono::Duration::days(d)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+            crate::datetime::UtcTime::from_unix(now.unix() - d * 86_400, 0)
+                .unwrap()
+                .rfc3339_secs()
         };
         let v = |version: &str, days: i64| HostedVersion {
             version: version.into(),
@@ -4348,10 +4369,7 @@ Jd74nq6dNCjpWG4drIsyhqX+
             serde_json::from_slice(&ctx.state.storage.get(&key).await.unwrap()).unwrap();
         for v in doc["versions"].as_array_mut().unwrap() {
             if let Some((_, d)) = days.iter().find(|(ver, _)| v["version"] == *ver) {
-                v["published"] = Value::from(
-                    (chrono::Utc::now() - chrono::Duration::days(*d))
-                        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-                );
+                v["published"] = Value::from(crate::datetime::ago((*d) * 86_400).rfc3339_secs());
             }
         }
         ctx.state

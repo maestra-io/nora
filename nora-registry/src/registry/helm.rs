@@ -615,7 +615,7 @@ async fn record_first_sight(
     let Some(previous) = previous else {
         return Ok(seen);
     };
-    let now = chrono::Utc::now().timestamp();
+    let now = crate::datetime::now_unix();
     let held = keep_cached_rows(state, repo, &mut seen, now).await;
     let recorded = record_sightings(&mut seen, &previous, refreshed, now);
     if record_copies(state, repo, refreshed, &mut seen).await || recorded || held {
@@ -1620,7 +1620,7 @@ mod integration_tests {
     const OLD: &str = "2020-01-01T00:00:00Z";
 
     fn now_iso() -> String {
-        chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()
+        crate::datetime::UtcTime::now().rfc3339_secs()
     }
 
     fn index_yaml(versions: &[(&str, &str, &str, &[u8])]) -> String {
@@ -2416,7 +2416,7 @@ mod integration_tests {
             let up = staged_upstream(&[index], &[]).await;
             let ctx = dated_context(&up, storage.clone());
             assert_eq!(listed(&index_json(&ctx).await), ["1.0.0"]);
-            let seen = chrono::Utc::now().timestamp() - 10 * 86_400;
+            let seen = crate::datetime::now_unix() - 10 * 86_400;
             let ledger = format!(
                 r#"{{"demo/1.0.0":{{"digest":"sha256:{}","seen":{seen}}}}}"#,
                 sha(b"one, re-pushed")

@@ -6326,7 +6326,7 @@ async fn quarantine_dates_what_a_manifest_names_at_its_own_first_seen() {
     // An index NORA first saw two hours ago: the index, then the platform manifest,
     // then its blobs are served in one pass, each dated by what named it.
     let aged = enforcing();
-    let two_hours_ago = chrono::Utc::now().timestamp() - 7200;
+    let two_hours_ago = crate::datetime::now_unix() - 7200;
     aged.state
         .digest_store
         .record("docker", &sha(&index), "seed", Some(two_hours_ago));
@@ -6448,7 +6448,7 @@ async fn a_quarantine_exception_admits_the_image_and_what_it_names() {
         "held, no exception"
     );
 
-    let expires = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+    let expires = crate::datetime::ago(-(3_600)).rfc3339();
     std::fs::write(
         file,
         format!(
@@ -6678,9 +6678,9 @@ mod trust_upstream_dates {
 
     /// quay's answer for tag `v1`: `digest`, last modified `at` (unix seconds).
     fn quay_tag(digest: &str, at: i64) -> serde_json::Value {
-        let when = chrono::DateTime::from_timestamp(at, 0)
+        let when = crate::datetime::UtcTime::from_unix(at, 0)
             .unwrap()
-            .to_rfc2822();
+            .http_date();
         serde_json::json!({"tags": [{"name": "v1", "manifest_digest": digest, "last_modified": when}]})
     }
 
@@ -6763,9 +6763,9 @@ mod trust_upstream_dates {
     }
 
     fn rfc3339(at: i64) -> String {
-        chrono::DateTime::from_timestamp(at, 0)
+        crate::datetime::UtcTime::from_unix(at, 0)
             .unwrap()
-            .to_rfc3339()
+            .rfc3339()
     }
 
     const GHCR_API: &str = "/users/library/packages/container/demo/versions";
@@ -7059,9 +7059,7 @@ mod trust_upstream_dates {
 
     /// cgr.dev time as its history writes it: milliseconds, `Z`.
     fn cgr_time(at: i64) -> String {
-        chrono::DateTime::from_timestamp(at, 0)
-            .unwrap()
-            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+        crate::registry::npm::npm_time(crate::datetime::UtcTime::from_unix(at, 0).unwrap())
     }
 
     /// cgr.dev's anonymous token for library/demo, and `tags` on its tags/list.
@@ -7247,7 +7245,7 @@ mod trust_upstream_dates {
     }
 
     fn days_ago(d: i64) -> i64 {
-        chrono::Utc::now().timestamp() - d * 86400
+        crate::datetime::now_unix() - d * 86400
     }
 
     #[tokio::test]
@@ -7564,7 +7562,7 @@ mod trust_upstream_dates {
         assert_eq!(listed(&ctx, "").await, ["v1"]);
         let dir = tempfile::TempDir::new().unwrap();
         let file = dir.path().join("exceptions.toml");
-        let expires = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+        let expires = crate::datetime::ago(-(3_600)).rfc3339();
         std::fs::write(
             &file,
             format!(
@@ -7787,7 +7785,7 @@ mod trust_upstream_dates {
         tag_answers(&server, &moved).await;
         let dir = tempfile::TempDir::new().unwrap();
         let file = dir.path().join("exceptions.toml");
-        let expires = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+        let expires = crate::datetime::ago(-(3_600)).rfc3339();
         std::fs::write(
             &file,
             format!(
@@ -7861,7 +7859,7 @@ mod trust_upstream_dates {
                 .respond_with(answer)
                 .mount(&server)
                 .await;
-            let before = chrono::Utc::now().timestamp();
+            let before = crate::datetime::now_unix();
             let enforcing = context(&server, true, QuarantineMode::Enforce);
             assert_eq!(
                 get(&enforcing, "manifests/v1").await,
@@ -7969,7 +7967,7 @@ mod trust_upstream_dates {
                 h("x-nora-quarantine-until"),
             )
         };
-        let in_three_days = || chrono::Utc::now().timestamp() + 3 * 86400;
+        let in_three_days = || crate::datetime::now_unix() + 3 * 86400;
         let (server, image, _) = upstream_with_image().await;
         Mock::given(method("GET"))
             .and(path(TAG_API))
@@ -8262,7 +8260,7 @@ mod trust_upstream_dates {
     #[tokio::test]
     async fn a_cache_hit_of_an_incomplete_ledger_is_judged_by_its_entry() {
         let (server, image, layer) = upstream_with_image().await;
-        let first_seen = chrono::Utc::now().timestamp() - 3600;
+        let first_seen = crate::datetime::now_unix() - 3600;
         let until = first_seen + 3 * 86400;
         let manifest_uri = format!("/v2/library/demo/manifests/{}", sha(&image));
         for mode in [QuarantineMode::Enforce, QuarantineMode::Observe] {
@@ -8459,9 +8457,9 @@ mod trust_upstream_dates {
                     .mount(&server)
                     .await;
             }
-            let pushed = chrono::DateTime::from_timestamp(days_ago(30), 0)
+            let pushed = crate::datetime::UtcTime::from_unix(days_ago(30), 0)
                 .unwrap()
-                .to_rfc3339();
+                .rfc3339();
             Mock::given(method("GET"))
                 .and(path("/v2/repositories/library/demo/tags"))
                 .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({

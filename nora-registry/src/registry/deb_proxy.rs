@@ -727,9 +727,7 @@ fn release_date(rel: &Release) -> Option<i64> {
         Some(d) => format!("{d} +0000"),
         None => date.to_string(),
     };
-    chrono::DateTime::parse_from_rfc2822(&date)
-        .ok()
-        .map(|d| d.timestamp())
+    crate::datetime::parse_rfc2822_to_unix(&date)
 }
 
 async fn put_json<T: Serialize>(state: &AppState, key: &str, v: &T) -> Result<(), String> {
@@ -2935,7 +2933,7 @@ mod integration_tests {
         let mut ledger: super::Ledger = super::read_json(&ctx.state, &lkey).await.unwrap().unwrap();
         ledger
             .seen
-            .insert(file.to_string(), chrono::Utc::now().timestamp());
+            .insert(file.to_string(), crate::datetime::now_unix());
         super::put_json(&ctx.state, &lkey, &ledger).await.unwrap();
         let ykey = super::young_key("debian");
         ctx.state.storage.put(&ykey, b"{").await.unwrap();
@@ -3038,7 +3036,7 @@ mod integration_tests {
         });
         reaches_get(&ops, &ykey, gets).await;
         // Meanwhile `mirror` drops its date and `debian` holds and dates a new version.
-        let now = chrono::Utc::now().timestamp();
+        let now = crate::datetime::now_unix();
         let held: super::Young = [(
             "bookworm/main/amd64".to_string(),
             [(file.to_string(), ("a".to_string(), "1".to_string(), now))].into(),
@@ -3071,7 +3069,7 @@ mod integration_tests {
         let ctx = undated_ctx_at(server.uri(), other.uri(), &keydir, 3600, hold, None);
         served(&ctx).await;
         mount_pool(&other, &["b_1_amd64.deb", "c_1_amd64.deb"]).await;
-        let now = chrono::Utc::now().timestamp();
+        let now = crate::datetime::now_unix();
         let held = |f: &str, n: &str, t| (format!("pool/main/{f}"), (n.into(), "1".into(), t));
         let young: super::Young = [(
             "bookworm/main/amd64".to_string(),

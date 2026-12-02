@@ -751,9 +751,7 @@ async fn a_dead_owner_does_not_resurrect_a_foreign_copy() {
 async fn release_age_reads_the_owners_date_not_a_foreign_copy() {
     let public = public_upstream().await;
     let private = MockServer::start().await;
-    let now = chrono::Utc::now()
-        .format("%Y-%m-%dT%H:%M:%S.000Z")
-        .to_string();
+    let now = super::npm_time(crate::datetime::ago(0));
     let owner_packument = serde_json::json!({
         "name": "@vendor/a",
         "versions": { "1.0.0": { "dist": {

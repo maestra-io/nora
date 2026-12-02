@@ -926,7 +926,7 @@ fn with_quarantine_verdict(state: &AppState, mut resp: Response) -> Response {
         axum::http::HeaderValue::from_static(verdict),
     );
     if let Some(remaining) = held {
-        let until = chrono::Utc::now().timestamp() + remaining;
+        let until = crate::datetime::now_unix() + remaining;
         headers.insert(
             HeaderName::from_static("x-nora-quarantine-until"),
             axum::http::HeaderValue::from(until),
@@ -1392,7 +1392,7 @@ fn quarantine_readmit_referenced(
     {
         return;
     }
-    let cutoff = chrono::Utc::now().timestamp() - crate::digest_quarantine::PRUNE_TTL_SECS;
+    let cutoff = crate::datetime::now_unix() - crate::digest_quarantine::PRUNE_TTL_SECS;
     match state.digest_store.first_seen("docker", digest) {
         // (a record past the prune line: one this dated in memory, an index's platform)
         Some(at) => quarantine_record_referenced(state, manifest, ns, at, at >= cutoff, false),
@@ -3144,7 +3144,7 @@ async fn try_fetch_and_cache(
                             source,
                         ),
                         None => {
-                            let now = chrono::Utc::now().timestamp();
+                            let now = crate::datetime::now_unix();
                             let entry =
                                 state
                                     .digest_store

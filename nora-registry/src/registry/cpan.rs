@@ -1762,7 +1762,7 @@ mod cpan_fallback_holds_the_pin {
         });
         ctx.state.storage.put(KEY, STORED).await.unwrap();
         let digest = format!("sha256:{}", hex::encode(sha2::Sha256::digest(STORED)));
-        let seen = chrono::Utc::now().timestamp() - seen_days_ago * 86400;
+        let seen = crate::datetime::now_unix() - seen_days_ago * 86400;
         ctx.state
             .digest_store
             .record("cpan", &digest, "https://upstream.example", Some(seen));

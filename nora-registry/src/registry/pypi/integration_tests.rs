@@ -1759,7 +1759,7 @@ async fn new_release_missing_from_cached_dates_is_held_by_min_release_age() {
 
     let upstream = MockServer::start().await;
     let u = upstream.uri();
-    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let now = crate::datetime::UtcTime::now().rfc3339_secs();
     Mock::given(method("GET"))
         .and(path("/fresh/"))
         .and(header("accept", super::PEP691_JSON))
@@ -1914,7 +1914,7 @@ async fn index_refresh_dates_the_files_it_lists() {
 
     let upstream = MockServer::start().await;
     let u = upstream.uri();
-    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let now = crate::datetime::UtcTime::now().rfc3339_secs();
     Mock::given(method("GET"))
         .and(path("/fresh/"))
         .and(header("accept", super::PEP691_JSON))

@@ -422,7 +422,7 @@ pub(crate) fn upstream_4xx(status: u16, headers: &reqwest::header::HeaderMap) ->
             ProxyError::Throttled(retry_after.or_else(|| {
                 // `x-ratelimit-reset` is the unix second the budget refills.
                 let reset: i64 = header("x-ratelimit-reset")?.trim().parse().ok()?;
-                Some((reset - chrono::Utc::now().timestamp()).max(1).to_string())
+                Some((reset - crate::datetime::now_unix()).max(1).to_string())
             }))
         }
         401 | 403 => ProxyError::Denied(status, None),
@@ -4201,7 +4201,7 @@ mod tests {
             }
             h
         };
-        let reset = (chrono::Utc::now().timestamp() + 120).to_string();
+        let reset = (crate::datetime::now_unix() + 120).to_string();
         let exhausted = headers(&[
             ("x-ratelimit-remaining", "0".into()),
             ("x-ratelimit-reset", reset),

@@ -691,9 +691,7 @@ async fn test_nuget_publish_date_sparse_pages() {
 
 /// ISO 8601 for `secs_ago` seconds before now.
 fn iso_ago(secs_ago: i64) -> String {
-    (chrono::Utc::now() - chrono::Duration::seconds(secs_ago))
-        .format("%Y-%m-%dT%H:%M:%SZ")
-        .to_string()
+    crate::datetime::ago(secs_ago).rfc3339_secs()
 }
 
 fn leaf(version: &str, published: &str) -> serde_json::Value {

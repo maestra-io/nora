@@ -1125,7 +1125,7 @@ mod integration_tests {
 
     #[tokio::test]
     async fn min_release_age_dates_by_published_at() {
-        let young = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let young = crate::datetime::UtcTime::now().rfc3339_secs();
         for (published, want) in [
             (young.as_str(), StatusCode::FORBIDDEN),
             (OLD, StatusCode::OK),
@@ -1216,7 +1216,7 @@ mod integration_tests {
     /// release is served (audit A064).
     #[tokio::test]
     async fn a_file_added_to_an_old_release_is_dated_by_its_upload() {
-        let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let now = crate::datetime::UtcTime::now().rfc3339_secs();
         for (created, want) in [
             (Some(now.as_str()), StatusCode::FORBIDDEN),
             (Some(OLD), StatusCode::OK),
@@ -1283,7 +1283,7 @@ mod integration_tests {
             .delete("github/meta/o/r/v1.json")
             .await
             .unwrap();
-        let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let now = crate::datetime::UtcTime::now().rfc3339_secs();
         server.reset().await;
         mount_github(
             &server,

@@ -2013,7 +2013,7 @@ mod release_date_judged {
 
     /// An upstream serving the tarball and, when `age` is set, a version detail dated that
     /// long ago (else 500).
-    async fn upstream(age: Option<chrono::Duration>) -> MockServer {
+    async fn upstream(age: Option<i64>) -> MockServer {
         let up = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/download/acme-tools-7.0.0.tar.gz"))
@@ -2023,7 +2023,7 @@ mod release_date_judged {
         let detail = match age {
             Some(age) => ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "namespace": "acme", "name": "tools", "version": "7.0.0",
-                "created_at": (chrono::Utc::now() - age).to_rfc3339(),
+                "created_at": crate::datetime::ago(age).rfc3339(),
             })),
             None => ResponseTemplate::new(500),
         };
@@ -2061,7 +2061,7 @@ mod release_date_judged {
     // both routes, and the detail lands under the key `version_detail` reads.
     #[tokio::test]
     async fn a_tarball_first_is_dated_by_its_fetched_detail() {
-        let up = upstream(Some(chrono::Duration::hours(1))).await;
+        let up = upstream(Some(3_600)).await;
         let ctx = min_age(&up, false);
         let holders = ctx.state.storage.holders();
         assert_eq!(status(&ctx, TARBALL).await, StatusCode::FORBIDDEN);
@@ -2075,7 +2075,7 @@ mod release_date_judged {
     // A036 (b): an old version, with no listing cached, is served.
     #[tokio::test]
     async fn an_old_version_without_cached_metadata_is_served() {
-        let up = upstream(Some(chrono::Duration::days(30))).await;
+        let up = upstream(Some(30 * 86_400)).await;
         let ctx = min_age(&up, true);
         assert_eq!(status(&ctx, TARBALL).await, StatusCode::OK);
         assert_eq!(status(&ctx, ARTIFACT).await, StatusCode::OK);
@@ -2084,7 +2084,7 @@ mod release_date_judged {
     // A067: a tarball NORA cached without its metadata is not served undated.
     #[tokio::test]
     async fn a_cached_tarball_without_metadata_is_dated() {
-        let up = upstream(Some(chrono::Duration::hours(1))).await;
+        let up = upstream(Some(3_600)).await;
         let ctx = min_age(&up, false);
         ctx.state
             .storage
@@ -2125,7 +2125,7 @@ mod release_date_judged {
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "meta": {"count": 1}, "links": {},
                 "data": [{"version": "7.0.0",
-                          "created_at": (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339()}],
+                          "created_at": crate::datetime::ago(3_600).rfc3339()}],
             })))
             .mount(&up)
             .await;

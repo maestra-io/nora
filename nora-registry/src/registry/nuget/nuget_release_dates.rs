@@ -16,7 +16,7 @@ const REGISTRATION: &str = "/v3/registration5-gz-semver2/repro.pkg/index.json";
 const UNLISTED: &str = "1900-01-01T00:00:00+00:00";
 
 fn minutes_ago(minutes: i64) -> String {
-    (chrono::Utc::now() - chrono::Duration::minutes(minutes)).to_rfc3339()
+    crate::datetime::ago(minutes * 60).rfc3339()
 }
 
 fn leaf(version: &str, published: &str) -> serde_json::Value {

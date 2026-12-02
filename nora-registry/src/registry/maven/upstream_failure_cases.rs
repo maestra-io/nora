@@ -339,7 +339,7 @@ mod google_dates {
     #[tokio::test]
     async fn a_young_artifact_is_refused_and_not_cached() {
         let up = MockServer::start().await;
-        let day_old = (chrono::Utc::now() - chrono::Duration::days(1)).to_rfc2822();
+        let day_old = crate::datetime::ago(86_400).http_date();
         serve(&up, GOOGLE, modified(&day_old.replace("+0000", "GMT"))).await;
         let ctx = context(&up, None);
         assert_eq!(get(&ctx).await, (StatusCode::FORBIDDEN, false));

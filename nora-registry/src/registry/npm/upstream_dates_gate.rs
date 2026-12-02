@@ -16,8 +16,7 @@ async fn upstream() -> MockServer {
 
 /// `agepkg` on `server`: 1.0.0 (2020), and 2.0.0 (an hour ago) when `fresh_listed`.
 async fn mount(server: &MockServer, fresh_listed: bool) {
-    let fresh = (chrono::Utc::now() - chrono::Duration::hours(1))
-        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let fresh = super::npm_time(crate::datetime::ago(3_600));
     let link = |v: &str| format!("{}/agepkg/-/agepkg-{v}.tgz", server.uri());
     let mut doc = serde_json::json!({
         "name": "agepkg",

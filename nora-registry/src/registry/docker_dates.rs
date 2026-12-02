@@ -117,7 +117,7 @@ pub(super) async fn published_at(
         let body = fetch(state, upstream, source, &url, None, TIMEOUT).await?;
         parse(source, &body, reference, digest, &runnable)
     };
-    date.filter(|date| *date <= chrono::Utc::now().timestamp())
+    date.filter(|date| *date <= crate::datetime::now_unix())
 }
 
 /// The walk's date for `digest`, unless it is in the future.
@@ -125,7 +125,7 @@ fn date_of(dates: &Dates, digest: &str) -> Option<i64> {
     dates
         .get(digest)
         .copied()
-        .filter(|date| *date <= chrono::Utc::now().timestamp())
+        .filter(|date| *date <= crate::datetime::now_unix())
 }
 
 async fn fetch(
@@ -418,11 +418,7 @@ async fn post_json(
 }
 
 fn rfc3339(at: &serde_json::Value) -> Option<i64> {
-    Some(
-        chrono::DateTime::parse_from_rfc3339(at.as_str()?)
-            .ok()?
-            .timestamp(),
-    )
+    crate::datetime::parse_rfc3339_relaxed(at.as_str()?).map(|t| t.unix())
 }
 
 /// One page of ghcr package versions: each version is a digest (an index and each of its
@@ -615,7 +611,7 @@ fn hub_lists(tag: &serde_json::Value, runnable: &[String]) -> bool {
 
 fn hub_date(tag: &serde_json::Value) -> Option<i64> {
     let at = tag["tag_last_pushed"].as_str()?;
-    Some(chrono::DateTime::parse_from_rfc3339(at).ok()?.timestamp())
+    crate::datetime::parse_rfc3339_relaxed(at).map(|t| t.unix())
 }
 
 /// One page of tags: the date it gives `digest`, and whether another page follows. `None`
@@ -635,8 +631,7 @@ fn search_page(
             .iter()
             .find(|t| t["manifest_digest"].as_str() == Some(digest))
             .and_then(|t| t["last_modified"].as_str())
-            .and_then(|at| chrono::DateTime::parse_from_rfc2822(at).ok())
-            .map(|at| at.timestamp());
+            .and_then(crate::datetime::parse_rfc2822_to_unix);
         return Some((date, doc["has_additional"].as_bool().unwrap_or(false)));
     }
     let date = doc["results"]
@@ -673,7 +668,7 @@ fn parse(
                     && t["manifest_digest"].as_str() == Some(digest)
             })?;
             let at = tag["last_modified"].as_str()?;
-            Some(chrono::DateTime::parse_from_rfc2822(at).ok()?.timestamp())
+            crate::datetime::parse_rfc2822_to_unix(at)
         }
         DateSource::GcrTimeUploaded => {
             let ms: i64 = doc["manifest"][digest]["timeUploadedMs"]
