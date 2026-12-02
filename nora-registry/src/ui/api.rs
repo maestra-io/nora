@@ -458,26 +458,18 @@ pub async fn get_docker_detail(state: &AppState, name: &str) -> DockerDetail {
     let host_first = name
         .split_once('/')
         .is_some_and(|(first, _)| first.contains('.'));
-    let mut keys = if host_first {
-        Vec::new()
+    // Maestra fork: one listing, as before the merge (O(1) storage ops per page). Only a name
+    // behind a registry host has pushes under `_/`: a prefix-routed name keeps the bare key.
+    let pushed = if host_first {
+        format!("{}/{}", crate::config::QUALIFIED_PUSH_ROOT, name)
     } else {
-        state
-            .storage
-            .list_with_meta(&format!("docker/{}/manifests/", name))
-            .await
-            .unwrap_or_default()
+        name.to_string()
     };
-    keys.extend(
-        state
-            .storage
-            .list_with_meta(&format!(
-                "docker/{}/{}/manifests/",
-                crate::config::QUALIFIED_PUSH_ROOT,
-                name
-            ))
-            .await
-            .unwrap_or_default(),
-    );
+    let mut keys = state
+        .storage
+        .list_with_meta(&format!("docker/{}/manifests/", pushed))
+        .await
+        .unwrap_or_default();
 
     for upstream in &state.config.docker.upstreams {
         let ns = upstream.resolved_namespace();
