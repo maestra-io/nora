@@ -2107,4 +2107,36 @@ mod tests {
             Err(StorageError::NotFound)
         ));
     }
+
+    /// A token record keeps the bytes NORA wrote before its dates left chrono (1.4.6 sync
+    /// head): created, expires and last used in whole unix seconds, read back the same. A
+    /// revocation mark holds no date (its body is empty).
+    #[test]
+    fn a_token_record_keeps_its_stored_spelling() {
+        let info = TokenInfo {
+            token_hash: "$argon2id$x".into(),
+            user: "ci".into(),
+            created_at: 1_700_000_000,
+            expires_at: 1_702_592_000,
+            last_used: Some(1_700_000_600),
+            description: None,
+            role: Role::Write,
+        };
+        let stored = r#"{"token_hash":"$argon2id$x","user":"ci","created_at":1700000000,"expires_at":1702592000,"last_used":1700000600,"description":null,"role":"write"}"#;
+        assert_eq!(serde_json::to_string(&info).unwrap(), stored);
+        let read: TokenInfo = serde_json::from_str(stored).unwrap();
+        assert_eq!(
+            (read.created_at, read.expires_at, read.last_used),
+            (1_700_000_000, 1_702_592_000, Some(1_700_000_600))
+        );
+        // A record of a release before roles and last use: read as before.
+        let old: TokenInfo = serde_json::from_str(
+            r#"{"token_hash":"h","user":"u","created_at":1,"expires_at":2,"last_used":null,"description":null}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            (old.created_at, old.expires_at, old.last_used, old.role),
+            (1, 2, None, Role::Read)
+        );
+    }
 }

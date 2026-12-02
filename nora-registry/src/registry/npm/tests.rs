@@ -25,6 +25,19 @@ fn npm_time_is_spelled_and_read_as_before() {
     );
 }
 
+/// The first-seen ledger keeps the bytes NORA wrote before its dates left chrono (1.4.6 sync
+/// head): whole unix seconds per version, read back to the same instants.
+#[test]
+fn the_first_seen_ledger_keeps_its_stored_spelling() {
+    let ledger = FirstSeen::from([
+        ("1.0.0".to_string(), 1_700_000_000),
+        ("2.0.0-rc.1".to_string(), 0),
+    ]);
+    let stored = r#"{"1.0.0":1700000000,"2.0.0-rc.1":0}"#;
+    assert_eq!(serde_json::to_string(&ledger).unwrap(), stored);
+    assert_eq!(serde_json::from_str::<FirstSeen>(stored).unwrap(), ledger);
+}
+
 /// The slim parse serves the same abbreviated packument as the whole-document parse,
 /// with and without the Q04 filter, and never builds the skipped fields.
 #[tokio::test]

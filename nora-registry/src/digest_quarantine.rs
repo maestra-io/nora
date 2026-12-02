@@ -2625,4 +2625,42 @@ mod tests {
         // Outside a request.
         assert_eq!(hold_client().class, "consumer");
     }
+
+    /// The ledger line and the snapshot keep the bytes NORA wrote before its dates left chrono
+    /// (1.4.6 sync head): whole unix seconds, and an old line reads back to the same instants.
+    #[test]
+    fn a_ledger_line_and_snapshot_keep_their_stored_spelling() {
+        let entry = DigestEntry {
+            registry: "docker".into(),
+            digest: "sha256:aa".into(),
+            first_seen: 1_700_000_000,
+            upstream: RecordedUrl::new("https://registry-1.docker.io"),
+            written: Some(1_699_999_000),
+        };
+        let line = r#"{"registry":"docker","digest":"sha256:aa","first_seen":1700000000,"upstream":"https://registry-1.docker.io","written":1699999000}"#;
+        assert_eq!(serde_json::to_string(&entry).unwrap(), line);
+        let read: DigestEntry = serde_json::from_str(line).unwrap();
+        assert_eq!(
+            (read.first_seen, read.written),
+            (1_700_000_000, Some(1_699_999_000))
+        );
+        let unwritten: DigestEntry = serde_json::from_str(
+            r#"{"registry":"npm","digest":"sha256:bb","first_seen":0,"upstream":""}"#,
+        )
+        .unwrap();
+        assert_eq!((unwritten.first_seen, unwritten.written), (0, None));
+
+        let snapshot = Snapshot {
+            as_of: 1_700_000_001,
+            entries: vec![entry],
+            masked: true,
+        };
+        let stored = format!(r#"{{"as_of":1700000001,"entries":[{line}],"masked":true}}"#);
+        assert_eq!(serde_json::to_string(&snapshot).unwrap(), stored);
+        let read: Snapshot = serde_json::from_str(&stored).unwrap();
+        assert_eq!(
+            (read.as_of, read.entries[0].first_seen),
+            (1_700_000_001, 1_700_000_000)
+        );
+    }
 }

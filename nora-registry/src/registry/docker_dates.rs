@@ -1062,4 +1062,25 @@ mod tests {
             assert_eq!(got.map(|b| b.len()), ok.then_some(len), "{len}");
         }
     }
+
+    /// The upstream dates that become a ledger's first sight read to the instants NORA read
+    /// before its dates left chrono (1.4.6 sync head), for every spelling chrono took.
+    #[test]
+    fn upstream_dates_read_to_the_instants_they_did() {
+        for at in [
+            "2023-11-14T22:13:20Z",
+            "2023-11-14T22:13:20.999999Z",
+            "2023-11-15T00:13:20+02:00",
+            "2023-11-14T22:13:20.5-00:00",
+        ] {
+            assert_eq!(rfc3339(&serde_json::json!(at)), Some(1_700_000_000), "{at}");
+            let tag = serde_json::json!({ "tag_last_pushed": at });
+            assert_eq!(hub_date(&tag), Some(1_700_000_000), "{at}");
+        }
+        assert_eq!(rfc3339(&serde_json::json!("yesterday")), None);
+        assert_eq!(
+            crate::datetime::parse_rfc2822_to_unix("Tue, 14 Nov 2023 22:13:20 GMT"),
+            Some(1_700_000_000)
+        );
+    }
 }

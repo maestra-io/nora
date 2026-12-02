@@ -1718,6 +1718,22 @@ mod tests {
             .as_secs();
         assert!(!is_within_ttl(now - 7200, 3600)); // 2h ago, TTL 1h
     }
+
+    /// The kept `created_at` dates keep the bytes NORA wrote before its dates left chrono
+    /// (1.4.6 sync head): whole unix seconds per row, read back to the same instants.
+    #[tokio::test]
+    async fn kept_dates_keep_their_stored_spelling() {
+        let ctx = crate::test_helpers::create_test_context();
+        let kept = std::collections::HashMap::from([("1.0.0".to_string(), 1_700_000_000_i64)]);
+        let stored = r#"{"1.0.0":1700000000}"#;
+        assert_eq!(serde_json::to_string(&kept).unwrap(), stored);
+        ctx.state
+            .storage
+            .put("gems/dates/rails.json", stored.as_bytes())
+            .await
+            .unwrap();
+        assert_eq!(gem_dates(&ctx.state, "rails", &["1.0.0"]).await, kept);
+    }
 }
 
 #[cfg(test)]

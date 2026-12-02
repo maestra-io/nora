@@ -2204,6 +2204,50 @@ mod tests {
         assert_eq!(date("yesterday"), None);
         assert_eq!(release_date(&parse_release("Origin: X\n")), None);
     }
+
+    /// The ledger, the suite state and the hold set keep the bytes NORA wrote before its dates
+    /// left chrono (1.4.6 sync head): whole unix seconds, read back to the same instants.
+    #[test]
+    fn ledgers_suite_state_and_holds_keep_their_stored_spelling() {
+        let ledger = Ledger {
+            upstream: Some(("main/binary-amd64/Packages.gz".into(), "ab".into())),
+            seen: BTreeMap::from([("pool/a.deb".to_string(), 1_700_000_000)]),
+            retired: vec![st("old", "1", 1_600_000_000)],
+            digests: BTreeMap::from([("pool/a.deb".to_string(), "cd".to_string())]),
+            stanzas: BTreeMap::new(),
+        };
+        let stored = r#"{"upstream":["main/binary-amd64/Packages.gz","ab"],"seen":{"pool/a.deb":1700000000},"retired":[{"name":"old","version":"1","filename":"pool/main/old_1_amd64.deb","first_seen":1600000000,"text":"Package: old\nVersion: 1\nFilename: pool/main/old_1_amd64.deb","digest":"old-1"}],"digests":{"pool/a.deb":"cd"}}"#;
+        assert_eq!(serde_json::to_string(&ledger).unwrap(), stored);
+        let read: Ledger = serde_json::from_str(stored).unwrap();
+        assert_eq!(read.seen["pool/a.deb"], 1_700_000_000);
+        assert_eq!(read.retired[0].first_seen, 1_600_000_000);
+
+        let state = SuiteState {
+            upstream_sha: "ef".into(),
+            matures_at: Some(1_700_086_400),
+            upstream_date: Some(1_699_990_000),
+            ledger_format: LEDGER_FORMAT,
+            ..Default::default()
+        };
+        let stored = r#"{"upstream_sha":"ef","matures_at":1700086400,"files":{},"prev_files":{},"plain":{},"upstream_date":1699990000,"rules":"","ledger_format":1}"#;
+        assert_eq!(serde_json::to_string(&state).unwrap(), stored);
+        let read: SuiteState = serde_json::from_str(stored).unwrap();
+        assert_eq!(
+            (read.matures_at, read.upstream_date),
+            (Some(1_700_086_400), Some(1_699_990_000))
+        );
+
+        let young: Young = BTreeMap::from([(
+            "main/binary-amd64".to_string(),
+            BTreeMap::from([(
+                "pool/a.deb".to_string(),
+                ("a".to_string(), "1".to_string(), 1_700_000_000),
+            )]),
+        )]);
+        let stored = r#"{"main/binary-amd64":{"pool/a.deb":["a","1",1700000000]}}"#;
+        assert_eq!(serde_json::to_string(&young).unwrap(), stored);
+        assert_eq!(serde_json::from_str::<Young>(stored).unwrap(), young);
+    }
 }
 
 #[cfg(test)]

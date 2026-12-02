@@ -6847,6 +6847,20 @@ mod maestra_tests {
         );
     }
 
+    /// The kept `/v2` dates keep the bytes NORA wrote before its dates left chrono (1.4.6 sync
+    /// head): `published-at` read to whole unix seconds, stored and read back as such.
+    #[test]
+    fn kept_registry_dates_keep_their_stored_spelling() {
+        let v2 = serde_json::json!({"included": [
+            {"attributes": {"version": "1.0.0", "published-at": "2023-11-14T22:13:20Z"}},
+        ]});
+        let dates = parse_registry_dates(&v2);
+        let stored = r#"{"1.0.0":1700000000}"#;
+        assert_eq!(serde_json::to_string(&dates).unwrap(), stored);
+        let read: std::collections::HashMap<String, i64> = serde_json::from_str(stored).unwrap();
+        assert_eq!(read, dates);
+    }
+
     #[test]
     fn registry_dates_and_hiding() {
         let now = crate::cache_ttl::now_unix() as i64;
