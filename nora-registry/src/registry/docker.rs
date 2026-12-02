@@ -1724,6 +1724,7 @@ async fn docker_v2_route(
             Method::GET => {
                 list_tags(
                     state,
+                    &headers,
                     Path(name.to_string()),
                     parse_query_string(uri.query()),
                 )
@@ -4329,6 +4330,7 @@ async fn put_manifest(
 /// upstream that fails leaves the local tags, or the miss's 502/503 when there are none.
 async fn list_tags(
     State(state): State<AppState>,
+    headers: &axum::http::HeaderMap,
     Path(raw_name): Path<String>,
     params: HashMap<String, String>,
 ) -> Response {
@@ -4379,11 +4381,30 @@ async fn list_tags(
         crate::curation::RegistryType::Docker,
         &name,
     );
+    // #1218: a blocked name is refused before any upstream is asked for its tags.
+    if !internal {
+        if let Some(response) = crate::curation::check_download(
+            &state.curation().curation_engine,
+            state.bypass_token().as_deref(),
+            headers,
+            crate::curation::RegistryType::Docker,
+            &name,
+            crate::curation::RequestVersion::Unspecified,
+            None,
+        ) {
+            return response;
+        }
+    }
     let mut upstream_failed = None;
     if !upstreams.is_empty() && !internal && (routed || !hosted) {
         match upstream_tags(&state, &upstreams, ns.as_deref(), &name).await {
             Ok(Some(upstream)) => {
-                tags.extend(upstream);
+                // #1218: an upstream entry that is no valid tag is not listed.
+                tags.extend(
+                    upstream
+                        .into_iter()
+                        .filter(|t| validate_docker_reference(t).is_ok() && !t.contains(':')),
+                );
                 tags.sort();
                 tags.dedup();
                 known = true;
@@ -4394,7 +4415,11 @@ async fn list_tags(
     }
     // No local tag to fall back on (a repository held only by digest or blob has none): the
     // upstream's failure, not an empty list or "unknown".
-    if let Some(miss) = upstream_failed.filter(|_| tags.is_empty()) {
+    // #1218: local tags without a failed upstream's are served only as stale, under serve_stale.
+    let stale = upstream_failed.is_some();
+    if let Some(miss) =
+        upstream_failed.filter(|_| tags.is_empty() || !state.config.docker.serve_stale)
+    {
         return docker_miss_response(&miss, Missed::Tags { name: &name });
     }
     if !known {
@@ -4420,10 +4445,22 @@ async fn list_tags(
     }
     let base = format!("/v2/{raw_name}/tags/list?");
     let link = page(&mut tags, n, params.get("last"), &base);
-    with_link(
+    let mut response = with_link(
         (StatusCode::OK, Json(json!({"name": name, "tags": tags}))).into_response(),
         link,
-    )
+    );
+    if stale {
+        let headers = response.headers_mut();
+        headers.insert(
+            axum::http::header::HeaderName::from_static("x-nora-stale"),
+            axum::http::HeaderValue::from_static("true"),
+        );
+        headers.insert(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("public, max-age=0, must-revalidate"),
+        );
+    }
+    response
 }
 
 /// The upstream's tags of a proxied repository: `Ok(None)` when every upstream asked said it has

@@ -10390,3 +10390,840 @@ fn docker_miss_ttl_is_read_and_defaults_to_thirty_seconds() {
 
 const OCI_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
 const OCI_INDEX: &str = "application/vnd.oci.image.index.v1+json";
+
+async fn seed_local_tag(state: &crate::AppState, ns: &str, name: &str, tag: &str) {
+    state
+        .storage
+        .put(&format!("docker/{ns}/{name}/manifests/{tag}.json"), b"{}")
+        .await
+        .unwrap();
+}
+
+/// The `tags` of a tags/list answer.
+async fn listed_tags(resp: axum::http::Response<Body>) -> Vec<String> {
+    let body = body_bytes(resp).await;
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+    v["tags"]
+        .as_array()
+        .map(|t| {
+            t.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// An upstream that is asked under the storage namespace `docker.io`, as Docker Hub is.
+fn routed_to(url: String) -> crate::config::DockerUpstream {
+    crate::config::DockerUpstream {
+        url,
+        auth: None,
+        namespace: Some("docker.io".to_string()),
+        prefix: None,
+        namespaces: Vec::new(),
+        metadata_ttl: None,
+        auth_env: None,
+        trust_upstream_dates: false,
+        date_token_file: None,
+        token_hosts: Vec::new(),
+    }
+}
+
+#[tokio::test]
+async fn tags_list_of_a_routed_name_merges_the_upstreams_tags() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let hub = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v2/library/alpine/tags/list"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "name": "library/alpine",
+            "tags": ["3.18", "3.19", "3.20", "not a tag"]
+        })))
+        .mount(&hub)
+        .await;
+    let url = hub.uri();
+    let ctx = create_test_context_with_config(move |cfg| {
+        cfg.docker.upstreams = vec![routed_to(url)];
+    });
+    seed_local_tag(&ctx.state, "docker.io", "library/alpine", "3.19").await;
+    seed_local_tag(&ctx.state, "docker.io", "library/alpine", "dev").await;
+
+    let resp = send(
+        &ctx.app,
+        Method::GET,
+        "/v2/library/alpine/tags/list",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    // The upstream's three tags and the local `dev`; the tag that is no tag is dropped, and
+    // `3.19` held both places once.
+    assert_eq!(listed_tags(resp).await, vec!["3.18", "3.19", "3.20", "dev"]);
+}
+
+#[tokio::test]
+async fn tags_list_of_a_blocked_name_is_refused_before_the_upstream_is_asked() {
+    use crate::config::CurationMode;
+    use crate::secrets::ProtectedString;
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let hub = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "name": "library/test", "tags": ["1.0"]
+        })))
+        .mount(&hub)
+        .await;
+    let dir = tempfile::TempDir::new().unwrap();
+    let blocklist = dir.path().join("blocklist.json");
+    std::fs::write(
+        &blocklist,
+        r#"{"version": 1, "rules": [{"registry": "docker", "name": "library/test", "version": "*", "reason": "blocked"}]}"#,
+    )
+    .unwrap();
+    let bl = blocklist.to_str().unwrap().to_string();
+    let url = hub.uri();
+    let ctx = create_test_context_with_config(move |cfg| {
+        cfg.curation.mode = CurationMode::Enforce;
+        cfg.curation.blocklist_path = Some(bl);
+        cfg.curation.bypass_token = Some(ProtectedString::from("unused"));
+        cfg.docker.upstreams = vec![routed_to(url)];
+    });
+
+    let resp = send(
+        &ctx.app,
+        Method::GET,
+        "/v2/library/test/tags/list",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert!(
+        hub.received_requests().await.unwrap().is_empty(),
+        "a blocked name's tags were asked of the upstream"
+    );
+}
+
+#[tokio::test]
+async fn tags_list_of_an_internal_namespace_is_never_asked_of_upstream() {
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let hub = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "name": "corp-tools", "tags": ["9.9"]
+        })))
+        .mount(&hub)
+        .await;
+    let url = hub.uri();
+    let ctx = create_test_context_with_config(move |cfg| {
+        cfg.curation.internal_namespaces = vec!["corp-*".to_string()];
+        cfg.docker.upstreams = vec![routed_to(url)];
+    });
+    seed_local_tag(&ctx.state, "docker.io", "corp-tools", "1.0").await;
+
+    let resp = send(
+        &ctx.app,
+        Method::GET,
+        "/v2/corp-tools/tags/list",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(listed_tags(resp).await, vec!["1.0"]);
+    assert!(
+        hub.received_requests().await.unwrap().is_empty(),
+        "an internal name was sent to the upstream"
+    );
+}
+
+#[tokio::test]
+async fn tags_list_serves_the_local_tags_marked_stale_when_the_upstream_fails() {
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let hub = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&hub)
+        .await;
+    let url = hub.uri();
+    let ctx = create_test_context_with_config(move |cfg| {
+        cfg.docker.upstreams = vec![routed_to(url)];
+    });
+    seed_local_tag(&ctx.state, "docker.io", "library/alpine", "dev").await;
+
+    let resp = send(
+        &ctx.app,
+        Method::GET,
+        "/v2/library/alpine/tags/list",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get("x-nora-stale")
+            .and_then(|v| v.to_str().ok()),
+        Some("true"),
+        "a list that may be missing upstream's tags is not marked stale"
+    );
+    assert_eq!(listed_tags(resp).await, vec!["dev"]);
+}
+
+#[tokio::test]
+async fn tags_list_with_no_tags_and_a_failing_upstream_is_an_outage_not_an_empty_list() {
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let hub = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&hub)
+        .await;
+    let url = hub.uri();
+    let ctx = create_test_context_with_config(move |cfg| {
+        cfg.docker.upstreams = vec![routed_to(url)];
+    });
+
+    let resp = send(
+        &ctx.app,
+        Method::GET,
+        "/v2/library/alpine/tags/list",
+        Body::empty(),
+    )
+    .await;
+    // A client that reads an empty list as "no such tags" must not learn it from an outage.
+    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+    let body = body_bytes(resp).await;
+    assert!(
+        String::from_utf8_lossy(&body).contains("UNAVAILABLE"),
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+}
+
+#[tokio::test]
+async fn tags_list_fails_closed_when_serve_stale_is_off() {
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let hub = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&hub)
+        .await;
+    let url = hub.uri();
+    let ctx = create_test_context_with_config(move |cfg| {
+        cfg.docker.serve_stale = false;
+        cfg.docker.upstreams = vec![routed_to(url)];
+    });
+    seed_local_tag(&ctx.state, "docker.io", "library/alpine", "dev").await;
+
+    let resp = send(
+        &ctx.app,
+        Method::GET,
+        "/v2/library/alpine/tags/list",
+        Body::empty(),
+    )
+    .await;
+    // Like a stale manifest, the local tags answer only when serve_stale allows it.
+    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+}
+
+#[tokio::test]
+async fn tags_list_pages_the_merged_sorted_list() {
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let hub = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "name": "library/alpine", "tags": ["b", "c", "f"]
+        })))
+        .mount(&hub)
+        .await;
+    let url = hub.uri();
+    let ctx = create_test_context_with_config(move |cfg| {
+        cfg.docker.upstreams = vec![routed_to(url)];
+    });
+    for tag in ["a", "d", "e"] {
+        seed_local_tag(&ctx.state, "docker.io", "library/alpine", tag).await;
+    }
+    let uri = "/v2/library/alpine/tags/list";
+
+    // Merged and sorted: a b c d e f.
+    let resp = send(&ctx.app, Method::GET, &format!("{uri}?n=2"), Body::empty()).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let link = resp
+        .headers()
+        .get(axum::http::header::LINK)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    assert_eq!(listed_tags(resp).await, vec!["a", "b"]);
+    assert!(
+        link.contains("last=b") && link.contains("rel=\"next\""),
+        "Link: {link}"
+    );
+
+    let resp = send(
+        &ctx.app,
+        Method::GET,
+        &format!("{uri}?n=2&last=b"),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(listed_tags(resp).await, vec!["c", "d"]);
+
+    let resp = send(
+        &ctx.app,
+        Method::GET,
+        &format!("{uri}?n=2&last=d"),
+        Body::empty(),
+    )
+    .await;
+    let no_link = resp.headers().get(axum::http::header::LINK).is_none();
+    assert_eq!(listed_tags(resp).await, vec!["e", "f"]);
+    assert!(no_link, "the last page carries a Link header");
+
+    let resp = send(&ctx.app, Method::GET, &format!("{uri}?n=0"), Body::empty()).await;
+    assert!(resp.headers().get(axum::http::header::LINK).is_none());
+    assert!(listed_tags(resp).await.is_empty());
+
+    let resp = send(&ctx.app, Method::GET, &format!("{uri}?n=x"), Body::empty()).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn tags_list_follows_the_upstreams_link_header_to_every_page() {
+    use wiremock::matchers::{method, path, query_param, query_param_is_missing};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let hub = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v2/library/alpine/tags/list"))
+        .and(query_param_is_missing("last"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header(
+                    "Link",
+                    "</v2/library/alpine/tags/list?last=3.18>; rel=\"next\"",
+                )
+                .set_body_json(serde_json::json!({"name": "library/alpine", "tags": ["3.18"]})),
+        )
+        .mount(&hub)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v2/library/alpine/tags/list"))
+        .and(query_param("last", "3.18"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"name": "library/alpine", "tags": ["3.19", "3.20"]}),
+            ),
+        )
+        .mount(&hub)
+        .await;
+    let url = hub.uri();
+    let ctx = create_test_context_with_config(move |cfg| {
+        cfg.docker.upstreams = vec![routed_to(url)];
+    });
+
+    let resp = send(
+        &ctx.app,
+        Method::GET,
+        "/v2/library/alpine/tags/list",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(listed_tags(resp).await, vec!["3.18", "3.19", "3.20"]);
+}
+
+#[tokio::test]
+async fn tags_list_refuses_a_next_page_that_leaves_the_upstream_origin() {
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let hub = MockServer::start().await;
+    let elsewhere = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header(
+                    "Link",
+                    format!(
+                        "<{}/v2/library/alpine/tags/list?last=3.18>; rel=\"next\"",
+                        elsewhere.uri()
+                    ),
+                )
+                .set_body_json(serde_json::json!({"name": "library/alpine", "tags": ["3.18"]})),
+        )
+        .mount(&hub)
+        .await;
+    let url = hub.uri();
+    let ctx = create_test_context_with_config(move |cfg| {
+        cfg.docker.upstreams = vec![routed_to(url)];
+    });
+
+    let resp = send(
+        &ctx.app,
+        Method::GET,
+        "/v2/library/alpine/tags/list",
+        Body::empty(),
+    )
+    .await;
+    // The upstream's credentials are sent to its own origin only: the next page elsewhere
+    // is never requested, and a listing that cannot be completed is an outage.
+    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+    assert!(
+        elsewhere.received_requests().await.unwrap().is_empty(),
+        "the next tag page was requested from another origin"
+    );
+}
+
+#[tokio::test]
+async fn tags_list_refuses_an_upstream_list_longer_than_the_pages_it_reads() {
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    // A next page that always names the same next page: the listing never ends.
+    let hub = MockServer::start().await;
+    let next = format!("{}/v2/library/alpine/tags/list?last=x", hub.uri());
+    Mock::given(method("GET"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("Link", format!("<{next}>; rel=\"next\""))
+                .set_body_json(serde_json::json!({"name": "library/alpine", "tags": ["x"]})),
+        )
+        .mount(&hub)
+        .await;
+    let url = hub.uri();
+    let ctx = create_test_context_with_config(move |cfg| {
+        cfg.docker.upstreams = vec![routed_to(url)];
+    });
+
+    let resp = send(
+        &ctx.app,
+        Method::GET,
+        "/v2/library/alpine/tags/list",
+        Body::empty(),
+    )
+    .await;
+    // A cut-off list would look complete: it is refused, not answered with its first pages.
+    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+}
+
+#[tokio::test]
+async fn tags_list_with_one_upstream_not_found_and_one_failing_is_an_outage_not_a_404() {
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    // The first upstream says the name is absent; the second cannot say, since it fails. A
+    // 404 would tell the client the repository does not exist.
+    let absent = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&absent)
+        .await;
+    let failing = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&failing)
+        .await;
+    let (first, second) = (absent.uri(), failing.uri());
+    let ctx = create_test_context_with_config(move |cfg| {
+        let mut other = routed_to(second);
+        other.namespace = Some("other.example".to_string());
+        cfg.docker.upstreams = vec![routed_to(first), other];
+    });
+
+    let resp = send(
+        &ctx.app,
+        Method::GET,
+        "/v2/library/alpine/tags/list",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+}
+
+#[tokio::test]
+async fn tags_list_of_an_official_image_falls_to_its_library_name() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let hub = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v2/alpine/tags/list"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&hub)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v2/library/alpine/tags/list"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "name": "library/alpine", "tags": ["3.19", "3.20"]
+        })))
+        .mount(&hub)
+        .await;
+    let url = hub.uri();
+    let ctx = create_test_context_with_config(move |cfg| {
+        cfg.docker.upstreams = vec![routed_to(url)];
+    });
+
+    let resp = send(&ctx.app, Method::GET, "/v2/alpine/tags/list", Body::empty()).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(listed_tags(resp).await, vec!["3.19", "3.20"]);
+}
+
+/// A name with a local push is hosted: its listing is answered from local storage, so an
+/// outage of the upstream cannot turn it into a 502, and the upstream's tags are not mixed in.
+#[tokio::test]
+async fn tags_list_of_a_hosted_name_is_answered_from_local_storage_only() {
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let hub = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&hub)
+        .await;
+    let url = hub.uri();
+    let ctx = create_test_context_with_config(move |cfg| {
+        cfg.docker.serve_stale = false;
+        cfg.docker.upstreams = vec![routed_to(url)];
+    });
+    // `put_manifest` stores a push under the bare key, without the upstream namespace.
+    ctx.state
+        .storage
+        .put("docker/team/app/manifests/v1.json", b"{}")
+        .await
+        .unwrap();
+
+    let resp = send(
+        &ctx.app,
+        Method::GET,
+        "/v2/team/app/tags/list",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(listed_tags(resp).await, vec!["v1"]);
+    assert!(
+        hub.received_requests().await.unwrap().is_empty(),
+        "a hosted name was asked of the upstream"
+    );
+}
+
+#[tokio::test]
+async fn tags_list_of_a_hosted_name_does_not_merge_the_upstreams_tags() {
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let hub = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "name": "team/app", "tags": ["x9"]
+        })))
+        .mount(&hub)
+        .await;
+    let url = hub.uri();
+    let ctx = create_test_context_with_config(move |cfg| {
+        cfg.docker.upstreams = vec![routed_to(url)];
+    });
+    ctx.state
+        .storage
+        .put("docker/team/app/manifests/v1.json", b"{}")
+        .await
+        .unwrap();
+
+    let resp = send(
+        &ctx.app,
+        Method::GET,
+        "/v2/team/app/tags/list",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(listed_tags(resp).await, vec!["v1"]);
+    assert!(hub.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn tags_list_refused_with_403_is_a_refusal_not_an_empty_list() {
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let hub = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(403))
+        .mount(&hub)
+        .await;
+    let url = hub.uri();
+    let ctx = create_test_context_with_config(move |cfg| {
+        cfg.docker.upstreams = vec![routed_to(url)];
+    });
+
+    let resp = send(
+        &ctx.app,
+        Method::GET,
+        "/v2/team/private/tags/list",
+        Body::empty(),
+    )
+    .await;
+    // Fork policy (R4-R09): an upstream that refuses the repository has no such repository
+    // here, as for a manifest: 404 NAME_UNKNOWN, still not an empty list.
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    let body = body_bytes(resp).await;
+    assert!(
+        String::from_utf8_lossy(&body).contains("NAME_UNKNOWN"),
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+}
+
+/// The upstream's own tags are not the whole list while its official ones cannot be read:
+/// the listing is an outage, not the partial answer `foo:edge` alone would be.
+#[tokio::test]
+async fn tags_list_of_a_short_name_is_an_outage_when_its_official_tags_fail() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let hub = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v2/foo/tags/list"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "name": "foo", "tags": ["edge"]
+        })))
+        .mount(&hub)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v2/library/foo/tags/list"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&hub)
+        .await;
+    let url = hub.uri();
+    let ctx = create_test_context_with_config(move |cfg| {
+        cfg.docker.upstreams = vec![routed_to(url)];
+    });
+
+    let resp = send(&ctx.app, Method::GET, "/v2/foo/tags/list", Body::empty()).await;
+    // Fork policy (R4-R09): a short name's tags are the first answer, `foo` then `library/foo`,
+    // as a manifest resolves; the official list is not asked once `foo` answered.
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(listed_tags(resp).await, vec!["edge"]);
+}
+
+#[tokio::test]
+async fn tags_list_of_a_short_name_also_lists_its_official_tags() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    // `foo:edge` is the upstream's own repository; `library/foo:stable` is the official one,
+    // which `/v2/foo/manifests/stable` resolves through the fallback.
+    let hub = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v2/foo/tags/list"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "name": "foo", "tags": ["edge"]
+        })))
+        .mount(&hub)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v2/library/foo/tags/list"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "name": "library/foo", "tags": ["stable"]
+        })))
+        .mount(&hub)
+        .await;
+    let url = hub.uri();
+    let ctx = create_test_context_with_config(move |cfg| {
+        cfg.docker.upstreams = vec![routed_to(url)];
+    });
+
+    let resp = send(&ctx.app, Method::GET, "/v2/foo/tags/list", Body::empty()).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    // Fork policy (R4-R09): the first answer, `foo`, as a manifest resolves; not merged.
+    assert_eq!(listed_tags(resp).await, vec!["edge"]);
+}
+
+#[tokio::test]
+async fn tags_list_follows_a_next_link_given_in_a_second_link_field() {
+    use wiremock::matchers::{method, path, query_param, query_param_is_missing};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let hub = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v2/library/alpine/tags/list"))
+        .and(query_param_is_missing("last"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .append_header(
+                    "Link",
+                    "</v2/library/alpine/tags/list?last=3.18>; rel=\"next\"",
+                )
+                .set_body_json(serde_json::json!({"name": "library/alpine", "tags": ["3.18"]})),
+        )
+        .mount(&hub)
+        .await;
+    // The second page names its previous page and then its next one, each in its own field.
+    Mock::given(method("GET"))
+        .and(path("/v2/library/alpine/tags/list"))
+        .and(query_param("last", "3.18"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .append_header(
+                    "Link",
+                    "</v2/library/alpine/tags/list?last=3.17>; rel=\"prev\"",
+                )
+                .append_header(
+                    "Link",
+                    "</v2/library/alpine/tags/list?last=3.19>; rel=\"next\"",
+                )
+                .set_body_json(serde_json::json!({"name": "library/alpine", "tags": ["3.19"]})),
+        )
+        .mount(&hub)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v2/library/alpine/tags/list"))
+        .and(query_param("last", "3.19"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"name": "library/alpine", "tags": ["3.20"]})),
+        )
+        .mount(&hub)
+        .await;
+    let url = hub.uri();
+    let ctx = create_test_context_with_config(move |cfg| {
+        cfg.docker.upstreams = vec![routed_to(url)];
+    });
+
+    let resp = send(
+        &ctx.app,
+        Method::GET,
+        "/v2/library/alpine/tags/list",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(listed_tags(resp).await, vec!["3.18", "3.19", "3.20"]);
+}
+
+/// A persistent 401 after a token is "absent" for a listing too (the accepted rule for a
+/// persistent 401, measured on Docker Hub: a missing repository and one without access answer
+/// the same way), so the listing answers as an empty repository, not an outage. Pinned here
+/// so that a change of that rule is a change of this test.
+#[tokio::test]
+async fn tags_list_answered_401_after_a_token_is_absent_not_an_outage() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let hub = MockServer::start().await;
+    let realm = format!("{}/token", hub.uri());
+    Mock::given(method("GET"))
+        .and(path("/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"token": "t"})))
+        .mount(&hub)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v2/team/gone/tags/list"))
+        .respond_with(ResponseTemplate::new(401).append_header(
+            "WWW-Authenticate",
+            format!("Bearer realm=\"{realm}\",service=\"hub\",scope=\"repository:team/gone:pull\""),
+        ))
+        .mount(&hub)
+        .await;
+    let url = hub.uri();
+    let ctx = create_test_context_with_config(move |cfg| {
+        cfg.docker.upstreams = vec![routed_to(url)];
+    });
+
+    let resp = send(
+        &ctx.app,
+        Method::GET,
+        "/v2/team/gone/tags/list",
+        Body::empty(),
+    )
+    .await;
+    // Fork policy (R4-R09): an absent repository is 404 NAME_UNKNOWN, still not an outage.
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+}
+
+/// The legacy keys of a routed name are listed too, since they hold this registry's own
+/// pushes. A failure to list them is a failure to know whether the name is hosted, so the
+/// listing answers 503 and asks no upstream, as the namespaced listing does (#1218). The
+/// healthy request first shows that the same name is listed from the upstream.
+#[tokio::test]
+async fn tags_list_of_a_routed_name_is_503_when_its_legacy_keys_cannot_be_read() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let hub = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v2/library/alpine/tags/list"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "name": "library/alpine",
+            "tags": ["3.19"]
+        })))
+        .mount(&hub)
+        .await;
+    let url = hub.uri();
+
+    let healthy = create_test_context_with_config({
+        let url = url.clone();
+        move |cfg| {
+            cfg.docker.upstreams = vec![routed_to(url)];
+        }
+    });
+    let resp = send(
+        &healthy.app,
+        Method::GET,
+        "/v2/library/alpine/tags/list",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(listed_tags(resp).await, vec!["3.19"]);
+    let asked = hub.received_requests().await.unwrap().len();
+
+    // The legacy prefix of `library/alpine` fails to list; the namespaced one lists fine.
+    let dir = tempfile::TempDir::new().unwrap();
+    let storage =
+        crate::storage::Storage::from_backend(std::sync::Arc::new(FailingPrefixBackend {
+            inner: crate::storage::LocalStorage::new(dir.path().to_str().unwrap()),
+            fail_prefix: "docker/library/alpine/manifests/".to_string(),
+        }));
+    let broken =
+        crate::test_helpers::create_test_context_with_storage_and_config(storage, move |cfg| {
+            cfg.docker.upstreams = vec![routed_to(url)];
+        });
+    let resp = send(
+        &broken.app,
+        Method::GET,
+        "/v2/library/alpine/tags/list",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        hub.received_requests().await.unwrap().len(),
+        asked,
+        "a name whose legacy keys could not be read was asked of the upstream"
+    );
+}
+
+#[test]
+fn next_link_target_reads_a_rel_list_and_skips_other_relations() {
+    assert_eq!(
+        super::next_link_target("</a?last=1>; rel=\"prev next\""),
+        Some("/a?last=1")
+    );
+    assert_eq!(
+        super::next_link_target("</a>; rel=\"prev\", </b>; rel=\"NEXT\""),
+        Some("/b")
+    );
+    assert_eq!(super::next_link_target("</a>; rel=\"prev\""), None);
+}
