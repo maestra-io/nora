@@ -823,7 +823,17 @@ async fn test_867_304_body_miss_clears_validators() {
     // Call refetch_metadata directly — simulates the race where the handler
     // entered the cache-hit path (body was present at get_verified), TTL
     // expired, but GC deleted the body before refetch_metadata re-reads it.
-    let result = refetch_metadata(&ctx.state, "ghost-pkg", "ghost-pkg", key, key, true, true).await;
+    let result = refetch_metadata(
+        &ctx.state,
+        "ghost-pkg",
+        "ghost-pkg",
+        key,
+        (key, None),
+        true,
+        true,
+        None,
+    )
+    .await;
     assert!(result.is_err(), "must fail when body is missing on 304");
 
     // The critical assertion: .meta must be gone after the 304 body-miss.

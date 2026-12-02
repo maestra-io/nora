@@ -46,11 +46,14 @@ uuid = { version = "1", features = ["v4"] }
 bcrypt = "0.19"
 base64 = "0.22"
 prometheus = "0.14"
-utoipa = { version = "5", features = ["axum_extras", "chrono"] }
+utoipa = { version = "5", features = ["axum_extras"] }
 clap = { version = "4", features = ["derive"] }
 tar = "0.4"
 flate2 = "1.1"
 indicatif = "0.18"
+# Calendar math for NORA's dates (src/datetime.rs); years up to ±262143, as before #1282.
+time = { version = "0.3", default-features = false, features = ["std", "large-dates"] }
+# The fork's own date code until it moves to src/datetime.rs (follow-up of the 1.4.7 merge).
 chrono = { version = "0.4", features = ["serde"] }
 thiserror = "2"
 # axum only: the default features add tonic (gRPC), which nora does not serve.

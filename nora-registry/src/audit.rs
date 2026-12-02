@@ -19,7 +19,7 @@
 //! Uses a bounded mpsc channel with a single writer task (#543) to avoid
 //! per-entry `spawn_blocking` + Mutex contention under load.
 
-use chrono::{DateTime, Utc};
+use crate::datetime::UtcTime;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
@@ -87,7 +87,7 @@ impl std::str::FromStr for AuditMode {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AuditEntry {
-    pub ts: DateTime<Utc>,
+    pub ts: UtcTime,
     pub action: String,
     pub actor: String,
     pub artifact: String,
@@ -130,7 +130,7 @@ impl AuditEntry {
 
     pub fn new(action: &str, actor: &str, artifact: &str, registry: &str, detail: &str) -> Self {
         Self {
-            ts: Utc::now(),
+            ts: UtcTime::now(),
             action: action.to_string(),
             actor: actor.to_string(),
             artifact: artifact.to_string(),
@@ -672,9 +672,9 @@ mod tests {
     #[tokio::test]
     async fn test_audit_log_rotates_by_size_and_keeps_n() {
         let tmp = TempDir::new().unwrap();
-        // One timestamp for every entry: chrono writes 0, 3, 6 or 9 fractional digits, so
+        // One timestamp for every entry: the JSON form has 0, 3, 6 or 9 fractional digits, so
         // entries stamped `now` differ in length and "two per file" would hold only by luck.
-        let ts = Utc::now();
+        let ts = UtcTime::now();
         let entry = |artifact: &str| AuditEntry {
             ts,
             ..AuditEntry::new("push", "u", artifact, "raw", "")

@@ -1172,9 +1172,10 @@ async fn fetch_upstream_tarball(
             ask.package(),
             ask.package(),
             &doc_key,
-            &doc_key,
+            (doc_key.as_str(), None),
             true,
             false,
+            None,
         )
     };
     let step = |refetched| {
@@ -1467,7 +1468,12 @@ fn packument_versions(body: &[u8]) -> Option<Vec<String>> {
 /// ledger existed starts the versions it lists at its file time, when NORA last wrote it —
 /// never earlier than NORA saw them. Awaited before the packument is served, so a client
 /// cannot ask for a version the ledger does not hold yet.
-async fn record_first_seen(state: &AppState, key: &str, body: &[u8], seed_from: Option<&str>) {
+async fn record_first_seen(
+    state: &AppState,
+    key: &str,
+    body: &[u8],
+    seed_from: Option<(&str, Option<&[u8]>)>,
+) {
     if !first_seen_tracked(state) {
         return;
     }
@@ -1491,7 +1497,21 @@ async fn record_first_seen(state: &AppState, key: &str, body: &[u8], seed_from: 
         // No ledger yet: a cached packument (this key's, or what an older release cached)
         // starts its versions at its own write time.
         Err(crate::storage::StorageError::NotFound) => match seed_from {
-            Some(seed) => (cached_first_seen(&state.storage, seed).await, false),
+            Some((seed_key, seed_body)) => {
+                // Read here, and only here, when the caller did not hold the copy (#1064).
+                let read;
+                let body: &[u8] = match seed_body {
+                    Some(body) => body,
+                    None => {
+                        read = state.storage.get(seed_key).await.unwrap_or_default();
+                        &read
+                    }
+                };
+                (
+                    cached_first_seen(&state.storage, seed_key, body).await,
+                    false,
+                )
+            }
             None => (FirstSeen::new(), false),
         },
         // The bytes do not match their pin: the ledger is known bad, not merely unread.
@@ -1507,7 +1527,7 @@ async fn record_first_seen(state: &AppState, key: &str, body: &[u8], seed_from: 
             return;
         }
     };
-    let now = chrono::Utc::now().timestamp();
+    let now = crate::datetime::now_unix();
     let known = ledger.len();
     for version in versions {
         ledger.entry(version).or_insert(now);
@@ -1527,17 +1547,14 @@ async fn record_first_seen(state: &AppState, key: &str, body: &[u8], seed_from: 
     }
 }
 
-/// First-seen times of a packument cached before the ledger: every version it lists at its
-/// file time. The body is read before the time, so a write landing in between can only make
-/// the time later.
-async fn cached_first_seen(storage: &crate::Storage, key: &str) -> FirstSeen {
-    let Ok(body) = storage.get(key).await else {
-        return FirstSeen::new();
-    };
+/// First-seen times of a packument cached before the ledger: every version `body` lists, which
+/// the caller has already read, at its file time. The body was read before the time, so a write
+/// landing in between can only make the time later (#1064: no second read of the object).
+async fn cached_first_seen(storage: &crate::Storage, key: &str, body: &[u8]) -> FirstSeen {
     let Some(written) = storage.stat(key).await.map(|m| m.modified as i64) else {
         return FirstSeen::new();
     };
-    packument_versions(&body)
+    packument_versions(body)
         .unwrap_or_default()
         .into_iter()
         .map(|version| (version, written))
@@ -2687,6 +2704,9 @@ async fn upstream_metadata(
 
     let legacy_key = legacy_cache_key(path);
     let variant = render_variant(state, headers, path, document, hide.is_some());
+    // Read before the body, only when the body is: a 304 is asked with these, and the body held
+    // is confirmed only while they still describe the stored copy (#1064).
+    let mut read_with = None;
     let mut cached = None;
     for key in [cache_key, legacy_key.as_str()] {
         // #1055: in a scope owned by a private upstream, only what that owner delivered
@@ -2705,6 +2725,13 @@ async fn upstream_metadata(
         if let Some(kept) = kept {
             cached = Some((Ok(kept), key.to_string()));
             break;
+        }
+        if key == cache_key && state.config.npm.revalidate {
+            read_with = Some(
+                read_validators(&state.storage, key)
+                    .await
+                    .unwrap_or_default(),
+            );
         }
         // Single-flight: a CI fleet asking for one big packument at once reads it from
         // storage once, not once per client — 46 concurrent reads of a 39 MB `vite`
@@ -2754,12 +2781,19 @@ async fn upstream_metadata(
     if let Some((copy, from_key)) = cached {
         // A copy holding a link past NORA (cached by a release that kept one) is served placed
         // again, and refetched in full whatever its age: a 304 would keep it as it is.
+        // The body read here: a 304 serves it, rather than reading the same object again (#1064).
+        let mut seed_body = None;
         let rendered = match copy {
             Ok(kept) => kept,
             Err((data, pin)) => {
+                seed_body = Some(data.clone());
                 shared_render(state, headers, path, document, hide, &variant, data, pin).await
             }
         };
+        let held = seed_body
+            .clone()
+            .filter(|_| from_key == cache_key)
+            .zip(read_with);
         let past_nora = rendered.past_nora;
         let ttl = state.config.npm.metadata_ttl;
         let fresh = !past_nora
@@ -2778,7 +2812,14 @@ async fn upstream_metadata(
         // Single-flight: a CI fleet stampeding one expired packument revalidates it once (#595).
         let refetch = || async {
             refetch_metadata(
-                state, path, name, cache_key, &from_key, packument, !past_nora,
+                state,
+                path,
+                name,
+                cache_key,
+                (from_key.as_str(), seed_body.clone()),
+                packument,
+                !past_nora,
+                held.clone(),
             )
             .await
             .ok()
@@ -2957,6 +2998,12 @@ fn rebase_tarball(version: &mut serde_json::Value, prefix: &str) -> bool {
     true
 }
 
+/// Whether two validator sets name the same copy: the ETag and Last-Modified. `validated_at`
+/// records when the copy was last confirmed, which a 304 moves without changing the copy (#1064).
+fn same_copy(a: &Validators, b: &Validators) -> bool {
+    a.etag == b.etag && a.last_modified == b.last_modified
+}
+
 /// Refetch metadata from upstream, rewrite URLs, update cache. An error says why there is no
 /// document: `NotFound` for one the upstream does not have or NORA does not serve, the
 /// upstream's failure otherwise (a caller with a cached copy serves it stale). The document is
@@ -2965,16 +3012,21 @@ fn rebase_tarball(version: &mut serde_json::Value, prefix: &str) -> bool {
 /// `key` is the cache written; `seed_key` holds the copy being revalidated (`key`, or what an
 /// older release cached), from which a missing first-seen ledger starts. `ledger` says whether
 /// the document is a packument, whose versions the ledger records. `conditional` says whether the
-/// cached copy may be kept on a 304: not one holding a link past NORA.
+/// cached copy may be kept on a 304: not one holding a link past NORA. `seed` carries the body
+/// of `seed_key` when the caller has read it already, and `held` that body of `key` with the
+/// validators read before it: a 304 serves it and does not read the object again (#1064).
+#[allow(clippy::too_many_arguments)]
 async fn refetch_metadata(
     state: &AppState,
     path: &str,
     name: &str,
     key: &str,
-    seed_key: &str,
+    seed: (&str, Option<Bytes>),
     ledger: bool,
     conditional: bool,
+    held: Option<(Bytes, Validators)>,
 ) -> Result<Bytes, ProxyError> {
+    let (seed_key, seed_body) = seed;
     let upstream = state.config.npm.route(path).ok_or(ProxyError::NotFound)?;
     let proxy_url = upstream.url;
     let url = format!("{}/{}", proxy_url.trim_end_matches('/'), path);
@@ -2982,10 +3034,15 @@ async fn refetch_metadata(
     // Revalidate with a conditional request when enabled and we have stored
     // validators. Empty validators ⇒ no conditional headers ⇒ always a 200,
     // which is also how the first fetch captures validators for next time (#596).
+    // The validators the held body was read with are the ones asked with: a write since then
+    // must not be confirmed by an answer about the older copy (#1064).
     let validators = if state.config.npm.revalidate && conditional {
-        read_validators(&state.storage, key)
-            .await
-            .unwrap_or_default()
+        match &held {
+            Some((_, read_with)) => read_with.clone(),
+            None => read_validators(&state.storage, key)
+                .await
+                .unwrap_or_default(),
+        }
     } else {
         Validators::default()
     };
@@ -3006,7 +3063,60 @@ async fn refetch_metadata(
         // record the revalidation so we don't revalidate again until the next TTL
         // window. No body was downloaded, and none is re-uploaded (C56).
         Ok(Revalidation::NotModified) => {
-            match state.storage.get(seed_key).await {
+            // The validators now stored. Unchanged: the 304 is about the copy held, and that
+            // body is served and confirmed. Changed since the request: a write landed meanwhile,
+            // so the 304 says nothing about it; its copy is served as stored, unconfirmed by this
+            // request (#1064).
+            let current = read_validators(&state.storage, key)
+                .await
+                .unwrap_or_default();
+            let unchanged = same_copy(&current, &validators);
+            let held_served = unchanged && held.is_some();
+            let mut cached = match held {
+                Some((body, _)) if unchanged => Ok(body),
+                _ => state.storage.get(seed_key).await,
+            };
+            // Confirmed only while the record of the stored bytes names the body served: a writer
+            // that replaced the body before its validators leaves a record for other bytes, and a
+            // 304 does not confirm that body (#1064). No record (a copy from before provenance)
+            // contradicts nothing.
+            let origin = origin_of(proxy_url);
+            let confirm = unchanged
+                && match &cached {
+                    Ok(body) => match state.storage.get(&origin_key(seed_key)).await {
+                        Ok(record) => {
+                            record.as_ref() == provenance_record(&origin, body).as_bytes()
+                        }
+                        Err(crate::storage::StorageError::NotFound) => true,
+                        Err(_) => false,
+                    },
+                    Err(_) => false,
+                };
+            // A held body the store no longer has is not confirmed: the read that finds nothing
+            // is what clears its validators (#867), so the store is asked whether it is there.
+            if held_served && confirm && state.storage.stat(seed_key).await.is_none() {
+                cached = Err(crate::storage::StorageError::NotFound);
+            }
+            if unchanged && !confirm && cached.is_ok() {
+                // The record names other bytes than this body (a lost provenance write, or a
+                // writer between its body and its record): the sidecar is emptied to `{}`, which
+                // names no copy, so the next request is unconditional and writes the copy whole.
+                // Only while it still names the copy this 304 was asked with (#1064).
+                let storage = state.storage.clone();
+                let key_clone = key.to_string();
+                let asked_with = validators.clone();
+                state.cache_writes.spawn("npm", async move {
+                    let now = read_validators(&storage, &key_clone)
+                        .await
+                        .unwrap_or_default();
+                    if same_copy(&now, &asked_with) {
+                        // `write_validators` skips an empty set, so it is written as is.
+                        let _ = storage.put(&validators_key(&key_clone), b"{}").await;
+                    }
+                });
+                cached = state.storage.get(seed_key).await;
+            }
+            match cached {
                 Ok(cached) => {
                     crate::metrics::PROXY_UPSTREAM_304_TOTAL
                         .with_label_values(&["npm"])
@@ -3017,7 +3127,13 @@ async fn refetch_metadata(
                     // The release ages are not in the cache's file time: before anything
                     // is written, the ledger takes over a cache from before it existed.
                     if ledger {
-                        record_first_seen(state, key, &cached, Some(seed_key)).await;
+                        record_first_seen(
+                            state,
+                            key,
+                            &cached,
+                            Some((seed_key, seed_body.as_deref())),
+                        )
+                        .await;
                     }
                     // A body cached by an older rewriter (or an older release, at its old
                     // key) keeps its upstream tarball links through every 304: bring it to
@@ -3033,11 +3149,22 @@ async fn refetch_metadata(
                     if memchr::memmem::find(&cached, PUBLIC_BASE.as_bytes()).is_none() {
                         let _ = state.storage.delete(&validators_key(key)).await;
                     }
-                    let storage = state.storage.clone();
-                    let key_clone = key.to_string();
-                    state.cache_writes.spawn("npm", async move {
-                        crate::registry::mark_revalidated(&storage, "npm", &key_clone).await;
-                    });
+                    if confirm {
+                        // Only the sidecar is written, and only while it still holds what the
+                        // 304 was asked with (#1064).
+                        let storage = state.storage.clone();
+                        let key_clone = key.to_string();
+                        let asked_with = validators.clone();
+                        state.cache_writes.spawn("npm", async move {
+                            let now = read_validators(&storage, &key_clone)
+                                .await
+                                .unwrap_or_default();
+                            if same_copy(&now, &asked_with) {
+                                crate::registry::mark_revalidated(&storage, "npm", &key_clone)
+                                    .await;
+                            }
+                        });
+                    }
                     Ok(cached)
                 }
                 Err(_) => {
@@ -3064,7 +3191,13 @@ async fn refetch_metadata(
                 .ok_or(ProxyError::NotFound)?;
             // Before the cached copy is replaced: it may be the one a ledger starts from.
             if ledger {
-                record_first_seen(state, key, &rewritten, Some(seed_key)).await;
+                record_first_seen(
+                    state,
+                    key,
+                    &rewritten,
+                    Some((seed_key, seed_body.as_deref())),
+                )
+                .await;
             }
             // Awaited: the tarball requests that follow date their version from the
             // cached document (R2-16). Body first; the validator sidecar must never
@@ -3082,7 +3215,14 @@ async fn refetch_metadata(
             )
             .await
             {
-                Ok(()) => write_validators(&state.storage, key, &validators).await,
+                // With no validators from the upstream there is no sidecar to keep: an old one
+                // would revalidate the new body with another copy's validators (#1064).
+                Ok(()) if validators.is_some() => {
+                    write_validators(&state.storage, key, &validators).await
+                }
+                Ok(()) => {
+                    let _ = state.storage.delete(&validators_key(key)).await;
+                }
                 Err(e) => {
                     tracing::warn!(key = %key, error = ?e, "npm proxy: failed to cache metadata")
                 }
@@ -6631,3 +6771,7 @@ mod install_v1_version_manifest;
 
 #[cfg(test)]
 mod url_fold;
+
+/// The peak memory and storage round-trips of a cached packument (#1305).
+#[cfg(test)]
+mod memory_tests;
