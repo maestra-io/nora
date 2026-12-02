@@ -215,6 +215,7 @@ async fn date(state: &crate::AppState, reference: &str) -> Option<i64> {
     super::extract_docker_publish_date(
         &state.storage,
         "race-img",
+        "race-img",
         reference,
         false,
         Some("docker.io"),

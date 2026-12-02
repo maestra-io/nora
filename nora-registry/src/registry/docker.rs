@@ -81,6 +81,29 @@ pub(crate) fn tag_from_manifest_file(file_name: &str) -> Option<&str> {
     (is_tag && !is_sidecar).then_some(tag)
 }
 
+/// A blob's key for a canonical name and the bare key of its repository (`local`): the
+/// namespaced copy when the name has an upstream namespace, else the bare key itself.
+fn blob_keys(namespace: Option<&str>, name: &str, local: &str, digest: &str) -> (String, String) {
+    let bare = blob_key(None, local, digest);
+    let key = namespace.map_or_else(|| bare.clone(), |ns| blob_key(Some(ns), name, digest));
+    (key, bare)
+}
+
+/// [`blob_keys`] for a manifest.
+fn manifest_keys(
+    namespace: Option<&str>,
+    name: &str,
+    local: &str,
+    reference: &str,
+) -> (String, String) {
+    let bare = manifest_key(None, local, reference);
+    let key = namespace.map_or_else(
+        || bare.clone(),
+        |ns| manifest_key(Some(ns), name, reference),
+    );
+    (key, bare)
+}
+
 /// Build a namespaced storage key prefix for listing manifests.
 fn manifest_prefix(namespace: Option<&str>, name: &str) -> String {
     match namespace {
@@ -95,8 +118,15 @@ fn manifest_prefix(namespace: Option<&str>, name: &str) -> String {
 /// detection into a single entry point, eliminating the asymmetry between
 /// write-path (former `resolve_upstream`) and read-path (`strip_docker_namespace`).
 pub(crate) struct Canonical {
-    /// Cleaned image name (prefix/hostname stripped).
+    /// Cleaned image name (prefix/hostname stripped): what an upstream is asked for, and the
+    /// name of its cached copy under `namespace`.
     pub name: String,
+    /// The repository a push to this name is stored and answered under (no namespace): the name
+    /// as written, so a registry host or an upstream prefix in front of it is part of it. A name
+    /// behind one is kept under [`QUALIFIED_ROOT`], where neither an image name nor an upstream's
+    /// namespace can be; Docker Hub's hosts are a bare name's synonyms and are dropped.
+    /// Maestra fork: a name a prefix or a served host routes keeps the bare name here (A011).
+    pub local: String,
     /// Namespace for storage key construction (e.g. `"docker.io"`).
     pub namespace: Option<String>,
     /// Which upstreams are asked for the name.
@@ -114,6 +144,26 @@ enum Route {
     Chain,
     /// None: the name is behind this registry host, which no upstream serves (#1195).
     UnknownHost(String),
+}
+
+/// The first segment that holds pushes made under a registry host or an upstream prefix
+/// (`docker/_/quay.io/org/img/…`). Every segment of an image name starts with a letter or a
+/// digit ([`validate_docker_name`], which the dispatcher applies to the name as requested), and
+/// no upstream may take `_` as its namespace or prefix, so these keys meet neither a bare
+/// name's nor a cached copy's.
+pub(crate) const QUALIFIED_ROOT: &str = crate::config::QUALIFIED_PUSH_ROOT;
+
+/// The repository a qualified name (`quay.io/org/img`, `hub/acme/tool`) is pushed to.
+fn qualified_local(raw_name: &str) -> String {
+    format!("{QUALIFIED_ROOT}/{raw_name}")
+}
+
+/// The name a client addresses a stored repository by: `local` without [`QUALIFIED_ROOT`].
+pub(crate) fn repository_of_local(local: &str) -> &str {
+    local
+        .strip_prefix(QUALIFIED_ROOT)
+        .and_then(|rest| rest.strip_prefix('/'))
+        .unwrap_or(local)
 }
 
 impl Canonical {
@@ -218,8 +268,12 @@ pub(crate) fn canonicalize(
                         routing = "prefix",
                         "Docker path-based upstream routing"
                     );
+                    // Maestra fork: a routed name takes no push unless
+                    // `curation.internal_namespaces` lists it, and then it is the bare name's
+                    // repository ([`write_gate`], [`push_answers`], A011).
                     return Canonical {
                         name: rest.to_string(),
+                        local: rest.to_string(),
                         namespace: Some(upstream.resolved_namespace()),
                         route: Route::Upstream(idx),
                         denied: false,
@@ -238,6 +292,7 @@ pub(crate) fn canonicalize(
             );
             return Canonical {
                 name: raw_name.to_string(),
+                local: raw_name.to_string(),
                 namespace: Some(upstreams[idx].resolved_namespace()),
                 route: Route::Upstream(idx),
                 denied: false,
@@ -246,9 +301,17 @@ pub(crate) fn canonicalize(
 
         // Step 3: Hostname detection (dot in first segment = FQDN)
         if first_segment.contains('.') && !rest.is_empty() {
+            // Docker Hub is where a bare name lives: `docker.io/x/y` is `x/y`, pushed or pulled.
+            let local = if crate::config::is_docker_hub_host(first_segment) {
+                rest.to_string()
+            } else {
+                qualified_local(raw_name)
+            };
             if let Some(idx) = upstreams.iter().position(|u| u.serves_host(first_segment)) {
+                // Maestra fork: routed, so the bare name's repository, as under a prefix.
                 return Canonical {
                     name: rest.to_string(),
+                    local: rest.to_string(),
                     namespace: Some(upstreams[idx].resolved_namespace()),
                     route: Route::Upstream(idx),
                     denied: false,
@@ -258,6 +321,7 @@ pub(crate) fn canonicalize(
             if crate::config::is_docker_hub_host(first_segment) {
                 return Canonical {
                     name: rest.to_string(),
+                    local,
                     namespace: fallback_ns(),
                     route: Route::Chain,
                     denied: deny_mode,
@@ -267,6 +331,7 @@ pub(crate) fn canonicalize(
             // `None` keeps the cached copies of the upstreams out; local pushes stay readable.
             return Canonical {
                 name: rest.to_string(),
+                local,
                 namespace: None,
                 route: Route::UnknownHost(first_segment.to_string()),
                 denied: deny_mode,
@@ -278,6 +343,7 @@ pub(crate) fn canonicalize(
     let ns = fallback_ns();
     Canonical {
         name: raw_name.to_string(),
+        local: raw_name.to_string(),
         namespace: ns,
         route: Route::Chain,
         denied: deny_mode,
@@ -1812,7 +1878,11 @@ async fn catalog(
     // Canonicalize so images proxied through different upstreams are deduplicated.
     let mut repos: Vec<String> = index
         .iter()
-        .map(|r| canonicalize(&r.name, &state.config.docker).name)
+        // A push under a registry host is listed as it was pushed (its `local` is under
+        // `QUALIFIED_ROOT`), an upstream's copy under the name without its namespace.
+        .map(|r| {
+            repository_of_local(&canonicalize(&r.name, &state.config.docker).local).to_string()
+        })
         .collect();
     repos.sort();
     repos.dedup();
@@ -1881,6 +1951,7 @@ async fn check_blob(
         return r;
     }
     let name = c.name;
+    let local = c.local;
     if let Err(e) = validate_docker_name(&name) {
         return (StatusCode::BAD_REQUEST, e.to_string()).into_response();
     }
@@ -1893,8 +1964,7 @@ async fn check_blob(
         return response;
     }
 
-    let key = blob_key(c.namespace.as_deref(), &name, &digest);
-    let legacy_key = blob_key(None, &name, &digest);
+    let (key, legacy_key) = blob_keys(c.namespace.as_deref(), &name, &local, &digest);
     // Use stat() instead of get() to avoid loading multi-GB blobs into memory
     // just to return Content-Length on a HEAD request (#526).
     // Through `confirm_blob`: GC must not sweep a layer this answer lets the client skip.
@@ -2083,6 +2153,7 @@ async fn download_blob(
     let upstreams_to_try = c.upstreams_to_try(&state.config.docker.upstreams);
     let ns = c.namespace;
     let name = c.name;
+    let local = c.local;
     if let Err(e) = validate_docker_name(&name) {
         return (StatusCode::BAD_REQUEST, e.to_string()).into_response();
     }
@@ -2098,8 +2169,7 @@ async fn download_blob(
         return response;
     }
 
-    let key = blob_key(ns.as_deref(), &name, &digest);
-    let legacy_key = blob_key(None, &name, &digest);
+    let (key, legacy_key) = blob_keys(ns.as_deref(), &name, &local, &digest);
 
     // Try local storage first — streaming read, never loads full blob into RAM (#580)
     if let Some(response) =
@@ -2264,6 +2334,7 @@ async fn mount_blob(
         return r;
     }
     let name = c.name;
+    let local = c.local;
     if let Err(e) = validate_docker_name(&name) {
         return (StatusCode::BAD_REQUEST, e.to_string()).into_response();
     }
@@ -2288,7 +2359,8 @@ async fn mount_blob(
     }
 
     // Must match the key upload finalization writes.
-    let dst_key = format!("docker/{}/blobs/{}", name, digest);
+    let dst_key = blob_key(None, &local, digest);
+    let repository = repository_of_local(&local);
     let held = crate::gc::confirm_blob(
         &state.config.gc,
         &state.storage,
@@ -2297,7 +2369,7 @@ async fn mount_blob(
     )
     .await;
     if held.is_some() {
-        return blob_created(&name, digest);
+        return blob_created(repository, digest);
     }
 
     // A digest still inside its proxy cooldown must not be laundered into a
@@ -2309,8 +2381,12 @@ async fn mount_blob(
         return start_upload(state, Path(raw_name.to_string())).await;
     }
 
-    let ns_key = blob_key(c_from.namespace.as_deref(), &c_from.name, digest);
-    let legacy_key = blob_key(None, &c_from.name, digest);
+    let (ns_key, legacy_key) = blob_keys(
+        c_from.namespace.as_deref(),
+        &c_from.name,
+        &c_from.local,
+        digest,
+    );
     let src_key = if state.storage.stat(&ns_key).await.is_some() {
         ns_key
     } else if ns_key != legacy_key && state.storage.stat(&legacy_key).await.is_some() {
@@ -2327,18 +2403,18 @@ async fn mount_blob(
     state.audit.log(AuditEntry::new(
         "mount",
         actor,
-        &format!("{}@{}", name, digest),
+        &format!("{}@{}", repository, digest),
         "docker",
         "blob",
     ));
     state.activity.push(ActivityEntry::new(
         ActionType::Push,
-        format!("{}@{}", name, &digest[..19.min(digest.len())]),
+        format!("{}@{}", repository, &digest[..19.min(digest.len())]),
         crate::registry_type::RegistryType::Docker,
         "LOCAL",
     ));
     state.repo_index.invalidate("docker");
-    blob_created(&name, digest)
+    blob_created(repository, digest)
 }
 
 async fn start_upload(State(state): State<AppState>, Path(name): Path<String>) -> Response {
@@ -2347,6 +2423,7 @@ async fn start_upload(State(state): State<AppState>, Path(name): Path<String>) -
         return r;
     }
     let name = c.name;
+    let local = c.local;
     if let Err(e) = validate_docker_name(&name) {
         return (StatusCode::BAD_REQUEST, e.to_string()).into_response();
     }
@@ -2382,7 +2459,7 @@ async fn start_upload(State(state): State<AppState>, Path(name): Path<String>) -
                 UploadSession {
                     temp_path,
                     size: 0,
-                    name: name.clone(),
+                    name: local.clone(),
                     created_at: std::time::Instant::now(),
                 },
             );
@@ -2394,7 +2471,7 @@ async fn start_upload(State(state): State<AppState>, Path(name): Path<String>) -
         return too_many_uploads();
     }
 
-    let location = format!("/v2/{}/blobs/uploads/{}", name, uuid);
+    let location = format!("/v2/{}/blobs/uploads/{}", repository_of_local(&local), uuid);
     (
         StatusCode::ACCEPTED,
         [
@@ -2493,6 +2570,7 @@ async fn patch_blob(
         return r;
     }
     let name = c.name;
+    let local = c.local;
     if let Err(e) = validate_docker_name(&name) {
         return (StatusCode::BAD_REQUEST, e.to_string()).into_response();
     }
@@ -2519,10 +2597,10 @@ async fn patch_blob(
         };
 
         // Verify session belongs to this repository
-        if session.name != name {
+        if session.name != local {
             tracing::warn!(
                 session_name = %session.name,
-                request_name = %name,
+                request_name = %local,
                 "SECURITY: upload session name mismatch — possible session fixation"
             );
             return (
@@ -2629,7 +2707,7 @@ async fn patch_blob(
 
     let total_size = new_size;
 
-    let location = format!("/v2/{}/blobs/uploads/{}", name, uuid);
+    let location = format!("/v2/{}/blobs/uploads/{}", repository_of_local(&local), uuid);
     // Range header indicates bytes 0 to (total_size - 1) have been received
     let range = if total_size > 0 {
         format!("0-{}", total_size - 1)
@@ -2663,6 +2741,7 @@ async fn cancel_upload(
         return r;
     }
     let name = c.name;
+    let local = c.local;
     if let Err(e) = validate_docker_name(&name) {
         return (StatusCode::BAD_REQUEST, e.to_string()).into_response();
     }
@@ -2673,11 +2752,11 @@ async fn cancel_upload(
     // `map` yields an owned bool so no borrow of `sessions` outlives the match.
     let temp_path = {
         let mut sessions = state.upload_sessions.write();
-        match sessions.get(&uuid).map(|s| s.name == name) {
+        match sessions.get(&uuid).map(|s| s.name == local) {
             None => None,
             Some(false) => {
                 tracing::warn!(
-                    request_name = %name,
+                    request_name = %local,
                     uuid = %uuid,
                     "SECURITY: upload cancel name mismatch — possible session fixation"
                 );
@@ -2719,6 +2798,7 @@ async fn upload_blob(
         return r;
     }
     let name = c.name;
+    let local = c.local;
     if let Err(e) = validate_docker_name(&name) {
         return (StatusCode::BAD_REQUEST, e.to_string()).into_response();
     }
@@ -2782,10 +2862,10 @@ async fn upload_blob(
     // client disconnect, digest mismatch, storage failure, cancellation) — #580.
     let (temp_path, mut guard) = if let Some(session) = session_opt {
         // Verify session belongs to this repository
-        if session.name != name {
+        if session.name != local {
             tracing::warn!(
                 session_name = %session.name,
-                request_name = %name,
+                request_name = %local,
                 "SECURITY: upload finalization name mismatch"
             );
             let _ = tokio::fs::remove_file(&session.temp_path).await;
@@ -2891,7 +2971,8 @@ async fn upload_blob(
 
     // Move temp file into storage — no RAM copy of the blob. The digest was just checked
     // against the bytes (`sha256:` and their hex), so it pins them (#1154).
-    let key = format!("docker/{}/blobs/{}", name, digest);
+    let key = blob_key(None, &local, digest);
+    let repository = repository_of_local(&local);
     match state
         .storage
         .put_from_path(&key, &temp_path, digest.strip_prefix("sha256:"))
@@ -2903,18 +2984,18 @@ async fn upload_blob(
             state.audit.log(AuditEntry::new(
                 "push",
                 actor,
-                &format!("{}@{}", name, digest),
+                &format!("{}@{}", repository, digest),
                 "docker",
                 "blob",
             ));
             state.activity.push(ActivityEntry::new(
                 ActionType::Push,
-                format!("{}@{}", name, &digest[..19.min(digest.len())]),
+                format!("{}@{}", repository, &digest[..19.min(digest.len())]),
                 crate::registry_type::RegistryType::Docker,
                 "LOCAL",
             ));
             state.repo_index.invalidate("docker");
-            blob_created(&name, digest)
+            blob_created(repository, digest)
         }
         Err(e) => {
             tracing::error!(error = %e, key = %key, name = %name, "Failed to store blob");
@@ -3194,8 +3275,10 @@ async fn try_fetch_and_cache(
                         let Some((copy, ns)) = admitted else {
                             return Some(quarantine_forbidden(&digest, &q_status, q_secs));
                         };
+                        // A name an upstream is asked for is its own `local` (only a name behind
+                        // an unserved host differs, and it is asked of no upstream).
                         let mut response =
-                            serve_cached_manifest(state, copy, name, reference, ns).await;
+                            serve_cached_manifest(state, copy, name, name, reference, ns).await;
                         let until = entry.first_seen + q_secs;
                         if let Ok(value) = axum::http::HeaderValue::from_str(&digest) {
                             response
@@ -3314,9 +3397,9 @@ fn is_digest_reference(reference: &str) -> bool {
 
 /// Whether resolving a reference consults its push record: a tag whose namespaced (proxied) key
 /// is not its bare (pushed) one. Only then is the tag's bare metadata needed to answer it.
-fn consults_push_record(ns: Option<&str>, name: &str, reference: &str) -> bool {
-    !is_digest_reference(reference)
-        && manifest_key(ns, name, reference) != manifest_key(None, name, reference)
+fn consults_push_record(ns: Option<&str>, name: &str, local: &str, reference: &str) -> bool {
+    let (key, bare) = manifest_keys(ns, name, local, reference);
+    !is_digest_reference(reference) && key != bare
 }
 
 /// The stored copy that answers a manifest reference, and whether it is hosted (pushed or bare)
@@ -3332,18 +3415,18 @@ async fn resolve_manifest(
     state: &AppState,
     ns: Option<&str>,
     name: &str,
+    local: &str,
     reference: &str,
     pushed: Option<crate::storage::Result<PushedTag>>,
     push_answers: bool,
 ) -> crate::storage::Result<Option<(Bytes, bool)>> {
     use crate::storage::StorageError;
-    let key = manifest_key(ns, name, reference);
-    let legacy_key = manifest_key(None, name, reference);
+    let (key, legacy_key) = manifest_keys(ns, name, local, reference);
     let mut bare_is_push = false;
-    if consults_push_record(ns, name, reference) {
+    if consults_push_record(ns, name, local, reference) {
         let pushed = match pushed {
             Some(pushed) => pushed,
-            None => pushed_tag(&state.storage, name, reference).await,
+            None => pushed_tag(&state.storage, local, reference).await,
         };
         if let PushedTag::Push { manifest, .. } = pushed? {
             if push_answers {
@@ -3400,20 +3483,20 @@ enum PushedTag {
     NotPushed { bare_meta: Option<Bytes> },
 }
 
-/// Reads whether a push answers a tag: its bare metadata and, with a push record
-/// ([`push_record`]) there, its bare manifest. Err on a storage error other than NotFound, so that a
-/// failed read never hands the tag to another copy.
+/// Reads whether a push answers a tag of the repository `local` ([`Canonical::local`]): its bare
+/// metadata and, with a push record ([`push_record`]) there, its bare manifest. Err on a storage
+/// error other than NotFound, so that a failed read never hands the tag to another copy.
 async fn pushed_tag(
     storage: &Storage,
-    name: &str,
+    local: &str,
     reference: &str,
 ) -> crate::storage::Result<PushedTag> {
     use crate::storage::StorageError;
-    let bare_meta = read_bare_meta(storage, name, reference).await?;
+    let bare_meta = read_bare_meta(storage, local, reference).await?;
     let Some(record) = bare_meta.as_deref().and_then(push_record) else {
         return Ok(PushedTag::NotPushed { bare_meta });
     };
-    match storage.get(&manifest_key(None, name, reference)).await {
+    match storage.get(&manifest_key(None, local, reference)).await {
         Ok(manifest) => Ok(PushedTag::Push { manifest, record }),
         Err(StorageError::NotFound) => Ok(PushedTag::NotPushed { bare_meta }),
         Err(e) => Err(e),
@@ -3468,6 +3551,7 @@ async fn get_manifest(
     let push_answers = push_answers(&state, &c);
     let ns = c.namespace;
     let name = c.name;
+    let local = c.local;
     if let Err(e) = validate_docker_name(&name) {
         return (StatusCode::BAD_REQUEST, e.to_string()).into_response();
     }
@@ -3478,8 +3562,8 @@ async fn get_manifest(
     // Whether a push answers the tag, read once: a tag that is the push's is dated by its record and
     // answered by its manifest; otherwise the date comes from the .meta.json sidecars (namespaced,
     // then the bare one already read) and the resolver goes on to the other copies.
-    let pushed = if consults_push_record(ns.as_deref(), &name, &reference) {
-        Some(pushed_tag(&state.storage, &name, &reference).await)
+    let pushed = if consults_push_record(ns.as_deref(), &name, &local, &reference) {
+        Some(pushed_tag(&state.storage, &local, &reference).await)
     } else {
         None
     };
@@ -3496,6 +3580,7 @@ async fn get_manifest(
             extract_docker_publish_date(
                 &state.storage,
                 &name,
+                &local,
                 &reference,
                 state.config.docker.upstreams.is_empty(),
                 ns.as_deref(),
@@ -3507,6 +3592,7 @@ async fn get_manifest(
             extract_docker_publish_date(
                 &state.storage,
                 &name,
+                &local,
                 &reference,
                 state.config.docker.upstreams.is_empty(),
                 ns.as_deref(),
@@ -3538,8 +3624,7 @@ async fn get_manifest(
         }
     }
 
-    let key = manifest_key(ns.as_deref(), &name, &reference);
-    let legacy_key = manifest_key(None, &name, &reference);
+    let (key, legacy_key) = manifest_keys(ns.as_deref(), &name, &local, &reference);
 
     // Try local storage first (namespaced key, then bare-key fallback). Provenance lives in
     // the key layout: the namespaced key only ever holds an upstream-proxied copy, while the
@@ -3555,6 +3640,7 @@ async fn get_manifest(
         &state,
         ns.as_deref(),
         &name,
+        &local,
         &reference,
         pushed,
         push_answers,
@@ -3582,7 +3668,7 @@ async fn get_manifest(
     if only_if_cached(&headers) {
         return match cached {
             Some(ref data) => {
-                serve_cached_manifest(&state, data, &name, &reference, served_ns).await
+                serve_cached_manifest(&state, data, &name, &local, &reference, served_ns).await
             }
             None => (
                 StatusCode::GATEWAY_TIMEOUT,
@@ -3632,7 +3718,7 @@ async fn get_manifest(
             if !hosted && !internal {
                 quarantine_redate_cached(&state, &upstreams_to_try, &name, &reference, data).await;
             }
-            return serve_cached_manifest(&state, data, &name, &reference, served_ns).await;
+            return serve_cached_manifest(&state, data, &name, &local, &reference, served_ns).await;
         }
     }
 
@@ -3644,7 +3730,7 @@ async fn get_manifest(
     // lookups on locally-hosted images.
     if internal {
         if let Some(ref data) = cached {
-            return serve_cached_manifest(&state, data, &name, &reference, served_ns).await;
+            return serve_cached_manifest(&state, data, &name, &local, &reference, served_ns).await;
         }
         crate::metrics::record_namespace_isolation_refused("docker");
         return manifest_unknown_response(&name, &reference);
@@ -3709,7 +3795,7 @@ async fn get_manifest(
                 "Upstream failed, serving stale cached manifest"
             );
             let mut response =
-                serve_cached_manifest(&state, data, &name, &reference, served_ns).await;
+                serve_cached_manifest(&state, data, &name, &local, &reference, served_ns).await;
             response.headers_mut().insert(
                 axum::http::header::HeaderName::from_static("x-nora-stale"),
                 axum::http::header::HeaderValue::from_static("true"),
@@ -3771,6 +3857,7 @@ async fn serve_cached_manifest(
     state: &AppState,
     data: &[u8],
     name: &str,
+    local: &str,
     reference: &str,
     ns: Option<&str>,
 ) -> Response {
@@ -3789,7 +3876,11 @@ async fn serve_cached_manifest(
     state.metrics.record_cache_hit("docker");
     state.activity.push(ActivityEntry::new(
         ActionType::Pull,
-        format!("{}:{}", name, reference),
+        format!(
+            "{}:{}",
+            ns.map_or_else(|| repository_of_local(local), |_| name),
+            reference
+        ),
         crate::registry_type::RegistryType::Docker,
         "LOCAL",
     ));
@@ -3818,9 +3909,13 @@ async fn serve_cached_manifest(
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    state
-        .pull_stats
-        .record(&manifest_meta_key(ns, name, reference), now);
+    state.pull_stats.record(
+        &ns.map_or_else(
+            || manifest_meta_key(None, local, reference),
+            |ns| manifest_meta_key(Some(ns), name, reference),
+        ),
+        now,
+    );
 
     manifest_response(Bytes::copy_from_slice(data), content_type, digest)
 }
@@ -3832,7 +3927,7 @@ async fn serve_cached_manifest(
 /// `None` — malformed manifests are out of scope here.
 ///
 /// "Holds" is what the blob HEAD reports, so a client that skipped an upload on its 200 can
-/// push the manifest: the pushed (bare) copy, or the proxied copy under `ns`. A proxied copy
+/// push the manifest: the pushed copy (under `local`), or the proxied copy of `name` under `ns`. A proxied copy
 /// is copied into the pushed layout — the pushed image must not depend on a cache that
 /// eviction empties — unless the quarantine still holds its digest, as a mount refuses it.
 /// A child manifest taken over this way has its own references checked the same way.
@@ -3840,6 +3935,7 @@ async fn missing_manifest_ref(
     state: &AppState,
     ns: Option<&str>,
     name: &str,
+    local: &str,
     body: &[u8],
 ) -> Option<String> {
     let storage = &state.storage;
@@ -3855,7 +3951,7 @@ async fn missing_manifest_ref(
                 let Some(d) = m.get("digest").and_then(|v| v.as_str()) else {
                     continue;
                 };
-                let pushed = manifest_key(None, name, d);
+                let pushed = manifest_key(None, local, d);
                 if confirmed(state, &pushed).await {
                     continue;
                 }
@@ -3894,7 +3990,7 @@ async fn missing_manifest_ref(
             }
         }
         for d in refs {
-            let pushed = blob_key(None, name, d);
+            let pushed = blob_key(None, local, d);
             if confirmed(state, &pushed).await {
                 continue;
             }
@@ -3980,6 +4076,7 @@ async fn put_manifest(
         return r;
     }
     let name = c.name;
+    let local = c.local;
     let ns = c.namespace;
     if let Err(e) = validate_docker_name(&name) {
         return (StatusCode::BAD_REQUEST, e.to_string()).into_response();
@@ -4014,7 +4111,7 @@ async fn put_manifest(
 
     // Reject a manifest that references content (config / layers / sub-manifests) we do
     // not have — a broken image must not be pushable (OCI MANIFEST_BLOB_UNKNOWN).
-    if let Some(missing) = missing_manifest_ref(&state, ns.as_deref(), &name, &body).await {
+    if let Some(missing) = missing_manifest_ref(&state, ns.as_deref(), &name, &local, &body).await {
         tracing::warn!(
             name = %name,
             reference = %reference,
@@ -4042,8 +4139,8 @@ async fn put_manifest(
     // Store by tag/reference. Hold the SAME publish_lock key as delete_manifest so a
     // concurrent push/push or push/delete of one tag cannot interleave (the tag + digest
     // + metadata writes below stay consistent). Held until the end of the handler.
-    let key = format!("docker/{}/manifests/{}.json", name, reference);
-    let manifest_lock = state.publish_lock(&manifest_key(ns.as_deref(), &name, &reference));
+    let (lock_key, key) = manifest_keys(ns.as_deref(), &name, &local, &reference);
+    let manifest_lock = state.publish_lock(&lock_key);
     let _manifest_guard = manifest_lock.lock().await;
     // The digest copy and the tag are written under the digest's reference lock, which a
     // tag delete holds while it decides whether the digest copy has another tag left.
@@ -4052,7 +4149,7 @@ async fn put_manifest(
 
     // The digest copy first, the tag last: a push that fails half-way has not moved the tag
     // to a manifest that a pull by digest cannot find.
-    let digest_key = format!("docker/{}/manifests/{}.json", name, digest);
+    let digest_key = manifest_key(None, &local, &digest);
     if state.storage.put(&digest_key, &body).await.is_err() {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
@@ -4061,10 +4158,10 @@ async fn put_manifest(
     }
 
     // Extract and save metadata, with the record that this tag was pushed here.
-    let mut metadata = extract_metadata(&body, &state.storage, &name).await;
+    let mut metadata = extract_metadata(&body, &state.storage, &local).await;
     metadata.pushed_digest = Some(digest.clone());
     if let Ok(meta_json) = serde_json::to_vec(&metadata) {
-        if let Err(e) = write_manifest_meta(&state, None, &name, &reference, &meta_json).await {
+        if let Err(e) = write_manifest_meta(&state, None, &local, &reference, &meta_json).await {
             tracing::warn!(name = %name, reference = %reference, error = %e, "cache write failed (push metadata by tag)");
             crate::metrics::CACHE_WRITE_ERRORS
                 .with_label_values(&["docker", "metadata"])
@@ -4072,7 +4169,7 @@ async fn put_manifest(
         }
 
         // Also save metadata by digest
-        if let Err(e) = write_manifest_meta(&state, None, &name, &digest, &meta_json).await {
+        if let Err(e) = write_manifest_meta(&state, None, &local, &digest, &meta_json).await {
             tracing::warn!(name = %name, digest = %digest, error = %e, "cache write failed (push metadata by digest)");
             crate::metrics::CACHE_WRITE_ERRORS
                 .with_label_values(&["docker", "metadata"])
@@ -4091,23 +4188,24 @@ async fn put_manifest(
         }
     }
 
+    let repository = repository_of_local(&local);
     state.metrics.record_upload("docker");
     state.activity.push(ActivityEntry::new(
         ActionType::Push,
-        format!("{}:{}", name, reference),
+        format!("{}:{}", repository, reference),
         crate::registry_type::RegistryType::Docker,
         "LOCAL",
     ));
     state.audit.log(AuditEntry::new(
         "push",
         actor,
-        &format!("{}:{}", name, reference),
+        &format!("{}:{}", repository, reference),
         "docker",
         "manifest",
     ));
     state.repo_index.invalidate("docker");
 
-    let location = format!("/v2/{}/manifests/{}", name, reference);
+    let location = format!("/v2/{}/manifests/{}", repository, reference);
     (
         StatusCode::CREATED,
         [
@@ -4139,6 +4237,7 @@ async fn list_tags(
     let routed = c.routed();
     let ns = c.namespace;
     let name = c.name;
+    let local = c.local;
     if let Err(e) = validate_docker_name(&name) {
         return (StatusCode::BAD_REQUEST, e.to_string()).into_response();
     }
@@ -4146,17 +4245,18 @@ async fn list_tags(
         Ok(n) => n,
         Err(r) => return *r,
     };
-    let (mut tags, mut known, hosted) = match repository_tags(&state, ns.as_deref(), &name).await {
-        Ok(found) => found,
-        Err(e) => {
-            tracing::error!(error = ?e, "docker: failed to list manifests for tags");
-            return StatusCode::SERVICE_UNAVAILABLE.into_response();
-        }
-    };
+    let (mut tags, mut known, hosted) =
+        match repository_tags(&state, ns.as_deref(), &name, &local).await {
+            Ok(found) => found,
+            Err(e) => {
+                tracing::error!(error = ?e, "docker: failed to list manifests for tags");
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
+        };
     // No manifest yet: the repository still exists while it holds a blob (a push in flight).
     if !known {
         let blobs = blob_key(ns.as_deref(), &name, "");
-        let legacy_blobs = blob_key(None, &name, "");
+        let legacy_blobs = blob_key(None, &local, "");
         for prefix in [&blobs, &legacy_blobs] {
             match state.storage.list(prefix).await {
                 Ok(keys) => known |= !keys.is_empty(),
@@ -4506,19 +4606,19 @@ async fn delete_manifest_and_meta(
     state: &AppState,
     ns: Option<&str>,
     name: &str,
+    local: &str,
     reference: &str,
 ) -> crate::storage::Result<()> {
-    let key = manifest_key(ns, name, reference);
-    let legacy_key = manifest_key(None, name, reference);
+    let (key, legacy_key) = manifest_keys(ns, name, local, reference);
     // Every copy goes, the namespaced one and a pre-migration bare one: a read falls back to the
     // bare copy, so a delete that stopped at the first copy left the manifest served. A failure
     // other than "not there" is the answer, so the client retries instead of believing it gone.
     let result = delete_copies(&state.storage, &key, &legacy_key).await;
     // Metadata goes only once the manifest is gone (deleted now, or not there at all).
     if matches!(result, Ok(()) | Err(crate::storage::StorageError::NotFound)) {
-        let mut meta_keys = vec![manifest_meta_key(ns, name, reference)];
-        if ns.is_some() {
-            meta_keys.push(manifest_meta_key(None, name, reference));
+        let mut meta_keys = vec![manifest_meta_key(None, local, reference)];
+        if let Some(ns) = ns {
+            meta_keys.insert(0, manifest_meta_key(Some(ns), name, reference));
         }
         for meta_key in meta_keys {
             let lock = state.publish_lock(&meta_key);
@@ -4581,9 +4681,13 @@ async fn repository_tags(
     state: &AppState,
     ns: Option<&str>,
     name: &str,
+    local: &str,
 ) -> crate::storage::Result<(Vec<String>, bool, bool)> {
-    let prefix = manifest_prefix(ns, name);
-    let legacy_prefix = manifest_prefix(None, name);
+    let legacy_prefix = manifest_prefix(None, local);
+    let prefix = ns.map_or_else(
+        || legacy_prefix.clone(),
+        |ns| manifest_prefix(Some(ns), name),
+    );
     let mut keys = state.storage.list(&prefix).await?;
     let mut hosted = prefix == legacy_prefix && !keys.is_empty();
     if prefix != legacy_prefix {
@@ -4612,12 +4716,13 @@ async fn tags_resolving_to(
     state: &AppState,
     ns: Option<&str>,
     name: &str,
+    local: &str,
     digest: &str,
 ) -> crate::storage::Result<Vec<String>> {
     use sha2::Digest as _;
     let mut resolving = Vec::new();
-    for tag in repository_tags(state, ns, name).await?.0 {
-        if let Some((data, _)) = resolve_manifest(state, ns, name, &tag, None, true).await? {
+    for tag in repository_tags(state, ns, name, local).await?.0 {
+        if let Some((data, _)) = resolve_manifest(state, ns, name, local, &tag, None, true).await? {
             if format!("sha256:{}", hex::encode(sha2::Sha256::digest(&data))) == digest {
                 resolving.push(tag);
             }
@@ -4638,6 +4743,7 @@ async fn delete_tags_for_digest(
     state: &AppState,
     ns: Option<&str>,
     name: &str,
+    local: &str,
     digest: &str,
 ) -> crate::storage::Result<()> {
     use sha2::Digest as _;
@@ -4645,18 +4751,18 @@ async fn delete_tags_for_digest(
     let resolves_to_digest =
         |data: &Bytes| format!("sha256:{}", hex::encode(sha2::Sha256::digest(data))) == digest;
     // Every tag resolved before anything is deleted: an unreadable one stops the delete here.
-    for tag in tags_resolving_to(state, ns, name, digest).await? {
-        let key = manifest_key(ns, name, &tag);
+    for tag in tags_resolving_to(state, ns, name, local, digest).await? {
+        let (key, _) = manifest_keys(ns, name, local, &tag);
         // Serialize with put_manifest on this tag.
         let lock = state.publish_lock(&key);
         let _guard = lock.lock().await;
         // Re-read under the lock, as a read resolves the tag (a recorded push first); only delete if
         // it STILL resolves to `digest`.
-        match resolve_manifest(state, ns, name, &tag, None, true).await? {
+        match resolve_manifest(state, ns, name, local, &tag, None, true).await? {
             Some((data, _)) if resolves_to_digest(&data) => {}
             _ => continue,
         }
-        let _ = delete_manifest_and_meta(state, ns, name, &tag).await;
+        let _ = delete_manifest_and_meta(state, ns, name, local, &tag).await;
         tracing::info!(
             name = %name, tag = %tag, digest = %digest,
             "Docker tag removed because its manifest was deleted by digest (#658)"
@@ -4676,6 +4782,7 @@ async fn delete_manifest(
     }
     let ns = c.namespace;
     let name = c.name;
+    let local = c.local;
     if let Err(e) = validate_docker_name(&name) {
         return (StatusCode::BAD_REQUEST, e.to_string()).into_response();
     }
@@ -4683,7 +4790,7 @@ async fn delete_manifest(
         return (StatusCode::BAD_REQUEST, e.to_string()).into_response();
     }
 
-    let key = manifest_key(ns.as_deref(), &name, &reference);
+    let (key, _) = manifest_keys(ns.as_deref(), &name, &local, &reference);
 
     // Serialize tag delete with put_manifest via publish_lock to prevent
     // concurrent put from updating the tag between our read and delete
@@ -4699,20 +4806,21 @@ async fn delete_manifest(
         // The manifest the tag answers with, as a read resolves it (a recorded push first). A read
         // that fails is the answer: a delete that cannot tell what the tag answers with removes
         // nothing, as a pull of the tag answers 500 — never the tag without its manifest.
-        match resolve_manifest(&state, ns.as_deref(), &name, &reference, None, true).await {
+        match resolve_manifest(&state, ns.as_deref(), &name, &local, &reference, None, true).await {
             Ok(Some((data, _))) => {
                 use sha2::Digest;
                 let digest = format!("sha256:{}", hex::encode(sha2::Sha256::digest(&data)));
                 let refs_lock = state.publish_lock(&digest_refs_lock_key(&name, &digest));
                 let guard = refs_lock.lock_owned().await;
-                match tags_resolving_to(&state, ns.as_deref(), &name, &digest).await {
+                match tags_resolving_to(&state, ns.as_deref(), &name, &local, &digest).await {
                     Ok(tags) if tags.iter().any(|t| *t != reference) => {
                         tracing::debug!(name = %name, reference = %reference, digest = %digest, "delete: the digest copy stays, another tag answers with it");
                     }
                     // Delete from both namespaced and legacy locations, then the metadata.
                     Ok(_) => {
                         let _ =
-                            delete_manifest_and_meta(&state, ns.as_deref(), &name, &digest).await;
+                            delete_manifest_and_meta(&state, ns.as_deref(), &name, &local, &digest)
+                                .await;
                     }
                     Err(e) => {
                         tracing::error!(error = %e, name = %name, reference = %reference, "delete: reading the other tags of the digest failed; nothing deleted");
@@ -4731,7 +4839,9 @@ async fn delete_manifest(
         // #658: deleting by digest must also drop the tags that resolve to it,
         // so the registry stops serving a tag whose manifest is now gone. A tag
         // that cannot be read stops the delete before anything is removed.
-        if let Err(e) = delete_tags_for_digest(&state, ns.as_deref(), &name, &reference).await {
+        if let Err(e) =
+            delete_tags_for_digest(&state, ns.as_deref(), &name, &local, &reference).await
+        {
             tracing::error!(error = %e, name = %name, reference = %reference, "delete by digest: reading the tags failed; nothing deleted");
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
@@ -4739,12 +4849,12 @@ async fn delete_manifest(
     };
 
     // Delete manifest — try namespaced key first, then legacy fallback — then its metadata.
-    match delete_manifest_and_meta(&state, ns.as_deref(), &name, &reference).await {
+    match delete_manifest_and_meta(&state, ns.as_deref(), &name, &local, &reference).await {
         Ok(()) => {
             state.audit.log(AuditEntry::new(
                 "delete",
                 actor,
-                &format!("{}:{}", name, reference),
+                &format!("{}:{}", repository_of_local(&local), reference),
                 "docker",
                 "manifest",
             ));
@@ -4771,6 +4881,7 @@ async fn delete_blob(
     }
     let ns = c.namespace;
     let name = c.name;
+    let local = c.local;
     if let Err(e) = validate_docker_name(&name) {
         return (StatusCode::BAD_REQUEST, e.to_string()).into_response();
     }
@@ -4778,8 +4889,7 @@ async fn delete_blob(
         return (StatusCode::BAD_REQUEST, e.to_string()).into_response();
     }
 
-    let key = blob_key(ns.as_deref(), &name, &digest);
-    let legacy_key = blob_key(None, &name, &digest);
+    let (key, legacy_key) = blob_keys(ns.as_deref(), &name, &local, &digest);
     // Under the publish locks `gc::confirm_blob` and the GC sweep take: a copy a client was told
     // exists within `gc.grace_secs` (blob HEAD, mount, a manifest push checking its layers) may
     // be what a manifest about to land references, so the sweep keeps it and so does a delete.
@@ -4836,7 +4946,11 @@ async fn delete_blob(
             state.audit.log(AuditEntry::new(
                 "delete",
                 actor,
-                &format!("{}@{}", name, &digest[..19.min(digest.len())]),
+                &format!(
+                    "{}@{}",
+                    repository_of_local(&local),
+                    &digest[..19.min(digest.len())]
+                ),
                 "docker",
                 "blob",
             ));
@@ -4885,6 +4999,7 @@ fn manifest_response(data: impl Into<Bytes>, content_type: String, digest: Strin
 async fn extract_docker_publish_date(
     storage: &Storage,
     name: &str,
+    local: &str,
     reference: &str,
     upstreams_empty: bool,
     ns: Option<&str>,
@@ -4893,8 +5008,11 @@ async fn extract_docker_publish_date(
     // The .meta.json sidecar (has push_timestamp) — namespaced, then legacy. The legacy (bare) one is
     // read only when no namespaced one exists, and not again when the request already holds it. (A
     // tag a push answers is dated by its record before this is asked: see `get_manifest`.)
-    let meta = manifest_meta_key(ns, name, reference);
-    let legacy_meta = manifest_meta_key(None, name, reference);
+    let legacy_meta = manifest_meta_key(None, local, reference);
+    let meta = ns.map_or_else(
+        || legacy_meta.clone(),
+        |ns| manifest_meta_key(Some(ns), name, reference),
+    );
     let namespaced = if meta != legacy_meta {
         Some(storage.get(&meta).await)
     } else {
@@ -4904,7 +5022,7 @@ async fn extract_docker_publish_date(
         Some(Ok(data)) => Some(data),
         Some(Err(crate::storage::StorageError::NotFound)) | None => {
             if let BareMeta::Unread = bare {
-                *bare = BareMeta::Read(read_bare_meta(storage, name, reference).await);
+                *bare = BareMeta::Read(read_bare_meta(storage, local, reference).await);
             }
             match bare {
                 BareMeta::Read(Ok(Some(data))) => Some(data.clone()),
@@ -4923,8 +5041,7 @@ async fn extract_docker_publish_date(
 
     // mtime fallback — only for hosted mode (no upstreams configured)
     if upstreams_empty {
-        let key = manifest_key(ns, name, reference);
-        let legacy = manifest_key(None, name, reference);
+        let (key, legacy) = manifest_keys(ns, name, local, reference);
         // Try namespaced first, then legacy
         if let Some(date) = crate::curation::extract_mtime_as_publish_date(storage, &key).await {
             return Some(date);

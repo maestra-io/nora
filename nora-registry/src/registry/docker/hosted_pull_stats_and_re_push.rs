@@ -172,6 +172,7 @@ async fn push_date_after_re_push(with_pull: bool) -> i64 {
     super::extract_docker_publish_date(
         &state.storage,
         "race-img",
+        "race-img",
         "v1",
         false,
         Some("docker.io"),

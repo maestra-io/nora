@@ -2047,6 +2047,7 @@ async fn a_publish_date_follows_its_table_with_the_bare_metadata_read_once() {
                 let unread = super::extract_docker_publish_date(
                     &storage,
                     name,
+                    name,
                     reference,
                     false,
                     ns,
@@ -2056,7 +2057,7 @@ async fn a_publish_date_follows_its_table_with_the_bare_metadata_read_once() {
                 let mut once =
                     super::BareMeta::Read(super::read_bare_meta(&storage, name, reference).await);
                 let read = super::extract_docker_publish_date(
-                    &storage, name, reference, false, ns, &mut once,
+                    &storage, name, name, reference, false, ns, &mut once,
                 )
                 .await;
                 // The decision table: the namespaced document decides when it exists (a date, or none when
@@ -2761,6 +2762,7 @@ async fn a_hosted_pull_counts_against_the_pushed_image() {
         super::extract_docker_publish_date(
             &state.storage,
             "hosted-img",
+            "hosted-img",
             "v1",
             false,
             Some("docker.io"),
@@ -3263,6 +3265,7 @@ async fn a_later_pull_keeps_the_push_date() {
     }
     let date = super::extract_docker_publish_date(
         &ctx.state.storage,
+        "aged-img",
         "aged-img",
         "v1",
         false,
@@ -4734,6 +4737,7 @@ async fn test_extract_docker_publish_date_from_meta() {
     let result = super::extract_docker_publish_date(
         &storage,
         "library/nginx",
+        "library/nginx",
         "latest",
         true, // no upstreams
         None, // no namespace
@@ -4756,6 +4760,7 @@ async fn test_extract_docker_publish_date_mtime_fallback() {
 
     let result = super::extract_docker_publish_date(
         &storage,
+        "library/nginx",
         "library/nginx",
         "latest",
         true, // hosted mode (no upstreams)
@@ -4780,6 +4785,7 @@ async fn test_extract_docker_publish_date_proxy_no_fallback() {
 
     let result = super::extract_docker_publish_date(
         &storage,
+        "library/nginx",
         "library/nginx",
         "latest",
         false, // proxy mode (has upstreams)

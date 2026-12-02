@@ -2064,7 +2064,8 @@ fn open_log_file(path: &str) -> Option<std::fs::File> {
 
 /// Auth routes behind the auth and general limiters, registry routes behind the upload limiter,
 /// each limiter built for its quota. Returns the quotas the built limiters enforce, read back
-/// from them, for the startup log.
+/// from them, for the startup log. Maestra fork: registry reads are not limited (upstream 1.4.4
+/// limits them by `general_*`, #1205); the upload limiter gates write methods only.
 fn rate_limited_routes<S: Clone + Send + Sync + 'static>(
     auth_routes: Router<S>,
     registry_routes: Router<S>,

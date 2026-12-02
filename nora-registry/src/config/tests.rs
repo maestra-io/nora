@@ -239,8 +239,8 @@ fn test_rate_limit_default() {
     assert_eq!(config.auth_burst, 5);
     assert_eq!(config.upload_rps, 200);
     assert_eq!(config.upload_burst, 500);
-    assert_eq!(config.general_rps, 100);
-    assert_eq!(config.general_burst, 200);
+    assert_eq!(config.general_rps, 1000);
+    assert_eq!(config.general_burst, 2000);
 }
 
 // NORA_RATE_LIMIT_*_RPS/_BURST reach the config unchanged, also far
@@ -2667,6 +2667,7 @@ fn docker_namespaces_are_refused_unless_every_name_has_one_owner() {
         (&[(Some("team-?"), &[])],                         "matched literally"),
         (&[(None, &["v*"])],                               "reserved"),
         (&[(None, &["blob*"])],                            "reserved"),
+        (&[(Some("_"), &[])],                              "not an image name segment"),
     ];
     for (entries, want) in refused {
         let (_, errors) = docker_problems(entries, allow, &[]);
@@ -2708,6 +2709,35 @@ fn docker_namespaces_are_refused_unless_every_name_has_one_owner() {
         let (_, errors) = docker_problems(entries, allow, &[]);
         assert!(errors.is_empty(), "{entries:?}: {errors:?}");
     }
+}
+
+/// `_` holds the images pushed under a registry host or prefix: an upstream's copies may not
+/// be stored there, whether its namespace is set or derived from its url.
+#[test]
+fn docker_namespace_of_pushes_under_a_host_is_refused_to_an_upstream() {
+    let _lock = crate::test_env::env_lock();
+    let mut config = Config::default();
+    config.docker.upstreams = vec![DockerUpstream {
+        url: "https://r0.example".to_string(),
+        auth: None,
+        auth_env: None,
+        namespace: Some("_".to_string()),
+        prefix: None,
+        namespaces: Vec::new(),
+        trust_upstream_dates: false,
+        date_token_file: None,
+        token_hosts: Vec::new(),
+    }];
+    let (_, errors) = config.validate();
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("images pushed under a registry host or prefix")),
+        "{errors:?}"
+    );
+    config.docker.upstreams[0].namespace = Some("r0".to_string());
+    let (_, errors) = config.validate();
+    assert!(!errors.iter().any(|e| e.contains("docker")), "{errors:?}");
 }
 
 /// #1188 warnings: deny with only bound upstreams is not a deny-everything trap; every entry
