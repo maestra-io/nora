@@ -2966,6 +2966,8 @@ async fn an_internal_name_in_either_autocomplete_term_is_not_forwarded() {
     let asked = upstream.received_requests().await.unwrap_or_default();
     assert_eq!(asked.len(), 1, "public terms are forwarded");
     // Only the parameters of the protocol go to the host, never a term NORA did not check.
+    // Maestra fork: a query naming an internal ID in any pair stays local, as before 1.4.8, so
+    // these are answered here and the host is asked nothing more.
     for path in [
         "/nuget/v3/autocomplete?id=public.pkg&semVerLevel=corp.lib&prefix=corp.lib",
         "/nuget/v3/autocomplete?q=public&extra=corp.lib",
@@ -2975,18 +2977,34 @@ async fn an_internal_name_in_either_autocomplete_term_is_not_forwarded() {
         assert_eq!(resp.status(), StatusCode::OK, "{path}");
     }
     let asked = upstream.received_requests().await.unwrap_or_default();
+    assert_eq!(
+        asked.len(),
+        1,
+        "a query naming an internal ID was forwarded"
+    );
+    // A pair outside the protocol is not sent on a forwarded query either.
+    for path in [
+        "/nuget/v3/autocomplete?id=public.pkg&prefix=other",
+        "/nuget/v3/autocomplete?q=public&extra=other",
+        "/nuget/v3/query?q=public&id=other&semVerLevel=2.0.0",
+    ] {
+        let resp = send(&ctx.app, Method::GET, path, "").await;
+        assert_eq!(resp.status(), StatusCode::OK, "{path}");
+    }
+    let asked = upstream.received_requests().await.unwrap_or_default();
     assert!(asked.len() >= 4, "each forwarded: {}", asked.len());
     for request in &asked {
         let query = request.url.query().unwrap_or_default();
-        assert!(!query.contains("corp"), "{query}");
+        assert!(
+            !query.contains("corp") && !query.contains("prefix") && !query.contains("extra"),
+            "{query}"
+        );
     }
-    assert!(asked
-        .last()
-        .unwrap()
-        .url
-        .query()
-        .unwrap()
-        .contains("semVerLevel=2.0.0"));
+    let last = asked.last().unwrap().url.query().unwrap().to_string();
+    assert!(
+        last.contains("semVerLevel=2.0.0") && !last.contains("id="),
+        "{last}"
+    );
 }
 
 /// An empty pattern among the internal namespaces matches no absent term: the versions of a

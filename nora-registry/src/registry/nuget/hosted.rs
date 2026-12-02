@@ -1563,12 +1563,15 @@ async fn upstream_search(
     state: AppState,
     headers: HeaderMap,
     params: SearchParams,
+    raw: Option<String>,
     names: bool,
 ) -> Response {
+    // The raw query only keeps a request naming an internal ID local; the host is sent the
+    // rebuilt parameters.
     if names {
-        super::autocomplete_query(State(state), Query(params)).await
+        super::autocomplete_query(State(state), Query(params), RawQuery(raw)).await
     } else {
-        super::search_query(State(state), headers, Query(params)).await
+        super::search_query(State(state), headers, Query(params), RawQuery(raw)).await
     }
 }
 
@@ -1617,7 +1620,14 @@ async fn merged_search(
                 )
             }
             Lookup::NotHosted => {
-                upstream_search(state, headers, upstream_params(p.skip, p.take), names).await
+                upstream_search(
+                    state,
+                    headers,
+                    upstream_params(p.skip, p.take),
+                    raw.0.clone(),
+                    names,
+                )
+                .await
             }
             Lookup::Unavailable => unavailable(),
             Lookup::Hosted(pkg) => {
@@ -1668,7 +1678,14 @@ async fn merged_search(
         return with_json(merge_page(&hosted_ids, page, &Value::Null, 0));
     }
     if hits.is_empty() {
-        return upstream_search(state, headers, upstream_params(p.skip, p.take), names).await;
+        return upstream_search(
+            state,
+            headers,
+            upstream_params(p.skip, p.take),
+            raw.0.clone(),
+            names,
+        )
+        .await;
     }
 
     // Paging over hosted ++ upstream: hosted rows fill the front, upstream gets the
@@ -1681,6 +1698,7 @@ async fn merged_search(
         state,
         headers,
         upstream_params(Some(up_skip), Some(ask)),
+        raw.0,
         names,
     )
     .await;

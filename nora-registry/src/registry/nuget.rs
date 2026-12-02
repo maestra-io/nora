@@ -366,8 +366,9 @@ async fn search_query(
     State(state): State<AppState>,
     _headers: HeaderMap,
     Query(params): Query<SearchParams>,
+    raw_query: axum::extract::RawQuery,
 ) -> Response {
-    proxied_search(&state, params, Search::Query).await
+    proxied_search(&state, params, raw_query, Search::Query).await
 }
 
 // ── Autocomplete (proxy to upstream SearchAutocompleteService) ─────────
@@ -375,8 +376,9 @@ async fn search_query(
 async fn autocomplete_query(
     State(state): State<AppState>,
     Query(params): Query<SearchParams>,
+    raw_query: axum::extract::RawQuery,
 ) -> Response {
-    proxied_search(&state, params, Search::Autocomplete).await
+    proxied_search(&state, params, raw_query, Search::Autocomplete).await
 }
 
 /// The two search services NuGet clients call: same flow, own upstream, local index
@@ -460,7 +462,12 @@ pub(super) fn query_names_internal(state: &AppState, raw_qs: &str) -> bool {
 /// Proxy a search to the upstream service with a short timeout (UX-critical path),
 /// local results when there is no upstream, for an internal-namespace term, and as
 /// the stale fallback (R4-T11: was two copies).
-async fn proxied_search(state: &AppState, params: SearchParams, kind: Search) -> Response {
+async fn proxied_search(
+    state: &AppState,
+    params: SearchParams,
+    raw_query: axum::extract::RawQuery,
+    kind: Search,
+) -> Response {
     let query = params.q.unwrap_or_default();
     let skip = params.skip.unwrap_or(0);
     let take = params.take.unwrap_or(20).min(SEARCH_TAKE_MAX);
@@ -487,7 +494,9 @@ async fn proxied_search(state: &AppState, params: SearchParams, kind: Search) ->
     // #68 namespace isolation: never forward a query that names an internal namespace
     // upstream (dependency confusion) — serve local results only. The query a host gets is
     // rebuilt from the protocol's own parameters (#1329), and every value of it that goes out
-    // is checked, `q` terms, `id`, `packageType` and `framework` alike.
+    // is checked, `q` terms, `id`, `packageType` and `framework` alike. Maestra fork: a query
+    // naming an internal ID anywhere, in a pair the host is not sent too, still stays local,
+    // as before 1.4.8.
     let qs = host_query(&HostQuery {
         q: &query,
         id: id
@@ -500,7 +509,9 @@ async fn proxied_search(state: &AppState, params: SearchParams, kind: Search) ->
         package_type: params.package_type.as_deref(),
         framework: params.framework.as_deref(),
     });
-    if query_names_internal(state, &qs) {
+    if query_names_internal(state, &qs)
+        || query_names_internal(state, raw_query.0.as_deref().unwrap_or(""))
+    {
         return with_json(local().await);
     }
 
