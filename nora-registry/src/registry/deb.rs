@@ -83,6 +83,12 @@ fn release_key(repo: &str) -> String {
     format!("deb/{repo}/Release")
 }
 
+/// The publish lock of a repository: every upload, delete, reindex and index rebuild of it holds
+/// it, and so does retention while it deletes a version of it.
+pub(crate) fn repo_publish_lock_key(repo: &str) -> String {
+    release_key(repo)
+}
+
 /// apt resolves a flat-repo sources line (`deb <url>/deb/{repo} ./`) to
 /// literal `/deb/{repo}/./InRelease` etc. — strip that leading `./` on the
 /// read paths. Only the prefix apt produces; traversal stays rejected.
@@ -669,7 +675,7 @@ impl OsRepo for Deb {
         sidecar_key(repo, path)
     }
     fn lock_key(repo: &str) -> String {
-        release_key(repo)
+        repo_publish_lock_key(repo)
     }
     fn content_type(path: &str) -> &'static str {
         content_type(path)

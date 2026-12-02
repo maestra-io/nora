@@ -2919,3 +2919,146 @@ async fn a_flatcontainer_download_judges_a_nuget_id_version_and_file() {
         assert_ne!(resp.status(), StatusCode::BAD_REQUEST, "{path}");
     }
 }
+
+/// #1329: an internal name in either autocomplete term stays local, in either order of the
+/// parameters, with the other term naming a public package; public terms are forwarded.
+#[tokio::test]
+async fn an_internal_name_in_either_autocomplete_term_is_not_forwarded() {
+    use wiremock::matchers::any;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let upstream = MockServer::builder().start().await;
+    Mock::given(any())
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({ "totalHits": 0, "data": [] })),
+        )
+        .mount(&upstream)
+        .await;
+    let uri = upstream.uri();
+    let ctx = create_test_context_with_config(move |cfg| {
+        cfg.nuget.enabled = true;
+        cfg.nuget.proxy = Some(uri.clone());
+        cfg.nuget.autocomplete = format!("{uri}/autocomplete");
+        cfg.nuget.search_service = format!("{uri}/query");
+        cfg.curation.internal_namespaces = vec!["corp*".to_string()];
+    });
+    for path in [
+        "/nuget/v3/autocomplete?id=public.pkg&q=corp.lib",
+        "/nuget/v3/autocomplete?q=corp.lib&id=public.pkg",
+        "/nuget/v3/autocomplete?id=corp.lib&q=public",
+        "/nuget/v3/autocomplete?q=corp.lib",
+        "/nuget/v3/autocomplete?q=public&packageType=corp.lib",
+        "/nuget/v3/query?q=public&packageType=corp.lib",
+    ] {
+        let resp = send(&ctx.app, Method::GET, path, "").await;
+        assert_eq!(resp.status(), StatusCode::OK, "{path}");
+        let asked = upstream.received_requests().await.unwrap_or_default();
+        assert!(asked.is_empty(), "{path} asked the upstream: {asked:?}");
+    }
+    let resp = send(
+        &ctx.app,
+        Method::GET,
+        "/nuget/v3/autocomplete?id=public.pkg&q=other",
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let asked = upstream.received_requests().await.unwrap_or_default();
+    assert_eq!(asked.len(), 1, "public terms are forwarded");
+    // Only the parameters of the protocol go to the host, never a term NORA did not check.
+    for path in [
+        "/nuget/v3/autocomplete?id=public.pkg&semVerLevel=corp.lib&prefix=corp.lib",
+        "/nuget/v3/autocomplete?q=public&extra=corp.lib",
+        "/nuget/v3/query?q=public&id=corp.lib&semVerLevel=2.0.0",
+    ] {
+        let resp = send(&ctx.app, Method::GET, path, "").await;
+        assert_eq!(resp.status(), StatusCode::OK, "{path}");
+    }
+    let asked = upstream.received_requests().await.unwrap_or_default();
+    assert!(asked.len() >= 4, "each forwarded: {}", asked.len());
+    for request in &asked {
+        let query = request.url.query().unwrap_or_default();
+        assert!(!query.contains("corp"), "{query}");
+    }
+    assert!(asked
+        .last()
+        .unwrap()
+        .url
+        .query()
+        .unwrap()
+        .contains("semVerLevel=2.0.0"));
+}
+
+/// An empty pattern among the internal namespaces matches no absent term: the versions of a
+/// public package are still asked of the host (#1329).
+#[tokio::test]
+async fn an_empty_internal_pattern_does_not_keep_a_public_versions_request_local() {
+    use wiremock::matchers::any;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let upstream = MockServer::builder().start().await;
+    Mock::given(any())
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "data": ["1.0.0"] })),
+        )
+        .mount(&upstream)
+        .await;
+    let uri = upstream.uri();
+    let ctx = create_test_context_with_config(move |cfg| {
+        cfg.nuget.enabled = true;
+        cfg.nuget.proxy = Some(uri.clone());
+        cfg.nuget.autocomplete = format!("{uri}/autocomplete");
+        cfg.curation.internal_namespaces = vec!["corp*".to_string(), String::new()];
+    });
+    let resp = send(
+        &ctx.app,
+        Method::GET,
+        "/nuget/v3/autocomplete?id=public.pkg",
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        upstream.received_requests().await.unwrap_or_default().len(),
+        1
+    );
+}
+
+#[test]
+fn the_host_query_carries_only_protocol_parameters_of_their_shape() {
+    use super::{host_query, is_sem_ver_level, HostQuery};
+    let q = |sem: Option<&'static str>, kind: Option<&'static str>| {
+        host_query(&HostQuery {
+            q: "json",
+            id: None,
+            skip: 0,
+            take: 20,
+            prerelease: true,
+            sem_ver_level: sem,
+            package_type: kind,
+            framework: None,
+        })
+    };
+    assert_eq!(
+        q(Some("2.0.0"), Some("DotnetTool")),
+        "q=json&skip=0&take=20&prerelease=true&semVerLevel=2.0.0&packageType=DotnetTool"
+    );
+    assert_eq!(
+        q(Some("2.0.0&x=y"), Some("a b")),
+        "q=json&skip=0&take=20&prerelease=true"
+    );
+    assert!(
+        is_sem_ver_level("2")
+            && is_sem_ver_level("1.0")
+            && !is_sem_ver_level("1.0.0.0")
+            && !is_sem_ver_level("")
+    );
+}
+
+#[test]
+fn long_sem_ver_levels_and_package_type_names_of_every_allowed_character_are_kept() {
+    use super::{is_package_type, is_sem_ver_level};
+    assert!(is_sem_ver_level("2.0.10000"));
+    assert!(is_package_type("Contoso-Extension_2.v1"));
+    assert!(is_package_type(&"a".repeat(100)) && !is_package_type(&"a".repeat(101)));
+    assert!(!is_package_type("a b") && !is_package_type("a&b=c"));
+}

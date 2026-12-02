@@ -61,6 +61,73 @@ struct SearchParams {
     sem_ver_level: Option<String>,
     /// Autocomplete: the package whose versions are asked for.
     id: Option<String>,
+    #[serde(rename = "packageType")]
+    package_type: Option<String>,
+    /// A target framework filter some self-hosted NuGet servers take: `net8.0`.
+    framework: Option<String>,
+}
+
+/// The query string NORA sends a search or autocomplete host: only the parameters the NuGet search
+/// and autocomplete protocols define, rebuilt from what NORA parsed, with values of the shape the
+/// protocol gives them. Whatever else a client put in its query stays in NORA (#1329): a host is
+/// never sent a term that was not checked against the internal namespaces. `id` is autocomplete's.
+fn host_query(params: &HostQuery<'_>) -> String {
+    let encode = |value: &str| {
+        percent_encoding::utf8_percent_encode(value, percent_encoding::NON_ALPHANUMERIC).to_string()
+    };
+    let mut pairs = Vec::new();
+    if !params.q.is_empty() {
+        pairs.push(format!("q={}", encode(params.q)));
+    }
+    if let Some(id) = params.id {
+        pairs.push(format!("id={}", encode(id)));
+    }
+    pairs.push(format!("skip={}", params.skip));
+    pairs.push(format!("take={}", params.take));
+    if params.prerelease {
+        pairs.push("prerelease=true".to_string());
+    }
+    if let Some(level) = params.sem_ver_level.filter(|v| is_sem_ver_level(v)) {
+        pairs.push(format!("semVerLevel={level}"));
+    }
+    if let Some(kind) = params.package_type.filter(|t| is_package_type(t)) {
+        pairs.push(format!("packageType={kind}"));
+    }
+    if let Some(framework) = params.framework.filter(|f| is_package_type(f)) {
+        pairs.push(format!("framework={}", encode(framework)));
+    }
+    pairs.join("&")
+}
+
+/// What [`host_query`] is built from.
+struct HostQuery<'a> {
+    q: &'a str,
+    id: Option<&'a str>,
+    skip: usize,
+    take: usize,
+    prerelease: bool,
+    sem_ver_level: Option<&'a str>,
+    package_type: Option<&'a str>,
+    framework: Option<&'a str>,
+}
+
+/// A `semVerLevel` as the protocol writes it: `2.0.0`, `2`, `1.0`.
+fn is_sem_ver_level(value: &str) -> bool {
+    let parts: Vec<&str> = value.split('.').collect();
+    parts.len() <= 3
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.len() <= 9 && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// A `packageType` name (`Dependency`, `DotnetTool`, `Contoso-Extension`) or a framework
+/// (`net8.0`): NuGet allows letters, digits, `.`, `_` and `-`, up to the id length.
+fn is_package_type(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 100
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 /// Storage prefix and file suffix for repo index scanning.
@@ -299,9 +366,8 @@ async fn search_query(
     State(state): State<AppState>,
     _headers: HeaderMap,
     Query(params): Query<SearchParams>,
-    raw_query: axum::extract::RawQuery,
 ) -> Response {
-    proxied_search(&state, params, raw_query, Search::Query).await
+    proxied_search(&state, params, Search::Query).await
 }
 
 // ── Autocomplete (proxy to upstream SearchAutocompleteService) ─────────
@@ -309,9 +375,8 @@ async fn search_query(
 async fn autocomplete_query(
     State(state): State<AppState>,
     Query(params): Query<SearchParams>,
-    raw_query: axum::extract::RawQuery,
 ) -> Response {
-    proxied_search(&state, params, raw_query, Search::Autocomplete).await
+    proxied_search(&state, params, Search::Autocomplete).await
 }
 
 /// The two search services NuGet clients call: same flow, own upstream, local index
@@ -395,12 +460,7 @@ pub(super) fn query_names_internal(state: &AppState, raw_qs: &str) -> bool {
 /// Proxy a search to the upstream service with a short timeout (UX-critical path),
 /// local results when there is no upstream, for an internal-namespace term, and as
 /// the stale fallback (R4-T11: was two copies).
-async fn proxied_search(
-    state: &AppState,
-    params: SearchParams,
-    raw_query: axum::extract::RawQuery,
-    kind: Search,
-) -> Response {
+async fn proxied_search(state: &AppState, params: SearchParams, kind: Search) -> Response {
     let query = params.q.unwrap_or_default();
     let skip = params.skip.unwrap_or(0);
     let take = params.take.unwrap_or(20).min(SEARCH_TAKE_MAX);
@@ -425,9 +485,21 @@ async fn proxied_search(
     }
 
     // #68 namespace isolation: never forward a query that names an internal namespace
-    // upstream (dependency confusion) — serve local results only. Every value of the
-    // query string that goes out is checked, `q` terms and `id` alike.
-    let qs = raw_query.0.unwrap_or_default();
+    // upstream (dependency confusion) — serve local results only. The query a host gets is
+    // rebuilt from the protocol's own parameters (#1329), and every value of it that goes out
+    // is checked, `q` terms, `id`, `packageType` and `framework` alike.
+    let qs = host_query(&HostQuery {
+        q: &query,
+        id: id
+            .as_deref()
+            .filter(|_| matches!(kind, Search::Autocomplete)),
+        skip,
+        take,
+        prerelease,
+        sem_ver_level: sem_ver_level.as_deref(),
+        package_type: params.package_type.as_deref(),
+        framework: params.framework.as_deref(),
+    });
     if query_names_internal(state, &qs) {
         return with_json(local().await);
     }
@@ -474,7 +546,7 @@ async fn proxied_search(
             match kind {
                 Search::Query => with_json(filter_search_results(state, rewritten).await),
                 // `?id=` asks for one package's versions (hosted IDs never get here).
-                Search::Autocomplete => match qs.split('&').find_map(|kv| kv.strip_prefix("id=")) {
+                Search::Autocomplete => match id.as_deref() {
                     Some(id) => with_json(filter_autocomplete_versions(state, id, rewritten).await),
                     None => with_json(rewritten.into_bytes()),
                 },

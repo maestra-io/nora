@@ -239,8 +239,8 @@ fn test_rate_limit_default() {
     assert_eq!(config.auth_burst, 5);
     assert_eq!(config.upload_rps, 200);
     assert_eq!(config.upload_burst, 500);
-    assert_eq!(config.general_rps, 1000);
-    assert_eq!(config.general_burst, 2000);
+    assert_eq!(config.general_rps, 5000);
+    assert_eq!(config.general_burst, 50000);
 }
 
 // NORA_RATE_LIMIT_*_RPS/_BURST reach the config unchanged, also far

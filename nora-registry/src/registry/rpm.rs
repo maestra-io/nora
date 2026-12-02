@@ -64,6 +64,12 @@ fn repomd_key(repo: &str) -> String {
     format!("rpm/{repo}/{REPODATA}/repomd.xml")
 }
 
+/// The publish lock of a repository: every upload, delete, reindex and index rebuild of it holds
+/// it, and so does retention while it deletes a version of it.
+pub(crate) fn repo_publish_lock_key(repo: &str) -> String {
+    repomd_key(repo)
+}
+
 /// Validate the `{repo}` segment and the tail path of a package operation.
 /// The storage-key wrapper re-validates centrally; this is edge defence with
 /// format-specific rules (single-segment repo, `.rpm` suffix, reserved dirs).
@@ -706,7 +712,7 @@ impl OsRepo for Rpm {
         sidecar_key(repo, path)
     }
     fn lock_key(repo: &str) -> String {
-        repomd_key(repo)
+        repo_publish_lock_key(repo)
     }
     fn content_type(path: &str) -> &'static str {
         content_type(path)

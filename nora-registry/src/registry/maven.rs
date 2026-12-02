@@ -1390,10 +1390,11 @@ async fn upload(
             // Client uploading a checksum: the stored value is always the server's own, the
             // client's is only compared with it (A017).
             // The lock of the artifact's upload: the comparison and the rollback below
-            // see one upload, never half of a concurrent one.
-            let lock = state.publish_lock(&format!(
-                "maven/{}/{}/maven-metadata.xml",
-                coords.group_path, coords.artifact_id
+            // see one upload, never half of a concurrent one, and the checksum never lands
+            // between the deletions of a version retention is removing (#1298).
+            let lock = state.publish_lock(&artifact_metadata_lock_key(
+                &coords.group_path,
+                &coords.artifact_id,
             ));
             let _guard = lock.lock().await;
             // `deployed`: the checksum was stored with the artifact's upload, so a mismatch is

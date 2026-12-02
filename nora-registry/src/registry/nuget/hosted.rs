@@ -1533,6 +1533,8 @@ pub(super) struct HostedSearchParams {
     sem_ver_level: Option<String>,
     #[serde(rename = "packageType")]
     package_type: Option<String>,
+    /// A target framework filter, passed on to the upstream as the upstream handler takes it.
+    framework: Option<String>,
     /// Autocomplete version-enumeration mode (`?id=`).
     id: Option<String>,
 }
@@ -1555,17 +1557,18 @@ pub(super) async fn autocomplete_query(
     merged_search(state, headers, p, raw, true).await
 }
 
+/// The upstream handlers, which send a host only the protocol's parameters, rebuilt from
+/// `params` (#1329): the window below is shifted through `skip`/`take` there.
 async fn upstream_search(
     state: AppState,
     headers: HeaderMap,
     params: SearchParams,
-    raw: RawQuery,
     names: bool,
 ) -> Response {
     if names {
-        super::autocomplete_query(State(state), Query(params), raw).await
+        super::autocomplete_query(State(state), Query(params)).await
     } else {
-        super::search_query(State(state), headers, Query(params), raw).await
+        super::search_query(State(state), headers, Query(params)).await
     }
 }
 
@@ -1585,6 +1588,8 @@ async fn merged_search(
         prerelease: p.prerelease,
         sem_ver_level: p.sem_ver_level.clone(),
         id: p.id.clone(),
+        package_type: p.package_type.clone(),
+        framework: p.framework.clone(),
     };
 
     // Autocomplete `?id=`: versions of one package, never package IDs.
@@ -1612,7 +1617,7 @@ async fn merged_search(
                 )
             }
             Lookup::NotHosted => {
-                upstream_search(state, headers, upstream_params(p.skip, p.take), raw, names).await
+                upstream_search(state, headers, upstream_params(p.skip, p.take), names).await
             }
             Lookup::Unavailable => unavailable(),
             Lookup::Hosted(pkg) => {
@@ -1663,7 +1668,7 @@ async fn merged_search(
         return with_json(merge_page(&hosted_ids, page, &Value::Null, 0));
     }
     if hits.is_empty() {
-        return upstream_search(state, headers, upstream_params(p.skip, p.take), raw, names).await;
+        return upstream_search(state, headers, upstream_params(p.skip, p.take), names).await;
     }
 
     // Paging over hosted ++ upstream: hosted rows fill the front, upstream gets the
@@ -1672,12 +1677,10 @@ async fn merged_search(
     let up_take = take - page.len();
     // take=0 is not honoured by every upstream; ask for one row and drop it.
     let ask = up_take.max(1);
-    let qs = with_paging(raw.0.as_deref().unwrap_or(""), up_skip, ask);
     let resp = upstream_search(
         state,
         headers,
         upstream_params(Some(up_skip), Some(ask)),
-        RawQuery(Some(qs)),
         names,
     )
     .await;
@@ -1712,21 +1715,6 @@ async fn hosted_name_matches(state: &AppState, q: &str) -> bool {
     index(state)
         .await
         .is_ok_and(|map| map.read().keys().any(|id| id.contains(q.as_str())))
-}
-
-/// Replace `skip`/`take` in a raw query string, keeping every other pair verbatim.
-fn with_paging(raw: &str, skip: usize, take: usize) -> String {
-    let mut pairs: Vec<String> = raw
-        .split('&')
-        .filter(|kv| {
-            let k = kv.split('=').next().unwrap_or("");
-            !kv.is_empty() && !k.eq_ignore_ascii_case("skip") && !k.eq_ignore_ascii_case("take")
-        })
-        .map(str::to_string)
-        .collect();
-    pairs.push(format!("skip={skip}"));
-    pairs.push(format!("take={take}"));
-    pairs.join("&")
 }
 
 /// One response page: `page` (hosted rows already sliced) then up to `up_take` upstream
@@ -2989,15 +2977,6 @@ mod tests {
             Some("1.0.2147483647")
         );
         assert_eq!(normalize_version("1.0.2147483648"), None);
-    }
-
-    #[test]
-    fn with_paging_replaces_only_skip_and_take() {
-        assert_eq!(
-            with_paging("q=a%20b&skip=5&Take=20&semVerLevel=2.0.0", 0, 3),
-            "q=a%20b&semVerLevel=2.0.0&skip=0&take=3"
-        );
-        assert_eq!(with_paging("", 1, 2), "skip=1&take=2");
     }
 
     #[test]

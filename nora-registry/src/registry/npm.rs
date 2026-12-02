@@ -2912,7 +2912,7 @@ async fn upstream_metadata(
                 // LOCK-SAFE: the package lock retention holds while it prunes this cache.
                 let lock = state.publish_lock(&package_lock_key(name));
                 let _guard = lock.lock().await;
-                if let Err(e) = cache_upstream_document(
+                if let Err(e) = put_without_validators(
                     &state.storage,
                     name,
                     cache_key,
@@ -3081,10 +3081,14 @@ async fn refetch_metadata(
             // 304 does not confirm that body (#1064). No record (a copy from before provenance)
             // contradicts nothing.
             let origin = origin_of(proxy_url);
+            // Whether the stored bytes had a record at the check: the confirmation is written
+            // only while the record still reads as it did then (#1295).
+            let mut had_record = false;
             let confirm = unchanged
                 && match &cached {
                     Ok(body) => match state.storage.get(&origin_key(seed_key)).await {
                         Ok(record) => {
+                            had_record = true;
                             record.as_ref() == provenance_record(&origin, body).as_bytes()
                         }
                         Err(crate::storage::StorageError::NotFound) => true,
@@ -3105,7 +3109,12 @@ async fn refetch_metadata(
                 let storage = state.storage.clone();
                 let key_clone = key.to_string();
                 let asked_with = validators.clone();
+                let lock = state.publish_lock(&package_lock_key(name));
                 state.cache_writes.spawn("npm", async move {
+                    // LOCK-SAFE: tokio mutex, the one every write of the package's cached
+                    // documents holds: the check and the write are one step (#1295). Nothing
+                    // else is locked under it.
+                    let _guard = lock.lock().await;
                     let now = read_validators(&storage, &key_clone)
                         .await
                         .unwrap_or_default();
@@ -3151,15 +3160,31 @@ async fn refetch_metadata(
                     }
                     if confirm {
                         // Only the sidecar is written, and only while it still holds what the
-                        // 304 was asked with (#1064).
+                        // 304 was asked with (#1064) and the record of the stored bytes still
+                        // names the body served, or is still absent (#1295): a writer that
+                        // replaced the body left a record of its own.
                         let storage = state.storage.clone();
                         let key_clone = key.to_string();
                         let asked_with = validators.clone();
+                        let served = provenance_record(&origin, &cached);
+                        let lock = state.publish_lock(&package_lock_key(name));
                         state.cache_writes.spawn("npm", async move {
+                            // LOCK-SAFE: tokio mutex, the one every write of the package's
+                            // cached documents holds: the checks and the write are one step
+                            // (#1295). Nothing else is locked under it.
+                            let _guard = lock.lock().await;
                             let now = read_validators(&storage, &key_clone)
                                 .await
                                 .unwrap_or_default();
-                            if same_copy(&now, &asked_with) {
+                            if !same_copy(&now, &asked_with) {
+                                return;
+                            }
+                            let names_served = match storage.get(&origin_key(&key_clone)).await {
+                                Ok(record) => record.as_ref() == served.as_bytes(),
+                                Err(crate::storage::StorageError::NotFound) => !had_record,
+                                Err(_) => false,
+                            };
+                            if names_served {
                                 crate::registry::mark_revalidated(&storage, "npm", &key_clone)
                                     .await;
                             }
@@ -3171,8 +3196,16 @@ async fn refetch_metadata(
                     // Body gone (GC, retention, corruption). Delete the stale
                     // validator sidecar so the next revalidation cycle does a
                     // full unconditional fetch instead of looping on 304 (#867).
-                    let vkey = validators_key(key);
-                    let _ = state.storage.delete(&vkey).await;
+                    // Under the package lock and only while the body is still gone: a writer
+                    // that stored a body and its validators meanwhile keeps them (#1295).
+                    // LOCK-SAFE: tokio mutex, the one every write of the package's cached
+                    // documents holds. Nothing else is locked under it. CANCEL-SAFETY: dropped
+                    // while waiting, it deletes nothing; the next 304 for a gone body clears it.
+                    let lock = state.publish_lock(&package_lock_key(name));
+                    let _guard = lock.lock().await;
+                    if state.storage.stat(key).await.is_none() {
+                        let _ = state.storage.delete(&validators_key(key)).await;
+                    }
                     tracing::warn!(
                         key = %key,
                         "304 but cached body missing; cleared validators for full refetch"
@@ -4953,6 +4986,24 @@ fn packument_times(data: &[u8]) -> serde_json::Map<String, serde_json::Value> {
 /// `npm/<name>/upstream/`, with its provenance; the packument also with its
 /// [`dates_key`] companion. A failed companion write only costs a read of the packument
 /// later.
+/// Cache a document that came without validators (a first fetch), with its record. A sidecar
+/// left is another body's, and a 304 for it would confirm this one, so it goes first: a reader
+/// in between finds the old body without validators and asks the upstream unconditionally
+/// (#1295). Under [`package_lock_key`].
+async fn put_without_validators(
+    storage: &crate::Storage,
+    name: &str,
+    key: &str,
+    data: Bytes,
+    origin: &str,
+) -> Result<(), crate::storage::StorageError> {
+    match storage.delete(&validators_key(key)).await {
+        Ok(()) | Err(crate::storage::StorageError::NotFound) => {}
+        Err(e) => return Err(e),
+    }
+    cache_upstream_document(storage, name, key, data, origin).await
+}
+
 async fn cache_upstream_document(
     storage: &crate::Storage,
     name: &str,
@@ -5088,17 +5139,23 @@ async fn npm_release_times(
         // packument is not sent back to the upstream.
         if let Some(rewritten) = rewrite_for_nora(state, &data, proxy_url, name, Links::Stored) {
             let rewritten = Bytes::from(rewritten);
-            // LOCK-SAFE: the package lock retention holds while it prunes this cache.
+            // The write is a task of its own, awaited: the date is readable on this request, and
+            // a request dropped meanwhile leaves the write to finish whole (#1295).
             let lock = state.publish_lock(&package_lock_key(name));
-            let _guard = lock.lock().await;
-            let _ = cache_upstream_document(
-                &state.storage,
-                name,
-                &key,
-                rewritten.clone(),
-                &origin_of(proxy_url),
-            )
-            .await;
+            let storage = state.storage.clone();
+            let (owned_name, body, origin) =
+                (name.to_string(), rewritten.clone(), origin_of(proxy_url));
+            let (done, written) = tokio::sync::oneshot::channel();
+            state.cache_writes.spawn("npm", async move {
+                // LOCK-SAFE: the package lock retention holds while it prunes this cache, the
+                // one every write of the package's cached documents holds. Nothing else is
+                // locked under it.
+                let _guard = lock.lock().await;
+                let _ = put_without_validators(&storage, &owned_name, &key, body, &origin).await;
+                let _ = done.send(());
+            });
+            // CANCEL-SAFETY: only waits for the task; dropped, the write runs on.
+            let _ = written.await;
             stored = Some(rewritten);
         }
     }
@@ -6787,3 +6844,7 @@ mod memory_tests;
 /// #1064 round 3 (upstream 1.4.7) on the fork refetch path.
 #[cfg(test)]
 mod revalidation_1064;
+
+/// The writes of one cached document and the 304 that confirms it (upstream 1.4.8, #1295).
+#[cfg(test)]
+mod meta_writes_tests;

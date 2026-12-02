@@ -51,6 +51,8 @@ clap = { version = "4", features = ["derive"] }
 tar = "0.4"
 flate2 = "1.1"
 indicatif = "0.18"
+# HTTP-date in its three forms (RFC 9110 5.6.7) for If-Modified-Since (#1315); already in the graph through hyper.
+httpdate = "1"
 # Calendar math for NORA's dates (src/datetime.rs); years up to ±262143, as before #1282.
 time = { version = "0.3", default-features = false, features = ["std", "large-dates"] }
 thiserror = "2"
@@ -96,9 +98,9 @@ rand = "0.8"
 mimalloc = { version = "0.1", features = ["no_thp"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
-# flock(2) on the local backend's staging lock, without unsafe; already in the tree
-# through tempfile.
-rustix = { version = "1", default-features = false, features = ["std", "fs"] }
+# flock(2) on the local backend's staging lock and setrlimit(2) for the open-file limit at
+# startup (#1321), without unsafe; already in the tree through tempfile.
+rustix = { version = "1", default-features = false, features = ["std", "fs", "process"] }
 
 [dev-dependencies]
 # Paused clock for the tests of timers measured in seconds and minutes.
