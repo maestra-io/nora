@@ -8571,3 +8571,170 @@ async fn a_token_realm_off_the_upstreams_origin_is_refused() {
     }
     assert!(other.received_requests().await.unwrap().is_empty());
 }
+
+/// Pushes an image of one config blob (`salt` makes it unique) and returns its manifest and the
+/// config's digest. The upload continues where the registry's `Location` sends it.
+async fn push_salted_image(
+    app: &axum::Router,
+    name: &str,
+    tag: &str,
+    salt: &str,
+) -> (Vec<u8>, String) {
+    let config = serde_json::to_vec(&serde_json::json!({ "salt": salt })).unwrap();
+    let digest = format!("sha256:{}", hex::encode(sha2::Sha256::digest(&config)));
+    let started = send(
+        app,
+        Method::POST,
+        &format!("/v2/{name}/blobs/uploads/"),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(
+        started.status(),
+        StatusCode::ACCEPTED,
+        "start upload {name}"
+    );
+    let location = started.headers()[header::LOCATION]
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        location.starts_with(&format!("/v2/{name}/blobs/uploads/")),
+        "{name}: upload continues at {location}"
+    );
+    let sep = if location.contains('?') { '&' } else { '?' };
+    let put = send(
+        app,
+        Method::PUT,
+        &format!("{location}{sep}digest={digest}"),
+        Body::from(config.clone()),
+    )
+    .await;
+    assert_eq!(put.status(), StatusCode::CREATED, "config blob {name}");
+    let manifest = serde_json::to_vec(&serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+        "config": {
+            "mediaType": "application/vnd.oci.image.config.v1+json",
+            "size": config.len(),
+            "digest": digest
+        },
+        "layers": []
+    }))
+    .unwrap();
+    let put = send(
+        app,
+        Method::PUT,
+        &format!("/v2/{name}/manifests/{tag}"),
+        Body::from(manifest.clone()),
+    )
+    .await;
+    assert_eq!(put.status(), StatusCode::CREATED, "manifest {name}:{tag}");
+    (manifest, digest)
+}
+
+/// GET a path; the status and the body.
+async fn get_bytes(app: &axum::Router, uri: &str) -> (StatusCode, Vec<u8>) {
+    let resp = send(app, Method::GET, uri, Body::empty()).await;
+    let status = resp.status();
+    (status, body_bytes(resp).await.to_vec())
+}
+
+/// Upstream 1.4.4 (GHSA-wh2m-j55g-27ch) `a_push_under_a_registry_host_or_prefix_is_its_own_repository`,
+/// adapted to the fork's write gate (R4-R11, A011): a push under a registry host no upstream
+/// serves is refused (400) and one under an upstream prefix is the upstream's pull-through (403),
+/// so neither lands anywhere. What stays from upstream: a push answers the name it was pushed as
+/// and never a name behind a registry host (`quay.io/lib/x` is not `lib/x`), a dropped first
+/// segment is never a name, and the `_/` storage of qualified pushes is not a name a client can ask for.
+#[tokio::test]
+async fn a_push_answers_only_the_name_it_was_pushed_as() {
+    use crate::config::DockerUpstream;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let upstream = MockServer::start().await;
+    Mock::given(wiremock::matchers::any())
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&upstream)
+        .await;
+    let url = upstream.uri();
+    let entry = |namespace: &str, prefix: Option<&str>| DockerUpstream {
+        url: url.clone(),
+        auth: None,
+        auth_env: None,
+        namespace: Some(namespace.to_string()),
+        prefix: prefix.map(str::to_string),
+        namespaces: Vec::new(),
+        trust_upstream_dates: false,
+        date_token_file: None,
+        token_hosts: Vec::new(),
+    };
+    let upstreams = vec![entry("docker.io", None), entry("hubmirror", Some("hub"))];
+    let ctx = create_test_context_with_config(move |cfg| cfg.docker.upstreams = upstreams);
+    let app = &ctx.app;
+
+    let rows: [(&str, &[&str]); 2] = [
+        ("zzz/other/img", &["other/img"]),
+        ("lib/x", &["quay.io/lib/x"]),
+    ];
+    for (pushed_as, others) in rows {
+        let (manifest, config) = push_salted_image(app, pushed_as, "v1", pushed_as).await;
+        let (status, body) = get_bytes(app, &format!("/v2/{pushed_as}/manifests/v1")).await;
+        assert_eq!(
+            (status, body),
+            (StatusCode::OK, manifest.clone()),
+            "{pushed_as}"
+        );
+        let (status, _) = get_bytes(app, &format!("/v2/{pushed_as}/blobs/{config}")).await;
+        assert_eq!(status, StatusCode::OK, "{pushed_as} reads its own blob");
+        for other in others {
+            let (status, body) = get_bytes(app, &format!("/v2/{other}/manifests/v1")).await;
+            assert_ne!(
+                body, manifest,
+                "{other} answered with the push to {pushed_as}"
+            );
+            assert_ne!(status, StatusCode::OK, "{other}: nothing was pushed there");
+            let (status, _) = get_bytes(app, &format!("/v2/{other}/blobs/{config}")).await;
+            assert_ne!(status, StatusCode::OK, "{other} served {pushed_as}'s blob");
+        }
+    }
+
+    // Fork policy: no push lands under an unserved host (R4-R11) or an upstream prefix (A011).
+    for (name, status) in [
+        ("quay.io/org/img", StatusCode::BAD_REQUEST),
+        ("hub/acme/tool", StatusCode::FORBIDDEN),
+    ] {
+        let resp = send(
+            app,
+            Method::POST,
+            &format!("/v2/{name}/blobs/uploads/"),
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(resp.status(), status, "{name}");
+    }
+
+    // The storage of qualified pushes is not a name, and neither is a host with `..` in it.
+    for uri in [
+        "/v2/_/quay.io/org/img/manifests/v1",
+        "/v2/x..y/team/app/manifests/t",
+    ] {
+        assert_eq!(
+            get_bytes(app, uri).await.0,
+            StatusCode::BAD_REQUEST,
+            "{uri}"
+        );
+    }
+
+    let (_, catalog) = get_bytes(app, "/v2/_catalog").await;
+    let catalog: serde_json::Value = serde_json::from_slice(&catalog).unwrap();
+    let repos: Vec<&str> = catalog["repositories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r.as_str())
+        .collect();
+    for name in ["zzz/other/img", "lib/x"] {
+        assert!(repos.contains(&name), "{name} not in {repos:?}");
+    }
+    assert!(!repos.contains(&"other/img"), "{repos:?}");
+}
