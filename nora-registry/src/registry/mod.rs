@@ -3025,7 +3025,8 @@ pub(crate) fn spawn_cache_body(
     body: ProxyBody,
 ) {
     let state = state.clone();
-    tokio::spawn(async move {
+    let writes = state.cache_writes.clone();
+    writes.spawn(registry, async move {
         match body.cache(&state, &key, true).await {
             Ok(true) => state.repo_index.invalidate(registry),
             Ok(false) => {}
@@ -3086,7 +3087,8 @@ impl CachedArtifact {
                         .with_label_values(&["get", "integrity_fail"])
                         .inc();
                     if !internal {
-                        tokio::spawn(async move {
+                        let writes = state.cache_writes.clone();
+                        writes.spawn(registry, async move {
                             drop_proxied_copy(&state, registry, &heal_key).await;
                         });
                     }

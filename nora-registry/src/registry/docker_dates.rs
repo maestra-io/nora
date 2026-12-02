@@ -85,7 +85,8 @@ pub(super) async fn published_at(
         let Ok(dates) = tokio::time::timeout(TIMEOUT, walk.clone()).await else {
             let (state, url, name) = (state.clone(), upstream.url.clone(), name.to_owned());
             let (digest, manifest) = (digest.to_owned(), manifest.to_vec());
-            tokio::spawn(async move {
+            let writes = state.cache_writes.clone();
+            writes.spawn("docker", async move {
                 if let Some(at) = walk.await.and_then(|dates| date_of(&dates, &digest)) {
                     super::docker::quarantine_dated(
                         &state,

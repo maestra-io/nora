@@ -661,7 +661,8 @@ async fn handle(
             let cap = state.config.server.proxy_max_buffered();
             if fetched && (is_zip || cap.is_none_or(|cap| data.len() <= cap)) {
                 let (state, key, body) = (state.clone(), storage_key.clone(), data.clone());
-                tokio::spawn(async move {
+                let writes = state.cache_writes.clone();
+                writes.spawn("go", async move {
                     match body.cache(&state, &key, is_immutable).await {
                         Ok(true) => state.repo_index.invalidate("go"),
                         Ok(false) => {}

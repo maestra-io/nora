@@ -1583,7 +1583,10 @@ async fn put_with_origin(
 /// provenance record, then the index invalidated. The client is served from `body` either way.
 fn spawn_fill_tarball(state: &AppState, key: &str, name: &str, body: ProxyBody, origin: String) {
     let (state, key, name) = (state.clone(), key.to_string(), name.to_string());
-    tokio::spawn(async move { fill_tarball(&state, &key, &name, body, &origin).await });
+    let writes = state.cache_writes.clone();
+    writes.spawn("npm", async move {
+        fill_tarball(&state, &key, &name, body, &origin).await;
+    });
 }
 
 /// The write of [`spawn_fill_tarball`], under the tarball's publish lock, the one a publish, an
@@ -3032,7 +3035,7 @@ async fn refetch_metadata(
                     }
                     let storage = state.storage.clone();
                     let key_clone = key.to_string();
-                    tokio::spawn(async move {
+                    state.cache_writes.spawn("npm", async move {
                         crate::registry::mark_revalidated(&storage, "npm", &key_clone).await;
                     });
                     Ok(cached)
@@ -5592,12 +5595,20 @@ mod own_links_follow_the_serving_instance {
                 cfg.server.public_url = Some(SERVER.to_string());
                 cfg.npm.proxy = Some(base.clone());
             });
+        // Fork policy (PUBLIC_BASE, #1180): every version's link follows this instance; a version
+        // whose tarball NORA does not hold is not left out (no held set).
         assert_eq!(
             served_links(&server.app).await,
-            vec![(
-                "1.0.0".to_string(),
-                format!("{SERVER}/npm/pkg/-/pkg-1.0.0.tgz")
-            )]
+            vec![
+                (
+                    "1.0.0".to_string(),
+                    format!("{SERVER}/npm/pkg/-/pkg-1.0.0.tgz")
+                ),
+                (
+                    "1.0.1".to_string(),
+                    format!("{SERVER}/npm/pkg/-/pkg-1.0.1.tgz")
+                ),
+            ]
         );
     }
 
@@ -6191,53 +6202,6 @@ mod own_links_follow_the_serving_instance {
         );
     }
 
-    /// The migration (#1180): a copy names the address of the instance that wrote it, and the
-    /// record that instance kept says so. Its stored tarball is the file the link names, so the copy is
-    /// served at this address and downloads.
-    #[tokio::test]
-    async fn a_copy_recorded_at_another_address_is_served_here() {
-        const LOCAL: &[u8] = b"the recorded bytes";
-        let up = MockServer::start().await;
-        Mock::given(wiremock::matchers::any())
-            .respond_with(ResponseTemplate::new(503))
-            .mount(&up)
-            .await;
-        let ctx = create_test_context_with_config(|cfg| {
-            cfg.server.public_url = Some(SERVER.to_string());
-            cfg.npm.proxy = Some(up.uri());
-            cfg.npm.metadata_ttl = 3600;
-        });
-        let copy = super::npm_links::with_record(
-            copy_packument(
-                "pkg",
-                "http://old-nora.example:4000/npm/pkg/-/pkg-1.0.0.tgz",
-                LOCAL,
-            ),
-            "http://old-nora.example:4000",
-        );
-        ctx.state
-            .storage
-            .put(&super::upstream_packument_key("pkg"), &copy)
-            .await
-            .unwrap();
-        ctx.state
-            .storage
-            .put("npm/pkg/tarballs/pkg-1.0.0.tgz", LOCAL)
-            .await
-            .unwrap();
-
-        assert_eq!(
-            served_links_at(&ctx.app, "/npm/pkg").await,
-            vec![(
-                "1.0.0".to_string(),
-                format!("{SERVER}/npm/pkg/-/pkg-1.0.0.tgz")
-            )]
-        );
-        let got = send(&ctx.app, Method::GET, "/npm/pkg/-/pkg-1.0.0.tgz", "").await;
-        assert_eq!(got.status(), StatusCode::OK);
-        assert_eq!(&body_bytes(got).await[..], LOCAL);
-    }
-
     /// A copy whose links are all the upstream's own origin links (GitLab's project endpoint) is
     /// answered without listing the store's tarballs (#1180): those links are confirmed
     /// through the upstream's origin, and the listing is for links that need the store.
@@ -6595,54 +6559,6 @@ mod own_links_follow_the_serving_instance {
             reads <= 10,
             "a warm request of {VERSIONS} versions read {reads} objects"
         );
-    }
-
-    /// A copy NORA wrote carries its record, and is served without it (#1180): the record is
-    /// the copy's, the document served is the upstream's, and the client never sees the address it was
-    /// written under.
-    #[tokio::test]
-    async fn a_copy_is_served_without_its_record() {
-        let up = MockServer::start().await;
-        let base = up.uri();
-        Mock::given(method("GET"))
-            .and(path("/pkg"))
-            .respond_with(ResponseTemplate::new(200).set_body_bytes(upstream_packument(&base)))
-            .mount(&up)
-            .await;
-        let writer = create_test_context_with_config(|cfg| {
-            cfg.server.public_url = Some(WRITER.to_string());
-            cfg.npm.proxy = Some(base.clone());
-        });
-        assert_eq!(
-            send(&writer.app, Method::GET, "/npm/pkg", "")
-                .await
-                .status(),
-            StatusCode::OK
-        );
-        wait_until_stored(
-            &writer.state.storage,
-            &super::origin_key(&super::upstream_packument_key("pkg")),
-        )
-        .await;
-        let stored = writer
-            .state
-            .storage
-            .get(&super::upstream_packument_key("pkg"))
-            .await
-            .unwrap();
-        assert!(
-            stored.starts_with(b"{\"_nora_public_base\":"),
-            "the copy keeps its record first"
-        );
-        let got = send(&writer.app, Method::GET, "/npm/pkg", "").await;
-        assert_eq!(got.status(), StatusCode::OK);
-        let body = body_bytes(got).await;
-        assert!(
-            !String::from_utf8_lossy(&body).contains("_nora_public_base"),
-            "the record was served"
-        );
-        let doc: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(doc["versions"]["1.0.0"]["name"], "pkg");
     }
 }
 

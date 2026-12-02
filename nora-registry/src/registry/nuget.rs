@@ -841,7 +841,8 @@ fn refresh_in_background(state: &AppState, storage_key: &str, url: &str) {
     let state = state.clone();
     let storage_key = storage_key.to_string();
     let url = url.to_string();
-    tokio::spawn(async move {
+    let writes = state.cache_writes.clone();
+    writes.spawn("nuget", async move {
         match refresh_metadata(&state, &storage_key, &url, None).await {
             Ok(_) => {}
             Err(ProxyError::NotFound) => {
@@ -1844,7 +1845,8 @@ async fn hidden_versions(
                 let hidden = e.hidden.clone();
                 if refresh_behind {
                     let (state, id) = (state.clone(), id.to_string());
-                    tokio::spawn(async move {
+                    let writes = state.cache_writes.clone();
+                    writes.spawn("nuget", async move {
                         let (hidden, known) =
                             compute_hidden_versions(&state, &id, last_page_only, None).await;
                         remember_hidden(&state, (id, last_page_only), curation, hidden, known);
@@ -1926,7 +1928,9 @@ async fn compute_hidden_versions(
             let known = leaf_versions(&leaves);
             if listed.is_subset(&known) {
                 let (bg, key, path) = (state.clone(), index_key.clone(), index_path.clone());
-                tokio::spawn(async move { fetch_registration_doc(&bg, &key, &path).await });
+                state.cache_writes.spawn("nuget", async move {
+                    let _ = fetch_registration_doc(&bg, &key, &path).await;
+                });
                 return (hidden_leaves(state, id, &leaves).await, known);
             }
         }

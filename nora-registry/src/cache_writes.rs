@@ -118,7 +118,34 @@ mod every_write_is_counted_tests {
     /// Where a registry handler may start a task that is not a counted cache write: (file,
     /// function, why). Empty: every task a handler starts after its response writes or
     /// deletes cache, and goes through [`super::CacheWrites`] so a stop waits for it.
-    const ALLOWED: &[(&str, &str, &str)] = &[];
+    const ALLOWED: &[(&str, &str, &str)] = &[
+        // Fork: tasks whose handle a request joins or aborts; the writes they lead to are counted.
+        (
+            "deb_proxy.rs",
+            "ensure_suite",
+            "a suite build the request joins; a stopped build is redone by the next request",
+        ),
+        (
+            "docker_dates.rs",
+            "walk",
+            "a shared date walk whose answer is kept in memory; its dated writes are counted",
+        ),
+        (
+            "mod.rs",
+            "fill_detached",
+            "the fetch of a single-flight fill the request awaits; its cache write is counted",
+        ),
+        (
+            "mod.rs",
+            "proxy_stream_artifact",
+            "a live stream's fetch, aborted with its request; its cache write is spawn_cache_body",
+        ),
+        (
+            "upstream_dates.rs",
+            "dates",
+            "a shared date lookup the requests join; it answers from memory",
+        ),
+    ];
 
     const STARTS: &[&str] = &["tokio::spawn(", "tokio::task::spawn("];
 
@@ -134,9 +161,11 @@ mod every_write_is_counted_tests {
             if line.trim() == "#[cfg(test)]" {
                 if let Some(next) = lines[i + 1..].iter().find(|l| !l.trim().starts_with("#[")) {
                     let body = next.trim_start();
-                    if body.starts_with("mod ")
+                    if (body.starts_with("mod ")
                         || body.starts_with("pub mod ")
-                        || body.starts_with("pub(crate) mod ")
+                        || body.starts_with("pub(crate) mod "))
+                        // Fork: `mod x;` is a test file of its own, skipped by its name below.
+                        && !body.trim_end().ends_with(';')
                     {
                         let indent = &next[..next.len() - body.len()];
                         let close = format!("{indent}}}");
@@ -166,15 +195,49 @@ mod every_write_is_counted_tests {
         found
     }
 
+    /// Fork: the `x.rs` files of `dir` declared as `#[cfg(test)] mod x;` (with any attributes
+    /// between) by a file of `dir`: test modules kept in files of their own.
+    fn test_file_modules(dir: &std::path::Path) -> Vec<String> {
+        let mut names = Vec::new();
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|e| e != "rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            let lines: Vec<&str> = text.lines().map(str::trim).collect();
+            for (i, line) in lines.iter().enumerate() {
+                if *line != "#[cfg(test)]" {
+                    continue;
+                }
+                let Some(decl) = lines[i + 1..].iter().find(|l| !l.starts_with("#[")) else {
+                    continue;
+                };
+                let decl = decl
+                    .trim_start_matches("pub(crate) ")
+                    .trim_start_matches("pub ");
+                if let Some(name) = decl.strip_prefix("mod ").and_then(|d| d.strip_suffix(';')) {
+                    names.push(format!("{name}.rs"));
+                }
+            }
+        }
+        names
+    }
+
     /// A task a registry handler starts is a counted cache write, or is listed with why.
     #[test]
     fn a_registry_handler_starts_no_uncounted_task() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/registry");
+        let test_files = test_file_modules(&dir);
         let mut found = Vec::new();
         for entry in std::fs::read_dir(&dir).unwrap() {
             let path = entry.unwrap().path();
             if path.extension().is_some_and(|e| e == "rs") {
                 let name = path.file_name().unwrap().to_string_lossy().to_string();
+                // Fork: tests live in files of their own, declared `#[cfg(test)] mod x;`.
+                if test_files.contains(&name) {
+                    continue;
+                }
                 found.extend(starts_in(&name, &std::fs::read_to_string(&path).unwrap()));
             }
         }

@@ -1143,7 +1143,8 @@ async fn download(
                 if fetched {
                     let (state, key, body) = (state.clone(), key.clone(), data.clone());
                     let immutable = !is_mutable_maven_path(&path);
-                    tokio::spawn(async move {
+                    let writes = state.cache_writes.clone();
+                    writes.spawn("maven", async move {
                         match body.cache(&state, &key, immutable).await {
                             Ok(true) => state.repo_index.invalidate("maven"),
                             Ok(false) => {}
