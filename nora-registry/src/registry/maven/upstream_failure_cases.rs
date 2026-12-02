@@ -407,7 +407,7 @@ mod google_dates {
 /// and both name the upstream the client was sending to.
 #[tokio::test]
 async fn an_open_upstream_never_shows_its_userinfo() {
-    use crate::url_userinfo::check::{holds_no_secret, same_target};
+    use crate::url_userinfo::check::holds_no_secret;
     for (form, secrets) in crate::url_userinfo::FORMS {
         // Refused at once: nothing listens on port 9 of the loopback.
         let url = form
@@ -428,11 +428,8 @@ async fn an_open_upstream_never_shows_its_userinfo() {
         assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{form}");
         let body = String::from_utf8(body_bytes(resp).await.to_vec()).unwrap();
         holds_no_secret(&body, form, secrets);
-        let named = body
-            .strip_prefix("upstream maven:")
-            .and_then(|rest| rest.strip_suffix(" temporarily unavailable"))
-            .unwrap_or_else(|| panic!("{form}: {body}"));
-        same_target(named, &url);
+        // Fork policy: the circuit-open 503 names only the registry, never the upstream's address.
+        assert_eq!(body, "upstream maven temporarily unavailable", "{form}");
 
         let metrics = send(&ctx.app, Method::GET, "/metrics", "").await;
         let metrics = String::from_utf8(body_bytes(metrics).await.to_vec()).unwrap();

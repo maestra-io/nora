@@ -1188,8 +1188,18 @@ mod tests {
                 .map(str::to_string)
                 .collect()
         };
+        // Fork: Helm, Alpine, GitHub and HashiCorp releases have no UI page, so no sidebar entry.
+        let no_page = [
+            RegistryType::Helm,
+            RegistryType::Apk,
+            RegistryType::Github,
+            RegistryType::Hashicorp,
+        ];
         let names = |set: &HashSet<RegistryType>| -> HashSet<String> {
-            set.iter().map(|r| r.as_str().to_string()).collect()
+            set.iter()
+                .filter(|r| !no_page.contains(r))
+                .map(|r| r.as_str().to_string())
+                .collect()
         };
 
         let all = enabled_set(RegistryType::all());

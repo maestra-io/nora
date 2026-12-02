@@ -246,13 +246,8 @@ pub async fn api_dashboard(
 /// The query is dropped too: a configured address may carry a secret query parameter.
 fn shown_address(url: &str) -> Option<String> {
     let shown = crate::url_userinfo::for_dashboard(url)?;
-    Some(match reqwest::Url::parse(&shown) {
-        Ok(mut u) => {
-            u.set_query(None);
-            u.to_string()
-        }
-        Err(_) => shown.into_owned(),
-    })
+    // Cut by hand, not re-serialised: the address shows as the operator wrote it.
+    Some(shown.split('?').next().unwrap_or_default().to_string())
 }
 
 /// Build the dashboard JSON payload.
@@ -2357,7 +2352,13 @@ mod tests {
                 "{name}: no stat per version: {ops:?}"
             );
             assert_eq!(ops.get("list"), list, "{name}: {ops:?}");
-            assert_eq!(ops.get("list_with_meta"), Some(&1), "{name}: {ops:?}");
+            // #1172: npm and Go list as read; that is their one listing with metadata.
+            let with_meta = if name == "npm" || name == "go" {
+                "list_with_meta_as_read"
+            } else {
+                "list_with_meta"
+            };
+            assert_eq!(ops.get(with_meta), Some(&1), "{name}: {ops:?}");
             if name != "docker" {
                 assert!(ops.get("get").is_none_or(|g| *g <= get), "{name}: {ops:?}");
             }
@@ -2799,13 +2800,15 @@ mod root_listing_tests {
             ops.reset();
             let html = page(uri).await;
             assert!(html.contains(file), "{uri} shows {file}");
-            for method in ["list", "list_with_meta"] {
+            // #1172: a Go version page lists through `list_with_meta_as_read`.
+            let methods = ["list", "list_with_meta", "list_with_meta_as_read"];
+            for method in methods {
                 for root in ["maven/", "go/", "maven/org/", "go/github.com/"] {
                     assert_eq!(ops.calls(method, root), 0, "{uri}: {method} {root}");
                 }
             }
             assert!(
-                ops.calls("list", prefix) + ops.calls("list_with_meta", prefix) > 0,
+                methods.iter().map(|m| ops.calls(m, prefix)).sum::<usize>() > 0,
                 "{uri} lists {prefix}"
             );
         }

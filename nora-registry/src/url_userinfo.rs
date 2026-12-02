@@ -603,6 +603,21 @@ mod one_judge_tests {
             "free text: pinned to FORMS against the parser",
         ),
         (
+            "curation.rs",
+            "parse",
+            "the @ of a curation package spec, not an address",
+        ),
+        (
+            "registry/npm.rs",
+            "rewrite_upstream_tarball_links",
+            "the upstream's address searched for in a packument, not shown",
+        ),
+        (
+            "ui/setup.rs",
+            "render_setup_page",
+            "NORA's own public URL, not an upstream",
+        ),
+        (
             "main.rs",
             "parse_explain_spec",
             "the @ of a package spec, not an address",

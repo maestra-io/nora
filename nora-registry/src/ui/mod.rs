@@ -1941,7 +1941,11 @@ mod listing_cost_tests {
                 format!("ansible/download/community-general-1.0.{k}.tar.gz"),
                 3500 + k,
             ));
-            files.push(sized(format!("terraform/aws/5.0.{k}.zip"), 3600 + k));
+            // Fork: the Terraform page reads `terraform/download/<name>/<version>/`.
+            files.push(sized(
+                format!("terraform/download/aws/5.0.{k}/aws_5.0.{k}.zip"),
+                3600 + k,
+            ));
             files.push(sized(format!("raw/tools/file-{k}.bin"), 3700 + k));
             files.push(sized(format!("raw/tools/sub/part-{k}.bin"), 3800 + k));
         }
@@ -2143,6 +2147,8 @@ mod listing_cost_tests {
                 .unwrap();
         }
         let shown = pages(&create_test_context_with_storage(storage).state).await;
+        // Fork: Go directory rows come from the fork's index_dir_listing, so their counts and
+        // sizes differ from upstream's snapshot.
         insta::assert_json_snapshot!("ui_listing_pages", shown);
     }
 
@@ -2252,14 +2258,8 @@ mod listing_cost_tests {
             .unwrap();
 
         let detail = get_go_detail(&storage, "example.com/m", true, true).await;
-        assert_eq!(
-            rows(&detail),
-            [
-                row("v2.0.0", 0, "just now", false),
-                row("v1.1.0", 11, "just now", true),
-                row("v1.0.0", 6, "just now", true),
-            ]
-        );
+        // Fork policy R4-P11: no read falls back to `_at_`, so only the current form shows.
+        assert_eq!(rows(&detail), [row("v1.1.0", 11, "just now", true),]);
     }
 
     /// Characters `object_store` percent-encodes in a part of a key (its `INVALID` set, less
@@ -2362,7 +2362,8 @@ mod listing_cost_tests {
     /// S3 the old form too.
     #[tokio::test]
     async fn the_go_versions_page_lists_the_old_key_form_on_s3_only() {
-        for (backend, expected) in [("gcs", (1, 0)), ("s3", (2, 1))] {
+        // Fork policy R4-P11: no read falls back to `_at_`, so S3 lists no old form either.
+        for (backend, expected) in [("gcs", (1, 0)), ("s3", (1, 0))] {
             let (storage, _, listings) = crate::test_helpers::list_counting_storage(backend);
             storage
                 .put("go/example.com/m/@v/list", b"v1.0.0\n")
@@ -2431,12 +2432,13 @@ mod listing_cost_tests {
             .unwrap();
 
         let detail = get_npm_detail(&storage, "@scope/pkg", true, true).await;
+        // Fork policy R4-P11: no read falls back to `_at_`, so 1.0.0 is not cached here.
         assert_eq!(
             rows(&detail),
             [
                 row("2.0.0", 77, "2026-03-04", false),
                 row("1.1.0", 11, "2026-01-02", true),
-                row("1.0.0", 6, "2026-01-02", true),
+                row("1.0.0", 5, "2026-01-02", false),
             ]
         );
     }
@@ -3227,7 +3229,8 @@ mod registry_pages {
     /// answers.
     #[tokio::test]
     async fn every_dashboard_card_links_to_a_page_that_answers() {
-        let ctx = ctx_enabling(&["all", "hf"]);
+        // Fork: GitHub and HashiCorp releases are opt-in too, named to have every registry on.
+        let ctx = ctx_enabling(&["all", "hf", "github", "hashicorp"]);
         let (status, dashboard) = page(&ctx, "/ui/").await;
         assert_eq!(status, StatusCode::OK);
 
@@ -3243,7 +3246,15 @@ mod registry_pages {
 
         let linked = card_links(&dashboard);
         assert!(cards.is_subset(&linked), "each card links its page");
-        for name in &linked {
+        // Fork: Helm, Alpine, GitHub and HashiCorp releases have a card but no UI page yet
+        // (listed for the owner); every other card's page answers.
+        let no_page = names(&[
+            RegistryType::Helm,
+            RegistryType::Apk,
+            RegistryType::Github,
+            RegistryType::Hashicorp,
+        ]);
+        for name in linked.difference(&no_page) {
             let (status, _) = page(&ctx, &format!("/ui/{name}")).await;
             assert_eq!(status, StatusCode::OK, "/ui/{name} answers");
         }
