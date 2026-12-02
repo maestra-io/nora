@@ -24,6 +24,10 @@ printf '%s\n' ".github/workflows/maestra-ci.yml active" ".github/workflows/relea
     ".github/workflows/gitleaks.yml active" > "$TMP/states"
 run; expect "listed files, upstream release disabled: passes" 0 "upstream workflows OK"
 
+touch "$TMP/wf/kani.yml"
+run; expect "a dropped upstream workflow brought back by a sync is reported" 1 "kani.yml is dropped from this fork"
+rm "$TMP/wf/kani.yml"
+
 touch "$TMP/wf/release-images.yml"
 run; expect "a workflow upstream added is reported" 1 "release-images.yml is not a maestra-"
 rm "$TMP/wf/release-images.yml"
