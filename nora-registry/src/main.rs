@@ -3298,6 +3298,7 @@ mod cache_write_stop_tests {
     }
 }
 
+#[cfg(test)]
 #[path = "main_tests/background_task_tests.rs"]
 mod background_task_tests;
 
