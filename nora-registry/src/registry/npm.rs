@@ -6783,3 +6783,7 @@ mod url_fold;
 /// The peak memory and storage round-trips of a cached packument (#1305).
 #[cfg(test)]
 mod memory_tests;
+
+/// #1064 round 3 (upstream 1.4.7) on the fork refetch path.
+#[cfg(test)]
+mod revalidation_1064;

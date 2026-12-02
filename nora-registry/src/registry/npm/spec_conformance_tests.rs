@@ -1201,3 +1201,306 @@ async fn test_npm_packument_stale_serve_honours_install_v1() {
     assert!(json.get("readme").is_none());
     assert!(json["versions"]["1.0.0"].get("scripts").is_none());
 }
+
+/// #1064 (upstream 1.4.7): a 304 does not write the body again; the confirmation goes to the
+/// sidecar (the fork's `validated_at`, C56), and freshness reads it.
+/// #1064: a 304 does not write the packument body again. Its write time stays where the 200
+/// put it; the revalidation moves to the validator sidecar. The body is a day old, so the
+/// request is a revalidation, and the 304 must leave its mtime alone.
+#[tokio::test]
+async fn a_304_revalidation_does_not_rewrite_the_packument_body() {
+    use crate::registry::{write_validators, Validators};
+    use crate::test_helpers::{body_bytes, create_test_context_with_config, send};
+    use axum::http::{Method, StatusCode};
+    use std::time::{Duration, SystemTime};
+    use wiremock::matchers::{header_exists, method};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let upstream = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(header_exists("if-none-match"))
+        .respond_with(ResponseTemplate::new(304))
+        .mount(&upstream)
+        .await;
+    let ctx = create_test_context_with_config(|cfg| {
+        cfg.npm.proxy = Some(upstream.uri());
+        cfg.npm.metadata_ttl = 300;
+        cfg.npm.revalidate = true;
+        cfg.npm.serve_stale = false;
+    });
+    let key = "npm/testpkg/upstream/packument.json";
+    ctx.state
+        .storage
+        .put(key, b"CACHED-PACKUMENT")
+        .await
+        .unwrap();
+    write_validators(
+        &ctx.state.storage,
+        key,
+        &Validators {
+            etag: Some("\"v1\"".to_string()),
+            last_modified: None,
+        },
+    )
+    .await;
+    let body_file = ctx._tempdir.path().join(key);
+    let written = SystemTime::now() - Duration::from_secs(86_400);
+    std::fs::File::options()
+        .write(true)
+        .open(&body_file)
+        .unwrap()
+        .set_modified(written)
+        .unwrap();
+
+    let resp = send(&ctx.app, Method::GET, "/npm/testpkg", "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(&body_bytes(resp).await[..], b"CACHED-PACKUMENT");
+    ctx.state.cache_writes.finish(Duration::from_secs(5)).await;
+
+    let mtime = std::fs::metadata(&body_file).unwrap().modified().unwrap();
+    assert_eq!(mtime, written, "a 304 must not write the body again");
+}
+
+/// #1064: freshness is the last upstream confirmation. A body written a day ago, confirmed by
+/// a 304 a moment ago, is within the TTL: served from cache, the upstream not asked.
+#[tokio::test]
+async fn a_packument_confirmed_recently_is_fresh_whatever_its_body_age() {
+    use crate::registry::validators_key;
+    use crate::test_helpers::{body_bytes, create_test_context_with_config, send};
+    use axum::http::{Method, StatusCode};
+    use std::time::{Duration, SystemTime};
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let upstream = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"UPSTREAM"))
+        .expect(0)
+        .mount(&upstream)
+        .await;
+    let ctx = create_test_context_with_config(|cfg| {
+        cfg.npm.proxy = Some(upstream.uri());
+        cfg.npm.metadata_ttl = 300;
+        cfg.npm.revalidate = true;
+        cfg.npm.serve_stale = false;
+    });
+    let key = "npm/testpkg/upstream/packument.json";
+    ctx.state
+        .storage
+        .put(key, b"CACHED-PACKUMENT")
+        .await
+        .unwrap();
+    // The sidecar a 304 leaves: validators, and the time of the confirmation.
+    let sidecar = format!(
+        r#"{{"etag":"\"v1\"","validated_at":{}}}"#,
+        crate::cache_ttl::now_unix()
+    );
+    ctx.state
+        .storage
+        .put(&validators_key(key), sidecar.as_bytes())
+        .await
+        .unwrap();
+    let body_file = ctx._tempdir.path().join(key);
+    std::fs::File::options()
+        .write(true)
+        .open(&body_file)
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(86_400))
+        .unwrap();
+
+    let resp = send(&ctx.app, Method::GET, "/npm/testpkg", "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(&body_bytes(resp).await[..], b"CACHED-PACKUMENT");
+}
+
+/// #1064: a 304 confirms the copy in the sidecar, with the time of the confirmation, and keeps
+/// the validators the upstream was asked with.
+#[tokio::test]
+async fn a_304_records_its_confirmation_in_the_sidecar() {
+    use crate::registry::{read_validators, write_validators, Validators};
+    use crate::test_helpers::{create_test_context_with_config, send};
+    use axum::http::{Method, StatusCode};
+    use std::time::Duration;
+    use wiremock::matchers::{header_exists, method};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let upstream = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(header_exists("if-none-match"))
+        .respond_with(ResponseTemplate::new(304))
+        .mount(&upstream)
+        .await;
+    let ctx = create_test_context_with_config(|cfg| {
+        cfg.npm.proxy = Some(upstream.uri());
+        cfg.npm.metadata_ttl = 0; // always stale → always revalidate
+        cfg.npm.revalidate = true;
+        cfg.npm.serve_stale = false;
+    });
+    let key = "npm/testpkg/upstream/packument.json";
+    // Maestra fork: a body in the stored form (PUBLIC_BASE); one without it loses its sidecar.
+    ctx.state
+        .storage
+        .put(key, b"CACHED-PACKUMENT nora://public-url/npm")
+        .await
+        .unwrap();
+    write_validators(
+        &ctx.state.storage,
+        key,
+        &Validators {
+            etag: Some("\"v1\"".to_string()),
+            last_modified: None,
+        },
+    )
+    .await;
+
+    let before = crate::cache_ttl::now_unix();
+    let resp = send(&ctx.app, Method::GET, "/npm/testpkg", "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    ctx.state.cache_writes.finish(Duration::from_secs(5)).await;
+
+    let sidecar = read_validators(&ctx.state.storage, key).await.unwrap();
+    // Maestra fork: the confirmation is the fork's `validated_at` stamp (C56).
+    let raw = ctx
+        .state
+        .storage
+        .get(&crate::registry::validators_key(key))
+        .await
+        .unwrap();
+    let confirmed = serde_json::from_slice::<serde_json::Value>(&raw).unwrap()["validated_at"]
+        .as_u64()
+        .expect("a 304 must confirm the copy");
+    assert!(
+        confirmed + 2 >= before && confirmed <= crate::cache_ttl::now_unix() + 2,
+        "confirmed at {confirmed}, request began at {before}"
+    );
+    assert_eq!(sidecar.etag.as_deref(), Some("\"v1\""), "validators kept");
+}
+
+/// Pin (#1064): a packument with no sidecar keeps the freshness it had, its body's write time.
+#[tokio::test]
+async fn a_packument_without_a_sidecar_keeps_its_body_age_as_freshness() {
+    use crate::test_helpers::{body_bytes, create_test_context_with_config, send};
+    use axum::http::{Method, StatusCode};
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let upstream = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"UPSTREAM"))
+        .expect(0)
+        .mount(&upstream)
+        .await;
+    let ctx = create_test_context_with_config(|cfg| {
+        cfg.npm.proxy = Some(upstream.uri());
+        cfg.npm.metadata_ttl = 300;
+        cfg.npm.revalidate = true;
+    });
+    let key = "npm/testpkg/upstream/packument.json";
+    ctx.state
+        .storage
+        .put(key, b"CACHED-PACKUMENT")
+        .await
+        .unwrap();
+
+    let resp = send(&ctx.app, Method::GET, "/npm/testpkg", "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(&body_bytes(resp).await[..], b"CACHED-PACKUMENT");
+}
+
+/// Pin (#1064): a body written a moment ago is fresh even when its sidecar's confirmation is
+/// older: a copy replaced after its last confirmation is no staler than its write, as before.
+#[tokio::test]
+async fn a_fresh_body_is_fresh_though_its_sidecar_is_old() {
+    use crate::registry::validators_key;
+    use crate::test_helpers::{body_bytes, create_test_context_with_config, send};
+    use axum::http::{Method, StatusCode};
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let upstream = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"UPSTREAM"))
+        .expect(0)
+        .mount(&upstream)
+        .await;
+    let ctx = create_test_context_with_config(|cfg| {
+        cfg.npm.proxy = Some(upstream.uri());
+        cfg.npm.metadata_ttl = 300;
+        cfg.npm.revalidate = true;
+    });
+    let key = "npm/testpkg/upstream/packument.json";
+    ctx.state
+        .storage
+        .put(key, b"CACHED-PACKUMENT")
+        .await
+        .unwrap();
+    let sidecar = format!(
+        r#"{{"etag":"\"v1\"","validated_at":{}}}"#,
+        crate::cache_ttl::now_unix() - 86_400
+    );
+    ctx.state
+        .storage
+        .put(&validators_key(key), sidecar.as_bytes())
+        .await
+        .unwrap();
+
+    let resp = send(&ctx.app, Method::GET, "/npm/testpkg", "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(&body_bytes(resp).await[..], b"CACHED-PACKUMENT");
+}
+
+/// #1064: an upstream that stops sending validators leaves no sidecar behind to keep a
+/// confirmation alive: after its 200, the copy's freshness is its body's write time again.
+#[tokio::test]
+async fn an_upstream_without_validators_leaves_no_sidecar() {
+    use crate::registry::validators_key;
+    use crate::test_helpers::{create_test_context_with_config, send};
+    use axum::http::{Method, StatusCode};
+    use std::time::{Duration, SystemTime};
+    use wiremock::matchers::{header_exists, method};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let upstream = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(header_exists("if-none-match"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"NEW-PACKUMENT"))
+        .mount(&upstream)
+        .await;
+    let ctx = create_test_context_with_config(|cfg| {
+        cfg.npm.proxy = Some(upstream.uri());
+        cfg.npm.metadata_ttl = 300;
+        cfg.npm.revalidate = true;
+        cfg.npm.serve_stale = false;
+    });
+    let key = "npm/testpkg/upstream/packument.json";
+    ctx.state
+        .storage
+        .put(key, b"CACHED-PACKUMENT")
+        .await
+        .unwrap();
+    let sidecar = format!(
+        r#"{{"etag":"\"v1\"","validated_at":{}}}"#,
+        crate::cache_ttl::now_unix() - 86_400
+    );
+    ctx.state
+        .storage
+        .put(&validators_key(key), sidecar.as_bytes())
+        .await
+        .unwrap();
+    let body_file = ctx._tempdir.path().join(key);
+    std::fs::File::options()
+        .write(true)
+        .open(&body_file)
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(86_400))
+        .unwrap();
+
+    let resp = send(&ctx.app, Method::GET, "/npm/testpkg", "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    ctx.state.cache_writes.finish(Duration::from_secs(5)).await;
+
+    assert!(
+        ctx.state.storage.get(&validators_key(key)).await.is_err(),
+        "a 200 without validators must not leave the old sidecar confirming the copy"
+    );
+}

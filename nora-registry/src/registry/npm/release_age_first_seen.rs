@@ -456,3 +456,336 @@ async fn no_ledger_without_untrusted_curation() {
         );
     }
 }
+
+/// A backend that counts the reads of one key and, when a landing is set, writes a newer copy
+/// (body, validators, provenance) right after its next read of that key: the write that lands
+/// between a request's body read and its refetch, without a sleep (#1064).
+struct Racing {
+    inner: std::sync::Arc<dyn crate::storage::StorageBackend>,
+    key: String,
+    reads: std::sync::atomic::AtomicUsize,
+    landing: std::sync::Mutex<Option<Landing>>,
+}
+
+struct Landing {
+    body: Vec<u8>,
+    validators: Validators,
+    provenance: Option<String>,
+}
+
+impl Racing {
+    fn new(inner: std::sync::Arc<dyn crate::storage::StorageBackend>, key: &str) -> Self {
+        Self {
+            inner,
+            key: key.to_string(),
+            reads: std::sync::atomic::AtomicUsize::new(0),
+            landing: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn sha(data: &[u8]) -> String {
+        use sha2::Digest;
+        hex::encode(sha2::Sha256::digest(data))
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::storage::StorageBackend for Racing {
+    async fn put(&self, key: &str, data: &[u8], sha256: &str) -> crate::storage::Result<()> {
+        self.inner.put(key, data, sha256).await
+    }
+
+    async fn get(&self, key: &str) -> crate::storage::Result<(axum::body::Bytes, Option<String>)> {
+        let got = self.inner.get(key).await;
+        if key == self.key {
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let landing = self.landing.lock().unwrap().take();
+            if let Some(l) = landing {
+                let validators = serde_json::to_vec(&l.validators).unwrap();
+                self.inner
+                    .put(key, &l.body, &Self::sha(&l.body))
+                    .await
+                    .unwrap();
+                let origin = super::origin_key(key);
+                if let Some(record) = &l.provenance {
+                    self.inner
+                        .put(&origin, record.as_bytes(), &Self::sha(record.as_bytes()))
+                        .await
+                        .unwrap();
+                }
+                let sidecar = super::validators_key(key);
+                self.inner
+                    .put(&sidecar, &validators, &Self::sha(&validators))
+                    .await
+                    .unwrap();
+            }
+        }
+        got
+    }
+
+    async fn pin(&self, key: &str) -> Option<String> {
+        self.inner.pin(key).await
+    }
+
+    async fn delete(&self, key: &str) -> crate::storage::Result<()> {
+        self.inner.delete(key).await
+    }
+
+    async fn list(&self, prefix: &str) -> crate::storage::Result<Vec<String>> {
+        self.inner.list(prefix).await
+    }
+
+    async fn stat(&self, key: &str) -> Option<crate::storage::FileMeta> {
+        self.inner.stat(key).await
+    }
+
+    async fn health_check(&self) -> bool {
+        self.inner.health_check().await
+    }
+
+    async fn total_size(&self) -> u64 {
+        self.inner.total_size().await
+    }
+
+    fn backend_name(&self) -> &'static str {
+        self.inner.backend_name()
+    }
+
+    async fn put_from_path(
+        &self,
+        key: &str,
+        src: &std::path::Path,
+        sha256: Option<&str>,
+    ) -> crate::storage::Result<()> {
+        self.inner.put_from_path(key, src, sha256).await
+    }
+
+    async fn copy(&self, src: &str, dst: &str, sha256: Option<&str>) -> crate::storage::Result<()> {
+        self.inner.copy(src, dst, sha256).await
+    }
+
+    async fn get_reader(
+        &self,
+        key: &str,
+    ) -> crate::storage::Result<(
+        u64,
+        Option<String>,
+        std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send + Unpin>>,
+    )> {
+        self.inner.get_reader(key).await
+    }
+
+    async fn get_range(
+        &self,
+        key: &str,
+        start: u64,
+        end: u64,
+    ) -> crate::storage::Result<(
+        u64,
+        Option<String>,
+        std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send + Unpin>>,
+    )> {
+        self.inner.get_range(key, start, end).await
+    }
+}
+
+/// A packument of the upstream's listing (`1.0.0`) carrying `marker`, so a test can tell
+/// which copy it was served.
+fn marked_packument(upstream: &MockServer, marker: &str) -> Vec<u8> {
+    let mut doc: serde_json::Value =
+        serde_json::from_str(&packument(&upstream.uri(), &["1.0.0"])).unwrap();
+    doc["marker"] = marker.into();
+    // Maestra fork: in the fork's stored form (tarball links on `PUBLIC_BASE`); a raw upstream
+    // body in the store is a copy from an older rewriter, which a 304 upgrades and writes again.
+    super::rewrite_upstream_tarball_links(
+        doc.to_string().as_bytes(),
+        &upstream.uri(),
+        &format!("{}/npm", super::PUBLIC_BASE),
+    )
+}
+
+/// A 304 for a packument whose ledger is missing reads the packument once: the body the
+/// request read seeds the ledger, as it does on a 200 (#1064).
+#[tokio::test]
+async fn a_304_without_a_ledger_reads_the_packument_once() {
+    let racing = std::sync::Arc::new(Racing::new(
+        std::sync::Arc::new(crate::storage::ObjectStorage::in_memory()),
+        KEY,
+    ));
+    let storage = Storage::from_backend(racing.clone());
+    let upstream = upstream(&["1.0.0"], true).await;
+    seen_two_hours_ago(&Backend::Object, &storage, &upstream).await;
+    storage.delete(&first_seen_key(KEY)).await.unwrap();
+    racing.reads.store(0, std::sync::atomic::Ordering::SeqCst);
+    let ctx = context(&upstream, storage.clone());
+
+    let resp = send(&ctx.app, Method::GET, "/npm/agepkg", "").await;
+    assert_eq!(resp.status(), StatusCode::OK, "packument");
+    ctx.state.cache_writes.settled().await;
+
+    assert_eq!(
+        racing.reads.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the 304 read the packument body more than once"
+    );
+}
+
+/// A copy written between the request's body read and its refetch is not confirmed by a 304
+/// that answers about the earlier validators: the 304 serves the copy it was asked about only
+/// if that copy is still the stored one, and the newer copy keeps its own record (#1064).
+#[tokio::test]
+async fn a_304_does_not_confirm_a_copy_written_while_it_was_read() {
+    let upstream = upstream(&["1.0.0"], true).await;
+    let racing = std::sync::Arc::new(Racing::new(
+        std::sync::Arc::new(crate::storage::ObjectStorage::in_memory()),
+        KEY,
+    ));
+    let storage = Storage::from_backend(racing.clone());
+    seen_two_hours_ago(&Backend::Object, &storage, &upstream).await;
+    storage
+        .put(KEY, &marked_packument(&upstream, "V1"))
+        .await
+        .unwrap();
+    let newer = marked_packument(&upstream, "V2");
+    let origin = super::origin_of(&upstream.uri());
+    *racing.landing.lock().unwrap() = Some(Landing {
+        provenance: Some(super::provenance_record(&origin, &newer)),
+        body: newer,
+        validators: Validators {
+            etag: Some("\"v2\"".to_string()),
+            last_modified: None,
+        },
+    });
+    let ctx = context(&upstream, storage.clone());
+
+    let resp = send(&ctx.app, Method::GET, "/npm/agepkg", "").await;
+    assert_eq!(resp.status(), StatusCode::OK, "packument");
+    let served = String::from_utf8_lossy(&body_bytes(resp).await).into_owned();
+    ctx.state.cache_writes.settled().await;
+
+    assert!(
+        served.contains("V2"),
+        "served the body the 304 did not confirm: {served}"
+    );
+    let sidecar = crate::registry::read_validators(&storage, KEY)
+        .await
+        .unwrap();
+    assert_eq!(
+        sidecar.etag.as_deref(),
+        Some("\"v2\""),
+        "the sidecar was replaced"
+    );
+    assert_eq!(
+        confirmed_at(&storage, KEY).await,
+        None,
+        "the newer copy was confirmed by a 304 it did not get"
+    );
+    let record = storage.get(&super::origin_key(KEY)).await.unwrap();
+    assert_eq!(
+        record.as_ref(),
+        super::provenance_record(&origin, &marked_packument(&upstream, "V2")).as_bytes(),
+        "provenance does not describe the stored bytes"
+    );
+}
+
+/// A writer that replaces the body before its validators leaves the validators as they were.
+/// A 304 for those validators must not confirm the body it held, nor overwrite the record of
+/// the bytes now stored: it serves the stored copy, whose record names it (#1064).
+#[tokio::test]
+async fn a_304_does_not_overwrite_the_record_of_bytes_it_did_not_hold() {
+    let upstream = upstream(&["1.0.0"], true).await;
+    let racing = std::sync::Arc::new(Racing::new(
+        std::sync::Arc::new(crate::storage::ObjectStorage::in_memory()),
+        KEY,
+    ));
+    let storage = Storage::from_backend(racing.clone());
+    seen_two_hours_ago(&Backend::Object, &storage, &upstream).await;
+    storage
+        .put(KEY, &marked_packument(&upstream, "V1"))
+        .await
+        .unwrap();
+    let newer = marked_packument(&upstream, "V2");
+    let origin = super::origin_of(&upstream.uri());
+    *racing.landing.lock().unwrap() = Some(Landing {
+        provenance: Some(super::provenance_record(&origin, &newer)),
+        body: newer,
+        validators: Validators {
+            etag: Some("\"v1\"".to_string()),
+            last_modified: None,
+        },
+    });
+    let ctx = context(&upstream, storage.clone());
+
+    let resp = send(&ctx.app, Method::GET, "/npm/agepkg", "").await;
+    assert_eq!(resp.status(), StatusCode::OK, "packument");
+    let served = String::from_utf8_lossy(&body_bytes(resp).await).into_owned();
+    ctx.state.cache_writes.settled().await;
+
+    assert!(
+        served.contains("V2"),
+        "served bytes its record does not name: {served}"
+    );
+    let record = storage.get(&super::origin_key(KEY)).await.unwrap();
+    assert_eq!(
+        record.as_ref(),
+        super::provenance_record(&origin, &marked_packument(&upstream, "V2")).as_bytes(),
+        "the record of the stored bytes was overwritten"
+    );
+    assert_eq!(
+        confirmed_at(&storage, KEY).await,
+        None,
+        "the stored copy was confirmed by a 304 it did not answer"
+    );
+}
+
+/// A writer that replaced the body and the validators, with no provenance record (a copy from
+/// before records): the 304 was asked with the validators it held, which no longer describe the
+/// stored copy, so it confirms nothing and the stored copy is served (#1064).
+#[tokio::test]
+async fn a_304_does_not_confirm_a_moved_copy_that_has_no_record() {
+    let upstream = upstream(&["1.0.0"], true).await;
+    let racing = std::sync::Arc::new(Racing::new(
+        std::sync::Arc::new(crate::storage::ObjectStorage::in_memory()),
+        KEY,
+    ));
+    let storage = Storage::from_backend(racing.clone());
+    seen_two_hours_ago(&Backend::Object, &storage, &upstream).await;
+    storage
+        .put(KEY, &marked_packument(&upstream, "V1"))
+        .await
+        .unwrap();
+    *racing.landing.lock().unwrap() = Some(Landing {
+        body: marked_packument(&upstream, "V2"),
+        validators: Validators {
+            etag: Some("\"v2\"".to_string()),
+            last_modified: None,
+        },
+        provenance: None,
+    });
+    let ctx = context(&upstream, storage.clone());
+
+    let resp = send(&ctx.app, Method::GET, "/npm/agepkg", "").await;
+    assert_eq!(resp.status(), StatusCode::OK, "packument");
+    let served = String::from_utf8_lossy(&body_bytes(resp).await).into_owned();
+    ctx.state.cache_writes.settled().await;
+
+    assert!(
+        served.contains("V2"),
+        "served the held body the 304 did not confirm: {served}"
+    );
+    assert_eq!(
+        confirmed_at(&storage, KEY).await,
+        None,
+        "the moved copy was confirmed by a 304 it did not get"
+    );
+}
+
+/// The confirmation the sidecar of `key` records: the fork's `validated_at` (C56), upstream's
+/// `checked` (#1064).
+async fn confirmed_at(storage: &crate::Storage, key: &str) -> Option<u64> {
+    let raw = storage
+        .get(&crate::registry::validators_key(key))
+        .await
+        .ok()?;
+    serde_json::from_slice::<serde_json::Value>(&raw).ok()?["validated_at"].as_u64()
+}
