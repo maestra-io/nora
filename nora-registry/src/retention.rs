@@ -1393,6 +1393,8 @@ async fn delete_plan_keys(
         .iter()
         .map(|key| crate::acquire_publish_lock(publish_locks, key))
         .collect();
+    // Held to the end of the function: the guards are the point, never read.
+    #[allow(clippy::collection_is_never_read)]
     let mut _writer_guards = Vec::with_capacity(writer_locks.len());
     for lock in &writer_locks {
         _writer_guards.push(lock.lock().await);
@@ -5696,8 +5698,9 @@ mod upload_racing_retention {
             &uri,
             body.clone(),
             &sidecar,
-            // The sidecar's content: file_time is the version's age.
-            1,
+            // The sidecar's content: file_time is the version's age. Maestra: the fork plans
+            // from a listing that names the sidecar first, then reads its content.
+            2,
             vec![rule("rpm", None, Some(30))],
         )
         .await;
@@ -5737,12 +5740,12 @@ mod upload_racing_retention {
         let package = "deb/prod/pool/pkg_1.0.deb";
         let sidecar = "deb/prod/.nora-meta/pool/pkg_1.0.deb.json";
         let body = crate::registry::deb::test_fixtures::build_deb("pkg", "1.0");
-        // A deb version is as old as its sidecar's write time, in whole seconds: 1.0 is written
-        // a second before 2.0, so keep_last=1 plans 1.0's deletion, and the re-upload a second
-        // after 2.0 makes 1.0 the newest.
+        // A deb version is as old as its sidecar's write time, in whole seconds: 1.0 reads as
+        // written before 2.0, so keep_last=1 plans 1.0's deletion, and the re-upload, written
+        // after 2.0, makes 1.0 the newest. Maestra: the ages are set, not slept for.
         let first = send(&ctx.app, Method::PUT, uri, body.clone()).await;
         assert_eq!(first.status(), StatusCode::CREATED);
-        tokio::time::sleep(Duration::from_millis(1100)).await;
+        outage.age_key(sidecar, 20);
         let newer = send(
             &ctx.app,
             Method::PUT,
@@ -5751,7 +5754,7 @@ mod upload_racing_retention {
         )
         .await;
         assert_eq!(newer.status(), StatusCode::CREATED);
-        tokio::time::sleep(Duration::from_millis(1100)).await;
+        outage.age_key("deb/prod/.nora-meta/pool/pkg_2.0.deb.json", 10);
 
         let result = reupload_racing_retention(
             &ctx,
@@ -5759,7 +5762,8 @@ mod upload_racing_retention {
             uri,
             body.clone(),
             sidecar,
-            // The sidecar's content, then its write time: the version's age.
+            // The sidecar's content, then its write time: the version's age. Maestra: the fork
+            // reads the write time off the listing, before the content.
             2,
             vec![rule("deb", Some(1), None)],
         )
@@ -5864,6 +5868,14 @@ mod upload_racing_retention {
         }
     }
 
+    /// Report a Maven file and its four checksums as written `secs` earlier.
+    fn age_version(outage: &StorageOutage, file: &str, secs: u64) {
+        outage.age_key(file, secs);
+        for suffix in ["md5", "sha1", "sha256", "sha512"] {
+            outage.age_key(&format!("{file}.{suffix}"), secs);
+        }
+    }
+
     /// Maven: retention planned 1.0-SNAPSHOT's deletion from its old files, then waits for the
     /// artifact's lock, which a deploy holds while it rewrites the version's jar and checksums
     /// (the test holds the lock and writes them as the deploy does). Under the lock the version
@@ -5882,8 +5894,13 @@ mod upload_racing_retention {
         )
         .await;
         assert_eq!(first.status(), StatusCode::CREATED);
-        // Ages in whole seconds: 1.0-SNAPSHOT older than 1.1-SNAPSHOT, then rewritten newest.
-        tokio::time::sleep(Duration::from_millis(1100)).await;
+        // Ages in whole seconds: 1.0-SNAPSHOT older than 1.1-SNAPSHOT, and a file written after
+        // the plan newer than both. Maestra: the ages are set, not slept for.
+        age_version(
+            &outage,
+            &format!("maven/{base}/1.0-SNAPSHOT/race-1.0-SNAPSHOT.jar"),
+            20,
+        );
         let newer = send(
             &ctx.app,
             Method::PUT,
@@ -5892,6 +5909,11 @@ mod upload_racing_retention {
         )
         .await;
         assert_eq!(newer.status(), StatusCode::CREATED);
+        age_version(
+            &outage,
+            &format!("maven/{base}/1.1-SNAPSHOT/race-1.1-SNAPSHOT.jar"),
+            10,
+        );
         let mut snapshots = rule("maven", Some(1), None);
         snapshots.include_tags = vec!["*-SNAPSHOT".to_string()];
 
@@ -5916,7 +5938,6 @@ mod upload_racing_retention {
             });
             // Both versions' files were read (stat of each `.sha512`): the plan is made.
             planned_from.answered().await;
-            tokio::time::sleep(Duration::from_millis(1100)).await;
             let body = b"redeployed".to_vec();
             ctx.state.storage.put(&jar, &body).await.unwrap();
             for suffix in ["md5", "sha1", "sha256", "sha512"] {
@@ -5992,8 +6013,13 @@ mod upload_racing_retention {
         )
         .await;
         assert_eq!(first.status(), StatusCode::CREATED);
-        // Ages in whole seconds: 1.0-SNAPSHOT older than 1.1-SNAPSHOT.
-        tokio::time::sleep(Duration::from_millis(1100)).await;
+        // Ages in whole seconds: 1.0-SNAPSHOT older than 1.1-SNAPSHOT, and a file written after
+        // the plan newer than both. Maestra: the ages are set, not slept for.
+        age_version(
+            &outage,
+            &format!("maven/{base}/1.0-SNAPSHOT/race-1.0-SNAPSHOT.jar"),
+            20,
+        );
         let newer = send(
             &ctx.app,
             Method::PUT,
@@ -6002,6 +6028,11 @@ mod upload_racing_retention {
         )
         .await;
         assert_eq!(newer.status(), StatusCode::CREATED);
+        age_version(
+            &outage,
+            &format!("maven/{base}/1.1-SNAPSHOT/race-1.1-SNAPSHOT.jar"),
+            10,
+        );
         let mut snapshots = rule("maven", Some(1), None);
         snapshots.include_tags = vec!["*-SNAPSHOT".to_string()];
 
@@ -6026,8 +6057,7 @@ mod upload_racing_retention {
             });
             // Both versions' files were read (stat of each `.sha512`): the plan is made.
             planned_from.answered().await;
-            // The added file makes 1.0-SNAPSHOT the newest version, a second after 1.1-SNAPSHOT.
-            tokio::time::sleep(Duration::from_millis(1100)).await;
+            // The added file makes 1.0-SNAPSHOT the newest version, written after 1.1-SNAPSHOT.
             let sources = format!("{dir}/race-1.0-SNAPSHOT-sources.jar");
             let body = b"sources".to_vec();
             ctx.state.storage.put(&sources, &body).await.unwrap();
@@ -6124,9 +6154,11 @@ mod upload_racing_retention {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
             drop(md5_guard);
+            // Maestra: the fork refuses a checksum of a file that is not deployed (404), and the
+            // upload, serialized after the deletion, finds the jar gone: it stores nothing.
             assert_eq!(
                 upload.await.unwrap(),
-                StatusCode::CREATED,
+                StatusCode::NOT_FOUND,
                 "checksum upload"
             );
             let result = retention.await.unwrap();
@@ -6141,8 +6173,8 @@ mod upload_racing_retention {
                 .storage
                 .stat(&format!("{package}.sha256"))
                 .await
-                .is_some(),
-            "the upload answered 201 and its checksum is gone"
+                .is_none(),
+            "a checksum the upload was refused for is stored"
         );
     }
 
@@ -6254,17 +6286,23 @@ mod upload_racing_retention {
     /// The multipart form `twine` posts to upload `filename` of `name` 1.0.0 with `content`.
     fn pypi_upload_form(name: &str, filename: &str, content: &str) -> (String, Vec<u8>) {
         let b = "NORA-RETENTION-RACE-BOUNDARY";
-        let form = format!(
+        let head = format!(
             "--{b}\r\nContent-Disposition: form-data; name=\":action\"\r\n\r\nfile_upload\r\n\
 --{b}\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\n{name}\r\n\
 --{b}\r\nContent-Disposition: form-data; name=\"version\"\r\n\r\n1.0.0\r\n\
 --{b}\r\nContent-Disposition: form-data; name=\"content\"; filename=\"{filename}\"\r\n\
-Content-Type: application/octet-stream\r\n\r\n{content}\r\n--{b}--\r\n"
+Content-Type: application/octet-stream\r\n\r\n"
         );
-        (
-            format!("multipart/form-data; boundary={b}"),
-            form.into_bytes(),
-        )
+        // Maestra: the fork checks that an upload is the archive its name says.
+        let mut form = head.into_bytes();
+        form.extend(pypi_archive(filename, content));
+        form.extend(format!("\r\n--{b}--\r\n").into_bytes());
+        (format!("multipart/form-data; boundary={b}"), form)
+    }
+
+    /// The archive [`pypi_upload_form`] uploads as `filename` with `content`.
+    fn pypi_archive(filename: &str, content: &str) -> Vec<u8> {
+        crate::test_helpers::pypi_dist(filename, content.as_bytes())
     }
 
     async fn pypi_upload(ctx: &TestContext, filename: &str, content: &str) -> StatusCode {
@@ -6382,8 +6420,9 @@ Content-Type: application/octet-stream\r\n\r\n{content}\r\n--{b}--\r\n"
         let filename = "racepkg-1.0.0.tar.gz";
         let file_key = format!("pypi/racepkg/{filename}");
         assert_eq!(pypi_upload(&ctx, filename, "first").await, StatusCode::OK);
-        // Ages in whole seconds: the rewrite is a second younger than the planned file.
-        tokio::time::sleep(Duration::from_millis(1100)).await;
+        // Ages in whole seconds: the rewrite is younger than the planned file. Maestra: the age
+        // is set, not slept for.
+        outage.age_key(&file_key, 20);
         let file_lock = crate::acquire_publish_lock(&ctx.state.publish_locks, &file_key);
         let upload_guard = file_lock.lock().await;
         let planned_from = outage.watch_reads_of(&file_key, 1);
@@ -6399,7 +6438,7 @@ Content-Type: application/octet-stream\r\n\r\n{content}\r\n--{b}--\r\n"
             let retention = tokio::spawn(async move {
                 run_retention(&storage, &locks, signer.as_deref(), &rules, false).await
             });
-            // The file's age was read (its stat): the plan is made.
+            // The file's age was read (its stat; in the fork, the listing): the plan is made.
             planned_from.answered().await;
             ctx.state.storage.put(&file_key, b"second").await.unwrap();
             let sha = hex::encode(sha2::Sha256::digest(b"second"));
@@ -6446,7 +6485,7 @@ Content-Type: application/octet-stream\r\n\r\n{content}\r\n--{b}--\r\n"
         let filename = "racepkg-1.0.0.tar.gz";
         let file_key = format!("pypi/racepkg/{filename}");
         let hash_key = format!("{file_key}.sha256");
-        let digest = hex::encode(sha2::Sha256::digest(b"first"));
+        let digest = hex::encode(sha2::Sha256::digest(pypi_archive(filename, "first")));
         let held = outage.hold_write_of(&hash_key, digest.as_bytes());
         // CANCEL-SAFETY: a watchdog over the scenario: a deadlock fails the test instead of
         // stalling the run; nothing is ordered by it.
@@ -6469,8 +6508,9 @@ Content-Type: application/octet-stream\r\n\r\n{content}\r\n--{b}--\r\n"
             });
             held.reached().await;
             // Retention looks for the file's `.sha256` after it read the file's age: once that
-            // is answered, the plan is made from the file alone.
-            let planned_from = outage.watch_reads_of(&hash_key, 1);
+            // is answered, the plan is made from the file alone. Maestra: the fork plans from a
+            // listing, which names the file and no `.sha256` yet.
+            let planned_from = outage.watch_reads_of(&file_key, 1);
             let (storage, locks, signer) = (
                 ctx.state.storage.clone(),
                 ctx.state.publish_locks.clone(),
@@ -6522,11 +6562,12 @@ Content-Type: application/octet-stream\r\n\r\n{content}\r\n--{b}--\r\n"
 
     /// A format whose writers hold the lock of the key they write (raw): retention deletes each
     /// key of a version under that key's own lock, so while a writer holds it the key stays.
-    async fn a_key_is_deleted_under_its_own_lock(ctx: TestContext) {
+    async fn a_key_is_deleted_under_its_own_lock(ctx: TestContext, outage: StorageOutage) {
         let old = "raw/top/v1/file.bin";
         ctx.state.storage.put(old, b"1").await.unwrap();
-        // Ages in whole seconds: v1 older than v2, so keep_last=1 plans v1's deletion.
-        tokio::time::sleep(Duration::from_millis(1100)).await;
+        // Ages in whole seconds: v1 older than v2, so keep_last=1 plans v1's deletion. Maestra:
+        // the age is set, not slept for.
+        outage.age_key(old, 20);
         ctx.state
             .storage
             .put("raw/top/v2/file.bin", b"2")
@@ -6573,13 +6614,13 @@ Content-Type: application/octet-stream\r\n\r\n{content}\r\n--{b}--\r\n"
 
     #[tokio::test]
     async fn a_key_is_deleted_under_its_own_lock_local() {
-        let (ctx, _outage, _dir) = local();
-        a_key_is_deleted_under_its_own_lock(ctx).await;
+        let (ctx, outage, _dir) = local();
+        a_key_is_deleted_under_its_own_lock(ctx, outage).await;
     }
 
     #[tokio::test]
     async fn a_key_is_deleted_under_its_own_lock_object_store() {
-        let (ctx, _outage, _dir) = in_memory();
-        a_key_is_deleted_under_its_own_lock(ctx).await;
+        let (ctx, outage, _dir) = in_memory();
+        a_key_is_deleted_under_its_own_lock(ctx, outage).await;
     }
 }

@@ -1130,6 +1130,8 @@ struct Faults {
     held: Vec<WriteHold>,
     /// Reads watched until they have been answered, each once.
     watched_reads: Vec<ReadWatch>,
+    /// Keys reported as last modified so many seconds earlier, until they are written again.
+    aged_keys: std::collections::HashMap<String, u64>,
 }
 
 /// Reads of a key [`StorageOutage::watch_reads_of`] reports once the store has answered so many
@@ -1281,8 +1283,20 @@ impl StorageOutage {
         } else {
             faults.age_secs
         };
+        let age = age + faults.aged_keys.get(key).copied().unwrap_or(0);
         meta.modified = meta.modified.saturating_sub(age);
         meta
+    }
+
+    /// Report `key`, as stored now, as last modified `secs` earlier; a write of it stores an
+    /// object of its own age. Two versions written in one second are told apart this way, where
+    /// an age read in whole seconds would need a second's sleep between them.
+    pub fn age_key(&self, key: &str, secs: u64) {
+        self.faults().aged_keys.insert(key.to_string(), secs);
+    }
+
+    fn written(&self, key: &str) {
+        self.faults().aged_keys.remove(key);
     }
 
     /// Make the next `stat` of a key starting with `prefix` wait until [`Self::unpark_stat`]:
@@ -1370,8 +1384,9 @@ impl StorageOutage {
         hold
     }
 
-    /// Report once the store has answered the next `reads` reads (`get` or `stat`) of a key
-    /// ending with `suffix` ([`ReadWatch::answered`]); the reads themselves go on as usual.
+    /// Report once the store has answered the next `reads` reads (`get`, `stat`, or a listing with
+    /// metadata that names it) of a key ending with `suffix` ([`ReadWatch::answered`]); the reads
+    /// themselves go on as usual.
     pub fn watch_reads_of(&self, suffix: &str, reads: usize) -> ReadWatch {
         let watch = ReadWatch {
             suffix: suffix.to_string(),
@@ -1530,6 +1545,7 @@ impl crate::storage::StorageBackend for OutageBackend {
             return Err(network_error());
         }
         self.inner.put(key, data, sha256).await?;
+        self.outage.written(key);
         if self.outage.write_lands_then_fails(key) {
             return Err(network_error());
         }
@@ -1607,6 +1623,9 @@ impl crate::storage::StorageBackend for OutageBackend {
             .into_iter()
             .map(|(key, meta)| {
                 let meta = self.outage.aged(&key, meta);
+                // A listing with metadata answers what a `stat` of each key would: a watch
+                // counts it as a read of each key it names (the fork's retention plans from it).
+                self.outage.read_answered(&key);
                 (key, meta)
             })
             .collect())
@@ -1674,13 +1693,17 @@ impl crate::storage::StorageBackend for OutageBackend {
     ) -> crate::storage::Result<()> {
         self.outage.wait_answer().await;
         self.check()?;
-        self.inner.put_from_path(key, src, sha256).await
+        self.inner.put_from_path(key, src, sha256).await?;
+        self.outage.written(key);
+        Ok(())
     }
 
     async fn copy(&self, src: &str, dst: &str, sha256: Option<&str>) -> crate::storage::Result<()> {
         self.outage.wait_answer().await;
         self.check()?;
-        self.inner.copy(src, dst, sha256).await
+        self.inner.copy(src, dst, sha256).await?;
+        self.outage.written(dst);
+        Ok(())
     }
 
     async fn get_reader(
