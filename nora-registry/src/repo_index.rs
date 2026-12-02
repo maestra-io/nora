@@ -58,7 +58,8 @@ pub struct RepoInfo {
     /// True for root-level files in raw storage (not directories)
     #[serde(default)]
     pub is_file: bool,
-    /// Unix seconds behind `updated` (0: unknown), to roll entries up into a directory.
+    /// Newest modification time (epoch seconds) behind `updated`, so a page that folds
+    /// entries together can take the newest of them (#1216).
     #[serde(skip)]
     pub modified: u64,
 }
@@ -359,6 +360,7 @@ async fn build(reg_type: RegistryType, state: &AppState) -> Option<Vec<RepoInfo>
         RegistryType::Rpm | RegistryType::Deb => Some(Vec::new()),
         RegistryType::Cpan => build_cpan_index(storage).await,
         RegistryType::HuggingFace => build_hf_index(storage).await,
+        RegistryType::Composer => build_composer_index(storage).await,
         RegistryType::Helm => {
             let (p, s) = crate::registry::helm::INDEX_PATTERN;
             build_generic_index(storage, p, s).await
@@ -844,6 +846,26 @@ fn cpan_package_of(rel: &str) -> Option<String> {
     Some(format!("{author_path}/{distribution}"))
 }
 
+/// Composer index: one entry per `vendor/package` holding an archive, uploaded
+/// (`composer/hosted/{name}/dists/{version}.zip`) or cached
+/// (`composer/dists/{name}/{version}/{ref}.{type}`), counting its archives.
+async fn build_composer_index(storage: &Storage) -> Option<Vec<RepoInfo>> {
+    let keys = list_keys(storage, "composer/").await?;
+    let mut packages: HashMap<String, (usize, u64, u64)> = HashMap::new();
+    for (key, meta) in &keys {
+        let Some(name) = crate::registry::composer::package_of_archive(key) else {
+            continue;
+        };
+        let entry = packages.entry(name).or_insert((0, 0, 0));
+        entry.0 += 1;
+        entry.1 += meta.size;
+        if meta.modified > entry.2 {
+            entry.2 = meta.modified;
+        }
+    }
+    Some(to_sorted_vec(packages))
+}
+
 /// Hugging Face index: cached files under `hf/models/{repo}/blobs/{digest}`, one entry per
 /// repository id (one or two segments), counting its cached files.
 async fn build_hf_index(storage: &Storage) -> Option<Vec<RepoInfo>> {
@@ -1099,6 +1121,22 @@ mod tests {
         // Invalidate makes it dirty again
         idx.invalidate();
         assert!(idx.is_dirty());
+    }
+
+    /// An invalidation between the start of a rebuild and the index it stores is not lost: the
+    /// stored listing may predate the write, so the index stays marked for the next read.
+    #[test]
+    fn an_invalidation_during_a_rebuild_leaves_the_index_dirty() {
+        // Fork mechanism: a rebuild clears the dirty flag when it starts, not when it stores.
+        let idx = RegistryIndex::new();
+        assert!(idx.dirty.swap(false, Ordering::AcqRel));
+        idx.invalidate();
+        idx.set(Vec::new());
+        assert!(idx.is_dirty());
+        // The next rebuild, started after the write, covers it.
+        assert!(idx.dirty.swap(false, Ordering::AcqRel));
+        idx.set(Vec::new());
+        assert!(!idx.is_dirty());
     }
 
     #[test]

@@ -816,6 +816,7 @@ pub async fn run_gc(
         "apk/",
         "github/",
         "hashicorp/",
+        "composer/",
     ] {
         let count = gc_list(storage, prefix).await.len();
         if count > 0 {

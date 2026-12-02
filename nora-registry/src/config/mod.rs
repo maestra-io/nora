@@ -377,6 +377,8 @@ pub struct Config {
     #[serde(default)]
     pub cpan: CpanConfig,
     #[serde(default)]
+    pub composer: ComposerConfig,
+    #[serde(default)]
     pub hf: HfConfig,
     #[serde(default)]
     pub helm: HelmConfig,
@@ -450,6 +452,7 @@ pub(crate) fn legacy_enable_var(rt: RegistryType) -> &'static str {
         RegistryType::Rpm => "NORA_RPM_ENABLED",
         RegistryType::Deb => "NORA_DEB_ENABLED",
         RegistryType::Cpan => "NORA_CPAN_ENABLED",
+        RegistryType::Composer => "NORA_COMPOSER_ENABLED",
         RegistryType::HuggingFace => "NORA_HF_ENABLED",
         RegistryType::Helm => "NORA_HELM_ENABLED",
         RegistryType::Apk => "NORA_APK_ENABLED",
@@ -483,7 +486,8 @@ pub(crate) fn release_date_check(rt: RegistryType) -> ReleaseDateCheck {
         | RegistryType::Helm
         | RegistryType::Apk
         | RegistryType::Github
-        | RegistryType::Hashicorp => ReleaseDateCheck::Dated,
+        | RegistryType::Hashicorp
+        | RegistryType::Composer => ReleaseDateCheck::Dated,
     }
 }
 
@@ -665,6 +669,7 @@ impl Config {
                 RegistryType::Rpm => self.rpm.enabled = on,
                 RegistryType::Deb => self.deb.enabled = on,
                 RegistryType::Cpan => self.cpan.enabled = on,
+                RegistryType::Composer => self.composer.enabled = on,
                 RegistryType::HuggingFace => self.hf.enabled = on,
                 RegistryType::Helm => self.helm.enabled = on,
                 RegistryType::Apk => self.apk.enabled = on,
@@ -724,6 +729,9 @@ impl Config {
         }
         if self.cpan.enabled {
             set.insert(RegistryType::Cpan);
+        }
+        if self.composer.enabled {
+            set.insert(RegistryType::Composer);
         }
         if self.hf.enabled {
             set.insert(RegistryType::HuggingFace);
@@ -794,6 +802,10 @@ impl Config {
             RegistryType::Rpm => self.rpm.enabled && !self.rpm.proxies.is_empty(),
             RegistryType::Deb => self.deb.enabled && !self.deb.proxies.is_empty(),
             RegistryType::Cpan => self.cpan.enabled && self.cpan.proxy.is_some(),
+            RegistryType::Composer => {
+                self.composer.enabled
+                    && (self.composer.proxy.is_some() || !self.composer.proxies.is_empty())
+            }
             RegistryType::HuggingFace => self.hf.enabled && self.hf.proxy.is_some(),
             RegistryType::Helm => self.helm.enabled && !self.helm.proxies.is_empty(),
             RegistryType::Apk => self.apk.enabled && !self.apk.proxies.is_empty(),
@@ -840,6 +852,7 @@ impl Config {
             // its handlers (quarantine gates proxy downloads).
             RegistryType::Raw => return QuarantineMode::Off,
             RegistryType::Cpan => self.curation.cpan.quarantine.as_ref(),
+            RegistryType::Composer => self.curation.composer.quarantine.as_ref(),
             // Hugging Face has no curation section and its handler no quarantine path
             // (files are kept by the digest the Hub names and checked on the way in), so
             // nothing in it enforces a quarantine; counting it would be the same phantom
@@ -966,6 +979,24 @@ impl Config {
                     "PyPI upstream credentials in config.toml are plaintext — consider NORA_PYPI_PROXIES env var"
                 );
             }
+        }
+        // Composer
+        if self.composer.proxy_auth.is_some() && std::env::var("NORA_COMPOSER_PROXY_AUTH").is_err()
+        {
+            tracing::warn!("Composer proxy credentials in config.toml are plaintext — consider NORA_COMPOSER_PROXY_AUTH env var");
+        }
+        for proxy in &self.composer.proxies {
+            if proxy.auth().is_some() && std::env::var("NORA_COMPOSER_PROXIES").is_err() {
+                tracing::warn!(
+                    url = %proxy.url(),
+                    "Composer upstream credentials in config.toml are plaintext — consider NORA_COMPOSER_PROXIES env var"
+                );
+            }
+        }
+        if self.composer.github_token.is_some()
+            && std::env::var("NORA_COMPOSER_GITHUB_TOKEN").is_err()
+        {
+            tracing::warn!("Composer GitHub token in config.toml is plaintext — consider NORA_COMPOSER_GITHUB_TOKEN env var");
         }
         // Cargo
         if self.cargo.proxy_auth.is_some() && std::env::var("NORA_CARGO_PROXY_AUTH").is_err() {
@@ -1102,6 +1133,15 @@ impl Config {
             result.extend(self.pypi.proxy.as_deref().map(|url| (pypi, url)));
         } else {
             result.extend(self.pypi.proxies.iter().map(|up| (pypi, up.url())));
+        }
+
+        // Composer upstreams: every one, the single `proxy` included (borrowed, as for PyPI:
+        // `proxies` wins over the legacy `proxy`).
+        let composer = RegistryType::Composer.as_str();
+        if self.composer.proxies.is_empty() {
+            result.extend(self.composer.proxy.as_deref().map(|url| (composer, url)));
+        } else {
+            result.extend(self.composer.proxies.iter().map(|up| (composer, up.url())));
         }
         result
     }
@@ -2224,6 +2264,7 @@ impl Config {
         self.rpm.apply_env_overrides();
         self.deb.apply_env_overrides();
         self.cpan.apply_env_overrides();
+        self.composer.apply_env_overrides();
         self.hf.apply_env_overrides();
         self.helm.apply_env_overrides();
         self.apk.apply_env_overrides();

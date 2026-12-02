@@ -79,6 +79,7 @@ async fn every_registry_answer_carries_a_sandbox_policy() {
         (RegistryType::Rpm, "/rpm/x/x.html"),
         (RegistryType::Deb, "/deb/x/x.html"),
         (RegistryType::Cpan, "/cpan/modules/03modlist.data.gz"),
+        (RegistryType::Composer, "/composer/packages.json"),
         (RegistryType::HuggingFace, "/hf/api/models/x/y"),
         (RegistryType::Helm, "/helm/x/index.yaml"),
         (

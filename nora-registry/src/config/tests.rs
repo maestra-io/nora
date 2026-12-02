@@ -522,6 +522,7 @@ fn test_config_default() {
     assert_eq!(config.auth.htpasswd_file, "users.htpasswd");
     assert_eq!(config.auth.token_storage, "data/tokens");
     assert!(!config.cpan.enabled, "CPAN defaults to disabled");
+    assert!(!config.composer.enabled, "Composer defaults to disabled");
     assert!(!config.hf.enabled, "Hugging Face defaults to disabled");
 }
 
@@ -1268,6 +1269,7 @@ fn test_serde_defaults_match_default_impl() {
     assert_serde_default_eq_default::<RpmConfig>("rpm");
     assert_serde_default_eq_default::<DebConfig>("deb");
     assert_serde_default_eq_default::<CpanConfig>("cpan");
+    assert_serde_default_eq_default::<ComposerConfig>("composer");
     assert_serde_default_eq_default::<HfConfig>("hf");
     assert_serde_default_eq_default::<SigningConfig>("signing");
 
@@ -1641,6 +1643,14 @@ fn known_keys_are_not_listed() {
             proxy_auth = "u:p"  # secret
             [cpan]
             proxy_auth = "u:p"  # secret
+            [composer]
+            proxy_auth = "u:p"  # secret
+            github_token = "t"  # secret
+            proxies = [{ url = "https://composer.example", auth = "u:p" }]  # secret
+            [composer]
+            proxy_auth = "u:p"  # secret
+            github_token = "t"  # secret
+            proxies = [{ url = "https://composer.example", auth = "u:p" }]  # secret
             [rpm.proxies]
             fedora = { url = "https://rpm.example", auth = "u:p" }  # secret
         "#;
@@ -3612,6 +3622,7 @@ fn test_any_quarantine_active_false_when_global_fully_overridden_off() {
         &mut config.curation.rpm,
         &mut config.curation.deb,
         &mut config.curation.cpan,
+        &mut config.curation.composer,
         &mut config.curation.helm,
         &mut config.curation.apk,
         &mut config.curation.github,
@@ -3829,6 +3840,7 @@ fn the_release_date_check_of_every_registry() {
         (RegistryType::Rpm, NoNameOrDate),
         (RegistryType::Deb, Dated),
         (RegistryType::Cpan, NoDate),
+        (RegistryType::Composer, Dated),
         (RegistryType::HuggingFace, NoDate),
         (RegistryType::Helm, Dated),
         (RegistryType::Apk, Dated),
@@ -3863,6 +3875,8 @@ fn proxy_forms() -> Vec<(RegistryType, &'static str, fn(&mut Config))> {
         (RegistryType::Rpm, "[rpm]\nenabled = true\n[rpm.proxies]\nfedora = \"https://repo.example.com/fedora\"\n", none),
         (RegistryType::Deb, "[deb]\nenabled = true\n[deb.proxies]\ndebian = \"https://deb.debian.org/debian\"\n", none),
         (RegistryType::Cpan, "[cpan]\nenabled = true\nproxy = \"https://www.cpan.org\"\n", none),
+        (RegistryType::Composer, "[composer]\nenabled = true\nproxy = \"https://repo.packagist.org\"\n", |c| c.composer.proxies.clear()),
+        (RegistryType::Composer, "[composer]\nenabled = true\nproxies = [\"https://repo.packagist.org\"]\n", |c| c.composer.proxy = None),
         (RegistryType::Helm, "[helm]\nenabled = true\n[helm.proxies]\njetstack = \"https://charts.jetstack.io\"\n", none),
         (RegistryType::Apk, "[apk]\nenabled = true\n[apk.proxies]\nalpine = \"https://dl-cdn.alpinelinux.org/alpine\"\n", none),
         (RegistryType::Github, "[github]\nenabled = true\n", none),
@@ -3888,6 +3902,9 @@ fn make_hosted(rt: RegistryType, c: &mut Config) {
         RegistryType::Rpm => (c.rpm.enabled, c.rpm.proxies) = (true, Default::default()),
         RegistryType::Deb => (c.deb.enabled, c.deb.proxies) = (true, Default::default()),
         RegistryType::Cpan => (c.cpan.enabled, c.cpan.proxy) = (true, None),
+        RegistryType::Composer => {
+            (c.composer.enabled, c.composer.proxy, c.composer.proxies) = (true, None, vec![])
+        }
         RegistryType::Raw => c.raw.enabled = true,
         RegistryType::HuggingFace => (c.hf.enabled, c.hf.proxy) = (true, None),
         RegistryType::Helm => (c.helm.enabled, c.helm.proxies) = (true, Default::default()),
@@ -3917,6 +3934,7 @@ fn make_disabled(rt: RegistryType, c: &mut Config) {
         RegistryType::Rpm => c.rpm.enabled = false,
         RegistryType::Deb => c.deb.enabled = false,
         RegistryType::Cpan => c.cpan.enabled = false,
+        RegistryType::Composer => c.composer.enabled = false,
         RegistryType::Raw => c.raw.enabled = false,
         RegistryType::HuggingFace => c.hf.enabled = false,
         RegistryType::Helm => c.helm.enabled = false,
@@ -4334,6 +4352,7 @@ fn curation_env_name(rt: RegistryType) -> Option<&'static str> {
         RegistryType::Rpm => Some("RPM"),
         RegistryType::Deb => Some("DEB"),
         RegistryType::Cpan => Some("CPAN"),
+        RegistryType::Composer => Some("COMPOSER"),
         RegistryType::HuggingFace => None,
         RegistryType::Helm => Some("HELM"),
         RegistryType::Apk => Some("APK"),

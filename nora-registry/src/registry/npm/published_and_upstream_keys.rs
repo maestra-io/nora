@@ -367,6 +367,34 @@ async fn a_failed_listing_keeps_a_published_packument_local() {
     assert_eq!(versions(&ctx, "/npm/corp-lib").await, ["1.0.0"]);
     let resp = send(&ctx.app, Method::GET, "/npm/corp-lib/1.0.0", "").await;
     assert_eq!(resp.status(), StatusCode::OK);
+    // The abbreviated form is still the packument's alone (#957, #1225).
+    let install_v1 = vec![("accept", "application/vnd.npm.install-v1+json")];
+    let resp = crate::test_helpers::send_with_headers(
+        &ctx.app,
+        Method::GET,
+        "/npm/corp-lib",
+        install_v1.clone(),
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("application/vnd.npm.install-v1+json")
+    );
+    let resp = crate::test_helpers::send_with_headers(
+        &ctx.app,
+        Method::GET,
+        "/npm/corp-lib/1.0.0",
+        install_v1,
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let manifest: serde_json::Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+    assert_eq!(manifest["version"], "1.0.0", "{manifest}");
     assert_eq!(asked(&server, "corp-lib").await, 0);
     // An upstream copy in its place is not taken for NORA's own, and NORA cannot tell whether
     // the package is published: unavailable, the upstream not asked.
@@ -1066,6 +1094,58 @@ async fn a_rebuilt_packument_is_served_when_it_cannot_be_stored() {
         .stat("npm/corp-lib/metadata.json")
         .await
         .is_none());
+    assert_eq!(asked(&server, "corp-lib").await, 0);
+}
+
+/// A published package's packument is the abbreviated form when asked for it, rebuilt from
+/// its keys or as stored; its version manifest is the full document (#957, #1225).
+#[tokio::test]
+async fn a_published_packument_is_abbreviated_and_its_manifest_is_not() {
+    use axum::http::header;
+    let server = upstream("corp-lib", &["9.9.9"]).await;
+    let ctx = context(&server, 3600);
+    publish(&ctx, "corp-lib", "1.0.0").await;
+    // Gone: the next read rebuilds it from the published keys, then serves what it stored.
+    let _ = ctx.state.storage.delete("npm/corp-lib/metadata.json").await;
+    let install_v1 = || vec![("accept", "application/vnd.npm.install-v1+json")];
+    for read in ["rebuilt", "stored"] {
+        let resp = crate::test_helpers::send_with_headers(
+            &ctx.app,
+            Method::GET,
+            "/npm/corp-lib",
+            install_v1(),
+            "",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK, "{read}");
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/vnd.npm.install-v1+json"),
+            "{read}"
+        );
+    }
+    let resp = crate::test_helpers::send_with_headers(
+        &ctx.app,
+        Method::GET,
+        "/npm/corp-lib/1.0.0",
+        install_v1(),
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let content_type = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let manifest: serde_json::Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+    assert_eq!(manifest["version"], "1.0.0", "{manifest}");
+    insta::assert_json_snapshot!(
+        "npm_install_v1_published_version_manifest",
+        serde_json::json!({ "content_type": content_type, "body": manifest })
+    );
     assert_eq!(asked(&server, "corp-lib").await, 0);
 }
 

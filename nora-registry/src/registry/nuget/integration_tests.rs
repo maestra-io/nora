@@ -2292,15 +2292,13 @@ async fn test_autocomplete_no_upstream_returns_empty() {
         "",
     )
     .await;
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = body_bytes(resp).await;
-    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(json["totalHits"].as_u64().unwrap(), 0);
-    assert!(json["data"].as_array().unwrap().is_empty());
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
 }
 
+/// Nothing local matches and the autocomplete host is unreachable: 503, not an empty
+/// list that says no package matches.
 #[tokio::test]
-async fn test_autocomplete_unreachable_upstream_returns_empty() {
+async fn test_autocomplete_unreachable_upstream_with_nothing_local_is_503() {
     let ctx = create_test_context_with_config(|cfg| {
         cfg.nuget.enabled = true;
         cfg.nuget.proxy = Some("http://127.0.0.1:1".to_string());
@@ -2368,6 +2366,23 @@ async fn test_registration_page_unreachable_upstream() {
     assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
 }
 
+/// A package held locally under the id `test.pkg`, for the stale fallbacks.
+async fn seed_test_package(ctx: &crate::test_helpers::TestContext) {
+    for (key, data) in [
+        (
+            "nuget/flatcontainer/test.pkg/1.0.0/test.pkg.1.0.0.nupkg",
+            &b"nupkg"[..],
+        ),
+        (
+            "nuget/flatcontainer/test.pkg/index.json",
+            br#"{"versions":["1.0.0"]}"#,
+        ),
+    ] {
+        ctx.state.storage.put(key, data).await.unwrap();
+    }
+    ctx.state.repo_index.invalidate("nuget");
+}
+
 /// Search fallback adds X-Nora-Stale header when upstream is unreachable (#422)
 #[tokio::test]
 async fn test_search_fallback_has_stale_header() {
@@ -2377,6 +2392,8 @@ async fn test_search_fallback_has_stale_header() {
         cfg.nuget.search_service = "http://127.0.0.1:1/query".to_string();
         cfg.nuget.serve_stale = true;
     });
+    // What NORA holds of the query is what it answers with, marked stale.
+    seed_test_package(&ctx).await;
     let resp = send(&ctx.app, Method::GET, "/nuget/v3/query?q=test", "").await;
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(
@@ -2408,6 +2425,8 @@ async fn test_autocomplete_fallback_has_stale_header() {
         cfg.nuget.autocomplete = "http://127.0.0.1:1/autocomplete".to_string();
         cfg.nuget.serve_stale = true;
     });
+    // What NORA holds of the query is what it answers with, marked stale.
+    seed_test_package(&ctx).await;
     let resp = send(&ctx.app, Method::GET, "/nuget/v3/autocomplete?q=test", "").await;
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(

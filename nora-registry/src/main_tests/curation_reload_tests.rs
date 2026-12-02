@@ -333,6 +333,7 @@ fn a_reload_installs_the_engine_of_the_file_it_reads() {
     let slot = arc_swap::ArcSwap::from_pointee(super::ReloadableConfig {
         curation_engine: build_curation_engine(&enforce()).unwrap(),
         bypass_token: None,
+        loaded_at: 0,
     });
     let reads = |slot: &arc_swap::ArcSwap<super::ReloadableConfig>| {
         RegistryType::all()
@@ -406,6 +407,7 @@ fn an_env_only_reload_applies_a_changed_blocklist() {
     let slot = arc_swap::ArcSwap::from_pointee(super::ReloadableConfig {
         curation_engine: build_curation_engine(started.as_ref().unwrap()).unwrap(),
         bypass_token: None,
+        loaded_at: 0,
     });
     let held = super::HeldQuarantine::of(&started.as_ref().unwrap().curation);
     let blocked = |slot: &arc_swap::ArcSwap<super::ReloadableConfig>| {

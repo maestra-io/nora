@@ -67,6 +67,7 @@ fn ok(user: &str, role: Role) -> BasicDecision {
     BasicDecision::Authenticated {
         user: user.into(),
         role,
+        api_token: None,
     }
 }
 
@@ -142,6 +143,19 @@ impl Row {
 /// One row: the Basic credentials `user:password` sent with `method` to a
 /// non-admin path; the decision wanted and whether the store is read.
 fn row(setup: Setup, credentials: &str, method: Method, want: BasicDecision, read: bool) -> Row {
+    // The identity of the token owner is the token's: the decision names the token it
+    // passed as, which an htpasswd login never does.
+    let want = match want {
+        BasicDecision::Authenticated { user, role, .. } if user == OWNER => {
+            let password = credentials.split_once(':').map_or("", |(_, p)| p);
+            BasicDecision::Authenticated {
+                user,
+                role,
+                api_token: Some(crate::tokens::file_id(password)),
+            }
+        }
+        want => want,
+    };
     Row {
         setup,
         encoded: STANDARD.encode(credentials),

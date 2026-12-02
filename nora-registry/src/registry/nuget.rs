@@ -15,12 +15,13 @@
 
 use crate::activity_log::{ActionType, ActivityEntry};
 use crate::audit::AuditEntry;
+use crate::circuit_breaker::BreakerScope;
 use crate::config::UpstreamAuth;
 use crate::registry::{
-    mark_revalidated, nora_base_url, proxy_error_response, proxy_fetch_artifact,
-    proxy_fetch_conditional, proxy_fetch_shared, proxy_fetch_text, read_cached_artifact,
-    read_validators, spawn_cache_body, write_validators, CachedArtifact, ProxyError, Revalidation,
-    Validators,
+    circuit_open_response, mark_revalidated, nora_base_url, proxy_error_response,
+    proxy_fetch_artifact, proxy_fetch_conditional, proxy_fetch_shared, proxy_fetch_text,
+    read_cached_artifact, read_validators, spawn_cache_body, write_validators, CachedArtifact,
+    ProxyError, Revalidation, Validators,
 };
 use crate::registry_type::RegistryType;
 use crate::secrets::expose_opt;
@@ -44,6 +45,9 @@ pub(crate) use hosted::HostedIndex;
 
 const UPSTREAM_DEFAULT: &str = "https://api.nuget.org";
 const SEARCH_TIMEOUT_SECS: u64 = 5;
+/// The most entries a search or autocomplete page holds, whatever `take` asks: nuget.org's limit
+/// (it answers a larger `take` with its default page, measured 15.11.2026).
+const SEARCH_TAKE_MAX: usize = 1000;
 const DEFAULT_SEARCH: &str = "https://azuresearch-usnc.nuget.org/query";
 const DEFAULT_AUTOCOMPLETE: &str = "https://azuresearch-usnc.nuget.org/autocomplete";
 
@@ -399,7 +403,7 @@ async fn proxied_search(
 ) -> Response {
     let query = params.q.unwrap_or_default();
     let skip = params.skip.unwrap_or(0);
-    let take = params.take.unwrap_or(20);
+    let take = params.take.unwrap_or(20).min(SEARCH_TAKE_MAX);
     let prerelease = params.prerelease.unwrap_or(false);
     let sem_ver_level = params.sem_ver_level;
     let id = params.id;
@@ -445,7 +449,9 @@ async fn proxied_search(
         None, // the search services are public
         None,
         &state.circuit_breaker,
-        RegistryType::Nuget,
+        // Each search host has a breaker of its own (#1243): a failing one must not open
+        // `nuget`, which restore of an uncached package goes through.
+        BreakerScope::upstream(RegistryType::Nuget, service),
     )
     .await
     {
@@ -475,9 +481,9 @@ async fn proxied_search(
             }
         }
         Err(ProxyError::NotFound) => with_json(br#"{"totalHits":0,"data":[]}"#.to_vec()),
-        Err(_) => {
+        Err(e) => {
             if !state.config.nuget.serve_stale {
-                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                return search_unavailable(&e);
             }
             match kind {
                 Search::Query => {
@@ -487,7 +493,14 @@ async fn proxied_search(
                     tracing::info!("NuGet autocomplete: upstream unavailable, using local index")
                 }
             }
-            with_json_stale(local().await)
+            // The local index answers, marked stale, only with entries: an empty page reads
+            // as "no such package" to a client (#1233); otherwise unavailable.
+            let data = local().await;
+            if has_hits(&data) {
+                with_json_stale(data)
+            } else {
+                search_unavailable(&e)
+            }
         }
     }
 }
@@ -1008,6 +1021,16 @@ async fn flatcontainer_download(
     filename: &str,
 ) -> Response {
     if !is_safe_path(path) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    // The id, the version and the file name are each one the NuGet protocol allows. A byte the
+    // upstream URL drops or cuts at (`%09`, `%3F`) would make it fetch another package.
+    if !is_valid_package_id(&id.to_lowercase())
+        || !is_valid_version(ver)
+        || !filename
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+'))
+    {
         return StatusCode::BAD_REQUEST.into_response();
     }
 
@@ -2686,6 +2709,26 @@ async fn registration_response(raw: Bytes, upstream: &str, base_url: &str) -> Re
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
+/// Whether the page of a local search or autocomplete result (`data`, after `skip` and `take`)
+/// names anything: a page past what NORA holds of the query is no answer while the host is
+/// down, though `totalHits` counts the matches before it.
+fn has_hits(data: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(data)
+        .ok()
+        .and_then(|result| result["data"].as_array().map(|page| !page.is_empty()))
+        .unwrap_or(false)
+}
+
+/// The answer of search or autocomplete when their host cannot answer and nothing local
+/// does: unavailable (503, as restore answers), never an empty result that says no package
+/// matches.
+fn search_unavailable(e: &ProxyError) -> Response {
+    match e {
+        ProxyError::CircuitOpen(key) => circuit_open_response(key),
+        _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
 /// JSON response with `X-Nora-Stale: true` header indicating degraded/fallback data.
 fn with_json_stale(data: Vec<u8>) -> Response {
     (
@@ -3595,3 +3638,33 @@ mod imported_memo_tests;
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 pub(crate) mod two_process_tests;
+
+#[cfg(test)]
+mod url_fold;
+
+/// Search and autocomplete go to their own hosts (`nuget.search_service`, `nuget.autocomplete`,
+/// for nuget.org not `api.nuget.org`), so each reports to the breaker of that host, not to the
+/// one restore goes through: a failing search host does not stop restore from a healthy
+/// package source, and the reverse.
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod search_breaker;
+
+/// Проверка находок ревью #1233 (session-3): каждый тест описывает ожидаемое поведение и падает,
+/// если находка верна.
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod review_1233_findings;
+
+/// Second pass over #1233 (review of f5b3fbe): autocomplete versions of a hosted package, the leaf
+/// when hosted records cannot be listed, the leaf's upstream auth, and the upstream leaf branch.
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod review_1233_second_pass;
+
+/// Third pass over #1233 (review of f8a5d87): the leaf's `listed` comes from the registration
+/// NORA has stored or the upstream's leaf, not from the flatcontainer index; a stored registration
+/// serves its leaf without the flatcontainer index or the proxy.
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod review_1233_third_pass;

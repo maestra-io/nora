@@ -42,7 +42,7 @@ fn remote_page(elsewhere: &str, lower: &str, upper: &str) -> serde_json::Value {
 /// Tests count only its registration requests: wiremock hands a dropped server on to the
 /// next one started, and a background request of an earlier context may still reach it.
 async fn elsewhere() -> MockServer {
-    let elsewhere = MockServer::start().await;
+    let elsewhere = MockServer::builder().start().await;
     Mock::given(method("GET"))
         .and(path_regex(r"/page/[^/]+/[^/]+\.json$"))
         .respond_with(|req: &wiremock::Request| {

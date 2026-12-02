@@ -319,6 +319,12 @@ fn build_context_full(
             ..crate::config::DebConfig::default()
         },
         cpan: crate::config::CpanConfig::default(),
+        // Off, and no upstream: a test turns it on and names its own.
+        composer: crate::config::ComposerConfig {
+            proxy: None,
+            proxy_timeout: 5,
+            ..crate::config::ComposerConfig::default()
+        },
         hf: crate::config::HfConfig::default(),
         helm: crate::config::HelmConfig::default(),
         apk: crate::config::ApkConfig::default(),
@@ -390,6 +396,14 @@ fn build_context_full(
     } else {
         None
     };
+    let docker_tokens = (auth_enabled && config.auth.docker_anon_pull).then(|| {
+        let dir = tempdir.path().join("tokens");
+        std::fs::create_dir_all(&dir).expect("token dir");
+        Arc::new(
+            crate::auth::docker_token::DockerTokens::load_or_create(&dir)
+                .expect("docker token key"),
+        )
+    });
 
     // The curation engine is the one the server builds (main.rs `build_curation_engine`), so a
     // test sees exactly the filters production installs. A list that does not parse fails the
@@ -414,6 +428,7 @@ fn build_context_full(
     let reloadable = Arc::new(arc_swap::ArcSwap::from_pointee(crate::ReloadableConfig {
         curation_engine,
         bypass_token,
+        loaded_at: chrono::Utc::now().timestamp(),
     }));
 
     let leak_finders = crate::metrics::LeakFinders::new(config.upstream_hostnames());
@@ -502,6 +517,7 @@ fn build_context_full(
         docker_auth: Arc::new(docker_auth),
         docker_date_walks: Default::default(),
         upstream_dates: Default::default(),
+        docker_tokens,
         repo_index: Arc::new(RepoIndex::new()),
         http_client,
         http_client_no_redirect,
@@ -664,6 +680,9 @@ pub struct OpCounts {
     held_put: std::sync::Mutex<Option<String>>,
     put_parked: tokio::sync::Notify,
     put_released: tokio::sync::Notify,
+    /// Keys the listings returned: a listing is one round-trip, but its cost grows with what
+    /// it enumerates (an object store pages it, a local store walks it).
+    listed: AtomicUsize,
 }
 
 impl OpCounts {
@@ -771,6 +790,16 @@ impl OpCounts {
             count.store(0, Ordering::Relaxed);
         }
         self.log.lock().unwrap().clear();
+        self.listed.store(0, Ordering::Relaxed);
+    }
+
+    /// Keys every listing since the last [`reset`](Self::reset) returned, together.
+    pub fn listed_keys(&self) -> usize {
+        self.listed.load(Ordering::Relaxed)
+    }
+
+    fn enumerated(&self, keys: usize) {
+        self.listed.fetch_add(keys, Ordering::Relaxed);
     }
 
     /// Round-trips counted since the last [`reset`](Self::reset).
@@ -918,7 +947,9 @@ impl crate::storage::StorageBackend for OpCountingBackend {
 
     async fn list(&self, prefix: &str) -> crate::storage::Result<Vec<String>> {
         self.counts.hit("list", prefix);
-        self.inner.list(prefix).await
+        let keys = self.inner.list(prefix).await?;
+        self.counts.enumerated(keys.len());
+        Ok(keys)
     }
 
     async fn stat(&self, key: &str) -> Option<crate::storage::FileMeta> {
@@ -934,7 +965,9 @@ impl crate::storage::StorageBackend for OpCountingBackend {
         // The listing is taken first: a write made while it is stalled is not in it.
         let listing = self.inner.list_with_meta(prefix).await;
         self.counts.wait_unstalled(prefix).await;
-        listing
+        let keys = listing?;
+        self.counts.enumerated(keys.len());
+        Ok(keys)
     }
 
     async fn health_check(&self) -> bool {
@@ -1037,6 +1070,42 @@ struct Faults {
     park_next_stat: Option<String>,
     /// A `stat` waits on [`StorageOutage::park_next_stat_of`] now.
     stat_parked: bool,
+    /// Key suffixes whose writes fail.
+    writes: Vec<String>,
+    /// Key suffixes whose writes land but report a failure.
+    landed_writes: Vec<String>,
+    /// Writes held at the store until released, each once.
+    held: Vec<WriteHold>,
+}
+
+/// A write [`StorageOutage::hold_write_of`] stops at the store, before anything is stored,
+/// until it is released: for a test that orders the writes of concurrent requests by the
+/// writes themselves, not by timing them.
+#[derive(Clone)]
+pub struct WriteHold {
+    suffix: String,
+    containing: Vec<u8>,
+    reached: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+impl WriteHold {
+    /// Wait until the held write has reached the store.
+    pub async fn reached(&self) {
+        self.reached.notified().await;
+    }
+
+    /// Let the held write go on.
+    pub fn release(&self) {
+        self.release.notify_one();
+    }
+
+    fn holds(&self, key: &str, data: &[u8]) -> bool {
+        key.ends_with(self.suffix.as_str())
+            && data
+                .windows(self.containing.len().max(1))
+                .any(|w| w == self.containing.as_slice())
+    }
 }
 
 /// How the read of a key fails.
@@ -1196,6 +1265,40 @@ impl StorageOutage {
             .any(|s| key.ends_with(s.as_str()))
     }
 
+    /// Fail the writes of the keys ending with `suffix` with a network error; other writes and
+    /// every read answer.
+    pub fn fail_writes_of(&self, suffix: &str) {
+        self.faults().writes.push(suffix.to_string());
+    }
+
+    /// Store the writes of the keys ending with `suffix`, then report a network error — as
+    /// `LocalStorage::put` does when the rename published the body and the directory sync or
+    /// the pin after it fails: the caller cannot tell the write landed.
+    pub fn fail_writes_after_landing_of(&self, suffix: &str) {
+        self.faults().landed_writes.push(suffix.to_string());
+    }
+
+    /// Hold the next write of a key ending with `suffix` whose bytes contain `containing`: it
+    /// waits at the store until [`WriteHold::release`], and [`WriteHold::reached`] tells the
+    /// test it is there. Other writes go on.
+    pub fn hold_write_of(&self, suffix: &str, containing: &[u8]) -> WriteHold {
+        let hold = WriteHold {
+            suffix: suffix.to_string(),
+            containing: containing.to_vec(),
+            reached: Arc::default(),
+            release: Arc::default(),
+        };
+        self.faults().held.push(hold.clone());
+        hold
+    }
+
+    /// The hold the write of `key` with `data` meets, taken so it holds once.
+    fn take_hold(&self, key: &str, data: &[u8]) -> Option<WriteHold> {
+        let mut faults = self.faults();
+        let at = faults.held.iter().position(|h| h.holds(key, data))?;
+        Some(faults.held.remove(at))
+    }
+
     /// Bring the store back and clear every fault: operations waiting on a silent store go on,
     /// and every later one is answered.
     pub fn end(&self) {
@@ -1217,6 +1320,22 @@ impl StorageOutage {
         while self.mode() == STORE_SILENT {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
+    }
+
+    /// Whether a write of `key` fails now.
+    fn write_fails(&self, key: &str) -> bool {
+        self.faults()
+            .writes
+            .iter()
+            .any(|suffix| key.ends_with(suffix.as_str()))
+    }
+
+    /// Whether a write of `key` lands and then reports a failure.
+    fn write_lands_then_fails(&self, key: &str) -> bool {
+        self.faults()
+            .landed_writes
+            .iter()
+            .any(|suffix| key.ends_with(suffix.as_str()))
     }
 
     /// Whether a listing of `prefix` fails now.
@@ -1243,7 +1362,7 @@ impl StorageOutage {
 /// fails with a network error and `stat` finds nothing, as an object store behind a dropped
 /// connection answers: the store holds what was written, but cannot say so.
 pub struct OutageBackend {
-    inner: crate::storage::ObjectStorage,
+    inner: Arc<dyn crate::storage::StorageBackend>,
     outage: StorageOutage,
 }
 
@@ -1251,7 +1370,19 @@ pub struct OutageBackend {
 pub fn outage_storage() -> (Storage, StorageOutage) {
     let outage = StorageOutage(Arc::default(), Arc::default());
     let backend = OutageBackend {
-        inner: crate::storage::ObjectStorage::in_memory(),
+        inner: Arc::new(crate::storage::ObjectStorage::in_memory()),
+        outage: outage.clone(),
+    };
+    (Storage::from_backend(Arc::new(backend)), outage)
+}
+
+/// A local [`Storage`] at `path` with the same outage switch: for a test that needs what only
+/// a filesystem has, such as a file's modification time ([`put_written_days_ago`] — the
+/// context's `storage.path` must be `path`).
+pub fn local_outage_storage(path: &str) -> (Storage, StorageOutage) {
+    let outage = StorageOutage(Arc::default(), Arc::default());
+    let backend = OutageBackend {
+        inner: Arc::new(crate::storage::LocalStorage::new(path)),
         outage: outage.clone(),
     };
     (Storage::from_backend(Arc::new(backend)), outage)
@@ -1285,7 +1416,18 @@ impl crate::storage::StorageBackend for OutageBackend {
     async fn put(&self, key: &str, data: &[u8], sha256: &str) -> crate::storage::Result<()> {
         self.outage.wait_answer().await;
         self.check()?;
-        self.inner.put(key, data, sha256).await
+        if let Some(hold) = self.outage.take_hold(key, data) {
+            hold.reached.notify_one();
+            hold.release.notified().await;
+        }
+        if self.outage.write_fails(key) {
+            return Err(network_error());
+        }
+        self.inner.put(key, data, sha256).await?;
+        if self.outage.write_lands_then_fails(key) {
+            return Err(network_error());
+        }
+        Ok(())
     }
 
     async fn get(&self, key: &str) -> crate::storage::Result<(axum::body::Bytes, Option<String>)> {
@@ -2209,4 +2351,65 @@ pub fn pypi_dist(filename: &str, payload: &[u8]) -> Vec<u8> {
         .unwrap();
     zip.write_all(payload).unwrap();
     zip.finish().unwrap().into_inner()
+}
+
+// ---------------------------------------------------------------------------
+// Smuggled-byte matrix (shared by the per-format `url_fold` test modules)
+// ---------------------------------------------------------------------------
+
+/// The bytes a name must not carry into an upstream URL, as they stand in a path: control bytes
+/// the URL parser drops (`%09`, `%0A`, `%0D`) and the delimiters it cuts at (`%3F` = `?`, `%23` = `#`).
+pub const SMUGGLED: [&str; 5] = ["%09", "%0A", "%0D", "%3F", "%23"];
+
+/// An upstream that answers every request with 200 and keeps what it was asked.
+pub async fn answering_upstream() -> wiremock::MockServer {
+    use wiremock::matchers::any;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let up = MockServer::builder().start().await;
+    Mock::given(any())
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"UP".to_vec()))
+        .mount(&up)
+        .await;
+    up
+}
+
+/// Every `uri` is refused with `status` (the handler's own refusal), and the upstream is never asked.
+pub async fn assert_refused_as(
+    label: &str,
+    status: axum::http::StatusCode,
+    uris: &[String],
+    configure: impl Fn(&mut Config, &str),
+) {
+    for uri in uris {
+        let up = answering_upstream().await;
+        let ctx = create_test_context_with_config(|cfg| configure(cfg, &up.uri()));
+        let resp = send(&ctx.app, axum::http::Method::GET, uri, "").await;
+        assert_eq!(resp.status(), status, "{label}: {uri}");
+        let asked = upstream_paths(&up).await;
+        assert!(
+            asked.is_empty(),
+            "{label}: {uri} reached upstream as {asked:?}"
+        );
+    }
+}
+
+/// Refused with 400, the status of a name or version the handler rejects.
+pub async fn assert_refused(label: &str, uris: &[String], configure: impl Fn(&mut Config, &str)) {
+    assert_refused_as(label, axum::http::StatusCode::BAD_REQUEST, uris, configure).await;
+}
+
+/// `uri` is a legitimate name: it is not refused, and the upstream is asked for it.
+pub async fn assert_served_upstream(label: &str, uri: &str, configure: impl Fn(&mut Config, &str)) {
+    let up = answering_upstream().await;
+    let ctx = create_test_context_with_config(|cfg| configure(cfg, &up.uri()));
+    let resp = send(&ctx.app, axum::http::Method::GET, uri, "").await;
+    assert_ne!(
+        resp.status(),
+        axum::http::StatusCode::BAD_REQUEST,
+        "{label}: {uri} refused"
+    );
+    assert!(
+        !upstream_paths(&up).await.is_empty(),
+        "{label}: {uri} never reached upstream"
+    );
 }

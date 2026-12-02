@@ -46,6 +46,18 @@ pub(crate) fn storage_key(path: &str) -> String {
     format!("maven/{path}")
 }
 
+/// Whether a request path (as decoded) holds only what a Maven coordinate and its file name
+/// hold: ASCII letters and digits, `.`, `-`, `_`, `+` and `~` (versions), and `/`. Maven's version
+/// rule bans `\ / : " < > | ? *` and nothing else (`maven-model-builder`
+/// `DefaultModelValidator`, `ILLEGAL_VERSION_CHARS`), so `~` is a version byte; the group and
+/// artifact ids hold letters, digits, `-`, `_`, `.` (`validateId`). Anything else — `\t`, `\n`,
+/// `?`, `#` — is dropped or cut by the upstream URL, so the upstream would fetch a coordinate other
+/// than the one curation checked.
+fn is_maven_path(path: &str) -> bool {
+    path.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+' | b'~' | b'/'))
+}
+
 pub fn routes() -> Router<AppState> {
     Router::new().route(
         "/maven2/{*path}",
@@ -334,7 +346,7 @@ async fn central_search_date(
         .map_err(|e| match e {
             super::ProxyError::NotFound => DateMiss::NotFound,
             super::ProxyError::Timeout(_) => DateMiss::Timeout,
-            super::ProxyError::RateLimited(_) => DateMiss::Status(429),
+            super::ProxyError::Throttled(_) => DateMiss::Status(429),
             super::ProxyError::Upstream(status) | super::ProxyError::Denied(status, _) => {
                 DateMiss::Status(status)
             }
@@ -600,12 +612,9 @@ async fn download(
 ) -> Response {
     let key = storage_key(&path);
     // A path with an empty segment names another artifact's file and must not reach
-    // curation, storage or an upstream (which may normalise it to that artifact). So does a
-    // byte the upstream URL parser strips or reads as a delimiter (control, space, `#`, `?`):
-    // curation would judge one GAV and the upstream serve another.
-    if !crate::validation::is_url_path_stable(&path)
-        || crate::validation::validate_storage_key(&key).is_err()
-    {
+    // curation, storage or an upstream (which may normalise it to that artifact). Nor may one
+    // with a byte the upstream URL drops or cuts at (`%09`, `%3F`): see `is_maven_path`.
+    if !is_maven_path(&path) || crate::validation::validate_storage_key(&key).is_err() {
         tracing::debug!(path = %path.escape_debug(), "Maven: invalid path");
         return (StatusCode::BAD_REQUEST, "Invalid path").into_response();
     }
@@ -1252,7 +1261,12 @@ async fn upload(
     user: Option<Extension<crate::auth::AuthenticatedUser>>,
     body: axum::body::Body,
 ) -> Response {
-    if !path.is_ascii() || path.contains("..") || path.contains('\0') || path.starts_with('/') {
+    if !path.is_ascii()
+        || path.contains("..")
+        || path.contains('\0')
+        || path.starts_with('/')
+        || !is_maven_path(&path)
+    {
         return (StatusCode::BAD_REQUEST, "Invalid path").into_response();
     }
     // An empty segment (`com//x`, `x.jar/`) would name another artifact's file: refuse it
@@ -1478,6 +1492,7 @@ async fn upload(
             match state.storage.put(&key, &body).await {
                 Ok(()) => {
                     state.metrics.record_upload("maven");
+                    state.repo_index.invalidate("maven");
                     StatusCode::CREATED.into_response()
                 }
                 Err(e) => {
@@ -1947,6 +1962,7 @@ async fn merge_and_cache_proxy_metadata(
             tracing::warn!(key = %key, error = %error, "maven: failed to cache metadata");
         } else {
             compute_and_store_checksums(&state.storage, &key, &data).await;
+            state.repo_index.invalidate("maven");
         }
     }
 
@@ -2155,3 +2171,6 @@ mod per_maven_resolver;
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod maven_version_metadata_identity;
+
+#[cfg(test)]
+mod url_fold;

@@ -3830,6 +3830,7 @@ mod integration_tests {
                 .store(std::sync::Arc::new(crate::ReloadableConfig {
                     curation_engine,
                     bypass_token: None,
+                    loaded_at: 0,
                 }));
         };
 
@@ -4098,6 +4099,7 @@ mod integration_tests {
         let reloaded = crate::ReloadableConfig {
             curation_engine,
             bypass_token: None,
+            loaded_at: 0,
         };
         ctx.state.reloadable.store(std::sync::Arc::new(reloaded));
         assert_eq!(

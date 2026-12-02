@@ -755,7 +755,10 @@ impl BlobSource {
         &self,
         offset: u64,
         total: Option<u64>,
+        limits: &crate::circuit_breaker::RateLimits,
+        cb_key: &str,
     ) -> Result<(reqwest::Response, u64), FillFailure> {
+        limits.check(cb_key).map_err(FillFailure::Refused)?;
         let response = match self.send(Some(offset)).await {
             Ok(response) => response,
             Err(BlobRequestError::Network(reason)) => {
@@ -791,6 +794,13 @@ impl BlobSource {
                 }
                 _ => Ok((response, offset)),
             },
+            // 429: alive, and not to be asked again until its Retry-After (#1191)
+            reqwest::StatusCode::TOO_MANY_REQUESTS => {
+                let retry_after = response.headers().get(reqwest::header::RETRY_AFTER);
+                Err(FillFailure::Refused(
+                    limits.limited(cb_key, retry_after.map(|v| v.as_bytes())),
+                ))
+            }
             // 4xx: upstream is alive and answered (a rejected token, say), as on open (#606)
             status if status.is_client_error() => {
                 Err(FillFailure::Refused(ProxyError::Upstream(status.as_u16())))
@@ -859,6 +869,7 @@ pub async fn open_blob_from_upstream(
         crate::registry_type::RegistryType::Docker.as_str(),
         upstream_url,
     );
+    cb.rate_limits().check(&cb_key)?;
     let probe = cb.check(&cb_key)?;
 
     let source = BlobSource {
@@ -888,6 +899,14 @@ pub async fn open_blob_from_upstream(
             return Err(source.proxy_error(e));
         }
     };
+
+    if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        cb.record_alive(&cb_key, probe);
+        let retry_after = response.headers().get(reqwest::header::RETRY_AFTER);
+        return Err(cb
+            .rate_limits()
+            .limited(&cb_key, retry_after.map(|v| v.as_bytes())));
+    }
 
     if !response.status().is_success() {
         let status = response.status().as_u16();
@@ -1048,8 +1067,16 @@ pub(crate) async fn spool_upstream_blob(
                 "Proxy blob body interrupted, resuming from upstream"
             );
             tokio::time::sleep(UPSTREAM_RESUME_BACKOFF * stalls).await;
-            match source.resume(bytes_written, content_length).await {
+            match source
+                .resume(bytes_written, content_length, cb.rate_limits(), &cb_key)
+                .await
+            {
                 Ok(next) => break next,
+                // A rate-limited upstream is not asked again within its window: the fill ends.
+                Err(FillFailure::Refused(e @ ProxyError::RateLimited { .. })) => {
+                    cb.record_alive(&cb_key, probe);
+                    return Err(e);
+                }
                 Err(e) => last = e,
             }
         };
@@ -1154,6 +1181,8 @@ pub async fn fetch_manifest_from_upstream(
         crate::registry_type::RegistryType::Docker.as_str(),
         upstream_url,
     );
+    // A rate-limited upstream is left alone until its Retry-After, before it can take a probe.
+    cb.rate_limits().check(&cb_key)?;
     let probe = cb.check(&cb_key)?;
 
     let url = format!(
@@ -1229,15 +1258,19 @@ pub async fn fetch_manifest_from_upstream(
 
     tracing::debug!(status = %response.status(), "Final upstream response");
 
+    // Docker Hub pull-rate limit (C55): a 429 the client is told about, not a missing manifest.
+    if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        // Alive and refusing for a while: not a failure for the breaker (#1191).
+        cb.record_alive(&cb_key, probe);
+        let retry_after = response.headers().get(reqwest::header::RETRY_AFTER);
+        return Err(cb
+            .rate_limits()
+            .limited(&cb_key, retry_after.map(|v| v.as_bytes())));
+    }
+
     if !response.status().is_success() {
         let status = response.status().as_u16();
         tracing::warn!(status = %response.status(), "Upstream returned non-success status");
-        if status == 429 {
-            // Docker Hub pull-rate limit: back off, and tell the client so (C55)
-            // instead of letting it read as a missing manifest.
-            cb.record_failure(&cb_key, probe);
-            return Err(crate::registry::upstream_4xx(status, response.headers()));
-        }
         if (400..500).contains(&status) {
             // 4xx — upstream is alive and answered (e.g. manifest not found);
             // recover the breaker rather than counting it as a failure (#606).

@@ -77,13 +77,19 @@ async fn test_docker_v2_ignores_anonymous_read() {
 
 // --- #778: anonymous Docker pull via the `docker_anon_pull` opt-in ---
 
-/// docker_anon_pull=true: the `GET /v2/` ping is served anonymously
-/// (200, no challenge) so the Docker client proceeds without credentials.
+/// docker_anon_pull=true: the anonymous `GET /v2/` ping is a Bearer challenge naming the
+/// token service, not 200 (#1226): answered 200 it told docker no credentials were wanted,
+/// so docker never sent the ones `docker login` stored and push failed. An anonymous
+/// client follows the challenge to a pull token (auth::docker_token).
 #[tokio::test]
-async fn test_docker_anon_pull_allows_v2_ping() {
+async fn test_docker_anon_pull_ping_points_at_the_token_service() {
     let ctx = create_test_context_with_docker_anon_pull(&[("admin", "secret")]);
     let response = send(&ctx.app, Method::GET, "/v2/", "").await;
-    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let challenge = response.headers()[axum::http::header::WWW_AUTHENTICATE]
+        .to_str()
+        .unwrap();
+    assert!(challenge.starts_with("Bearer realm="), "{challenge}");
 }
 
 /// docker_anon_pull=true: an anonymous manifest read passes the auth

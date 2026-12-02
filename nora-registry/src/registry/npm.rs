@@ -650,6 +650,12 @@ async fn handle_request(
     RawQuery(query): RawQuery,
     Extension(user): Extension<AuthenticatedUser>,
 ) -> Response {
+    // A name or version with a byte the upstream URL drops or cuts at (`%09`, `%3F`) is no name
+    // of the registry: refused before curation, the cache or the upstream see it.
+    if !is_npm_path(&path) {
+        return (StatusCode::BAD_REQUEST, "Invalid path").into_response();
+    }
+
     // Handle npm whoami endpoint
     if path == "-/whoami" {
         return handle_whoami(&user).await;
@@ -695,12 +701,6 @@ async fn handle_request(
     // curation, storage or any upstream request sees the name.
     if let Err(e) = crate::validation::validate_storage_key(&key) {
         return (StatusCode::BAD_REQUEST, e.to_string()).into_response();
-    }
-    // Nor a byte the upstream URL parser strips or reads as a delimiter (control, space, `#`,
-    // `?`): curation would judge one name and the upstream serve another.
-    if !crate::validation::is_url_path_stable(&path) {
-        tracing::debug!(path = %path.escape_debug(), "npm: path not stable in a URL");
-        return (StatusCode::BAD_REQUEST, "Invalid path").into_response();
     }
 
     let package_name = if let Some((name, _)) = github_packages {
@@ -2199,7 +2199,11 @@ async fn serve_metadata(
             Some(spec) => published_version_manifest(state, name, spec, &base).await,
         },
         Published::No => {
-            upstream_metadata(state, headers, path, name, &cache_key, spec.is_none()).await
+            let document = match spec {
+                None => Document::Packument,
+                Some(_) => Document::Other,
+            };
+            upstream_metadata(state, headers, path, name, &cache_key, document).await
         }
         // The listing failed. A packument NORA assembled is still here: the package is published,
         // and its documents are served as they are, read only. Without one, or with an upstream copy
@@ -2210,6 +2214,7 @@ async fn serve_metadata(
                 Ok(data) if is_assembled_by_nora(&state.storage, &key, &data).await => match spec {
                     None => packument_response(
                         headers,
+                        Document::Packument,
                         rebase_hosted_tarballs(data, PUBLIC_BASE, name),
                         &base,
                         None,
@@ -2241,6 +2246,7 @@ async fn published_packument_response(
     let respond = |data: Bytes| {
         packument_response(
             headers,
+            Document::Packument,
             rebase_hosted_tarballs(data, PUBLIC_BASE, name),
             base,
             None,
@@ -2518,9 +2524,13 @@ async fn uncached_upstream_metadata(
     .await
     {
         Ok(data) => match rewrite_for_nora(state, &data, upstream.url, path, Links::Served) {
-            Some(rewritten) => {
-                packument_response(headers, Bytes::from(rewritten), &nora_base_url(state), None)
-            }
+            Some(rewritten) => packument_response(
+                headers,
+                Document::Other,
+                Bytes::from(rewritten),
+                &nora_base_url(state),
+                None,
+            ),
             None => StatusCode::NOT_FOUND.into_response(),
         },
         Err(ProxyError::CircuitOpen(reg)) => circuit_open_response(&reg),
@@ -2573,12 +2583,18 @@ fn search_names_private(state: &AppState, query: &str) -> bool {
 /// form asked for, whether `min_release_age` filters it, the base it is served under and
 /// the curation loaded (a reload swaps the snapshot, so its address names it; the render's
 /// minute of life bounds a reused address). The memo key is this and the document's digest.
-fn render_variant(state: &AppState, headers: &HeaderMap, path: &str, filtered: bool) -> String {
+fn render_variant(
+    state: &AppState,
+    headers: &HeaderMap,
+    path: &str,
+    document: Document,
+    filtered: bool,
+) -> String {
     let curation = state.curation();
     format!(
         "{path}\n{}\n{}{}\n{:p}\n",
         nora_base_url(state),
-        u8::from(wants_install_v1(headers)),
+        u8::from(document == Document::Packument && wants_install_v1(headers)),
         u8::from(filtered && curation.curation_engine.metadata_filter_active()),
         Arc::as_ptr(&*curation),
     )
@@ -2593,6 +2609,7 @@ async fn shared_render(
     state: &AppState,
     headers: &HeaderMap,
     path: &str,
+    document: Document,
     hide: HideYoung<'_>,
     variant: &str,
     data: Bytes,
@@ -2618,7 +2635,7 @@ async fn shared_render(
         let (served, past_nora) = served_copy(&state_, &path, data);
         let base = nora_base_url(&state_);
         Rendered {
-            body: served.map(|data| packument_body(&headers, data, &base, hide)),
+            body: served.map(|data| packument_body(&headers, document, data, &base, hide)),
             past_nora,
         }
     };
@@ -2655,14 +2672,15 @@ async fn upstream_metadata(
     path: &str,
     name: &str,
     cache_key: &str,
-    packument: bool,
+    document: Document,
 ) -> Response {
+    let packument = document == Document::Packument;
     let internal = is_internal(state, name);
     let curation = state.curation();
     let hide = (packument && !internal).then_some((&curation.curation_engine, name));
 
     let legacy_key = legacy_cache_key(path);
-    let variant = render_variant(state, headers, path, hide.is_some());
+    let variant = render_variant(state, headers, path, document, hide.is_some());
     let mut cached = None;
     for key in [cache_key, legacy_key.as_str()] {
         // #1055: in a scope owned by a private upstream, only what that owner delivered
@@ -2733,7 +2751,7 @@ async fn upstream_metadata(
         let rendered = match copy {
             Ok(kept) => kept,
             Err((data, pin)) => {
-                shared_render(state, headers, path, hide, &variant, data, pin).await
+                shared_render(state, headers, path, document, hide, &variant, data, pin).await
             }
         };
         let past_nora = rendered.past_nora;
@@ -2772,7 +2790,10 @@ async fn upstream_metadata(
         // the version it brings (R2-16).
         if let Some(refreshed) = refreshed {
             return rendered_response(
-                shared_render(state, headers, path, hide, &variant, refreshed, None).await,
+                shared_render(
+                    state, headers, path, document, hide, &variant, refreshed, None,
+                )
+                .await,
             );
         }
         if state.config.npm.serve_stale {
@@ -2859,7 +2880,10 @@ async fn upstream_metadata(
             // The copy cached keeps an upstream's link on its origin; the one served has it
             // on NORA.
             rendered_response(
-                shared_render(state, headers, path, hide, &variant, rewritten, None).await,
+                shared_render(
+                    state, headers, path, document, hide, &variant, rewritten, None,
+                )
+                .await,
             )
         }
         Err(ProxyError::CircuitOpen(reg)) => circuit_open_response(&reg),
@@ -2869,6 +2893,22 @@ async fn upstream_metadata(
         // missing package (#1055).
         Err(e) => proxy_error_response("npm", &url, &e),
     }
+}
+
+/// Whether a request path holds only what an npm package name, scope, version, tarball file name
+/// and dist-tag hold: ASCII letters and digits, `.`, `-`, `_`, `~`, `+` (semver build metadata),
+/// `@` (the scope), `/`, and `! * ' ( )`. A dist-tag may hold any character `encodeURIComponent`
+/// leaves alone (npm-package-arg `lib/npa.js`: a tag with any other character is refused), and
+/// those five are among them; the URL parser keeps them. A control byte, `?` or `#` is dropped or
+/// cut by the upstream URL.
+fn is_npm_path(path: &str) -> bool {
+    path.bytes().all(|b| {
+        b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'.' | b'-' | b'_' | b'~' | b'+' | b'@' | b'/' | b'!' | b'*' | b'\'' | b'(' | b')'
+            )
+    })
 }
 
 /// Point every `dist.tarball` of a hosted packument at the current `public_url`:
@@ -5132,6 +5172,17 @@ fn install_v1_view(data: &[u8]) -> Option<serde_json::Value> {
 }
 
 /// Q04 filter of a proxied packument: the curation engine and the package name.
+/// What an npm metadata response carries. Only a packument has an abbreviated form: a version
+/// manifest (by version or by dist-tag), the dist-tags and a search result go out as they are
+/// whatever the Accept, as registry.npmjs.org answers them. Projecting one of those as a
+/// packument leaves `{"name":…,"versions":{}}`, and corepack reads `dist` off `<name>/latest`
+/// (#1225).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Document {
+    Packument,
+    Other,
+}
+
 type HideYoung<'a> = Option<(&'a crate::curation::CurationEngine, &'a str)>;
 
 /// Serve a packument, honouring the abbreviated form when the client asks for it.
@@ -5143,11 +5194,12 @@ type HideYoung<'a> = Option<(&'a crate::curation::CurationEngine, &'a str)>;
 /// can hand the abbreviated document to a client that asked for the full one.
 fn packument_body(
     headers: &HeaderMap,
+    document: Document,
     data: Bytes,
     nora_base: &str,
     hide: HideYoung<'_>,
 ) -> (Bytes, &'static str) {
-    let install_v1 = wants_install_v1(headers);
+    let install_v1 = document == Document::Packument && wants_install_v1(headers);
     let hide = hide.filter(|(engine, _)| engine.metadata_filter_active());
     let parsed = if install_v1 {
         install_v1_view(&data)
@@ -5184,11 +5236,12 @@ fn packument_body(
 
 fn packument_response(
     headers: &HeaderMap,
+    document: Document,
     data: Bytes,
     nora_base: &str,
     hide: HideYoung<'_>,
 ) -> Response {
-    packument_body_response(packument_body(headers, data, nora_base, hide))
+    packument_body_response(packument_body(headers, document, data, nora_base, hide))
 }
 
 fn packument_body_response((body, content_type): (Bytes, &'static str)) -> Response {
@@ -5436,3 +5489,12 @@ mod shared_packument_render;
 
 #[cfg(test)]
 mod published_memo_tests;
+
+/// #1225: the abbreviated form (`Accept: application/vnd.npm.install-v1+json`) exists only for
+/// a packument. A version manifest — by version or by dist-tag — is answered as the full document
+/// whatever the Accept, as registry.npmjs.org does; corepack reads `dist` off `GET <name>/latest`.
+#[cfg(test)]
+mod install_v1_version_manifest;
+
+#[cfg(test)]
+mod url_fold;

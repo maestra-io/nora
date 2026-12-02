@@ -183,7 +183,7 @@ async fn package_versions(
     headers: HeaderMap,
 ) -> Response {
     let normalized = normalize_name(&name);
-    if !crate::validation::is_one_segment(&normalized) {
+    if !is_pypi_name(&name) || !crate::validation::is_one_segment(&normalized) {
         return StatusCode::BAD_REQUEST.into_response();
     }
     let prefix = format!("pypi/{}/", normalized);
@@ -641,7 +641,13 @@ async fn download_file(
     Path((name, filename)): Path<(String, String)>,
 ) -> Response {
     let normalized = normalize_name(&name);
-    if !crate::validation::is_one_segment(&normalized) {
+    if !is_pypi_name(&name) || !crate::validation::is_one_segment(&normalized) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+
+    // A byte outside a file name's characters is a bad name, refused as such (400) before any
+    // storage or upstream access: a byte the URL parser drops or cuts at would fetch another file.
+    if !pypi_filename_bytes_allowed(&filename) {
         return StatusCode::BAD_REQUEST.into_response();
     }
 
@@ -1347,6 +1353,11 @@ async fn upload(
 
     if name.is_empty() || version.is_empty() {
         return (StatusCode::BAD_REQUEST, "Missing name or version").into_response();
+    }
+    // A project name with a byte the upstream URL drops or cuts at is no name of the registry: it
+    // would be stored under a key the reads refuse (`download_file`, `package_versions`).
+    if !is_pypi_name(&name) {
+        return (StatusCode::BAD_REQUEST, "Invalid project name").into_response();
     }
 
     let (temp_path, _temp_guard, computed_hash) = match content {
@@ -2631,13 +2642,37 @@ async fn backfill_hash_marker(
 }
 
 /// Validate PyPI filename.
+/// Whether a project name in a request is one: the characters of a PEP 508 name (ASCII letters,
+/// digits, `.`, `-`, `_`). Any other byte is dropped or cut by the upstream URL, which would then
+/// fetch another project than the one curation checked.
+fn is_pypi_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
 pub(crate) fn is_valid_pypi_filename(name: &str) -> bool {
+    has_pypi_filename_chars(name) && nora_registry::pypi_files::served_extension(name).is_some()
+}
+
+/// The characters a PyPI file name holds (wheel and sdist names: ASCII letters, digits, `.`,
+/// `-`, `_`, and `+`, `!` for local versions and epochs), with no traversal. A control byte, `?`
+/// or `#` is dropped or cut by the upstream URL: the upstream would fetch another file.
+fn has_pypi_filename_chars(name: &str) -> bool {
     !name.is_empty()
         && !name.contains("..")
         && !name.contains('/')
         && !name.contains('\\')
         && !name.contains('\0')
-        && nora_registry::pypi_files::served_extension(name).is_some()
+        && pypi_filename_bytes_allowed(name)
+}
+
+/// Whether every byte of a file name is one a PyPI file name holds: ASCII letters, digits, and
+/// `.`, `-`, `_`, `+`, `!`. Any other byte is a bad name (400 on download), not a missing file.
+fn pypi_filename_bytes_allowed(name: &str) -> bool {
+    name.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+' | b'!'))
 }
 
 /// Merge upstream and local file lists.
@@ -2761,3 +2796,6 @@ mod own_memo_tests;
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod index_named_hosts;
+
+#[cfg(test)]
+mod url_fold;

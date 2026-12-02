@@ -8,6 +8,7 @@
 //! - Bearer token auth (opaque tokens with Argon2 verification)
 //! - Brute-force protection with exponential backoff
 
+pub(crate) mod docker_token;
 mod htpasswd;
 mod namespace;
 pub mod oidc;
@@ -429,7 +430,12 @@ impl AuthFailureTracker {
 fn is_public_path(path: &str) -> bool {
     matches!(
         path,
-        "/" | "/health" | "/ready" | "/api/tokens" | "/api/tokens/list" | "/api/tokens/revoke"
+        "/" | "/health"
+            | "/ready"
+            | "/api/tokens"
+            | "/api/tokens/list"
+            | "/api/tokens/revoke"
+            | docker_token::TOKEN_PATH
     ) || path == oidc_session::SESSION_ROUTE
         || is_static_asset(path)
         || is_apk_public_key(path)
@@ -841,13 +847,11 @@ async fn authenticate(state: AppState, mut request: Request<Body>, next: Next) -
     // Maestra: htpasswd passwords only from auth.htpasswd_allowed_peers (TCP
     // peer). Elsewhere no password is checked (no bcrypt reachable), the
     // password token-mint routes are refused, and Basic carries tokens/JWTs only.
-    let htpasswd_peer_ok = match &state.config.auth.htpasswd_allowed_peers {
-        None => true,
-        Some(allowed) => request
-            .extensions()
-            .get::<ConnectInfo<SocketAddr>>()
-            .is_some_and(|ci| allowed.contains(ci.0.ip())),
-    };
+    let peer = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0.ip());
+    let htpasswd_peer_ok = htpasswd_peer_ok(&state, peer);
     if !htpasswd_peer_ok && request.uri().path().starts_with("/api/tokens") {
         return (
             StatusCode::FORBIDDEN,
@@ -1037,6 +1041,13 @@ async fn authenticate(state: AppState, mut request: Request<Body>, next: Next) -
             || path == "/npm/-/npm/v1/security/audits/quick"
             || path == "/npm/-/npm/v1/security/audits");
 
+    // `composer audit` posts its query (`packages[]=…`) the same way, and is read-eligible
+    // for the same reasons: registry/composer.rs mutates nothing, caps the body, never
+    // forwards hosted or internal package names, and never forwards the client credential.
+    let is_composer_audit = *request.method() == axum::http::Method::POST
+        && (path == "/composer/api/security-advisories"
+            || path == "/composer/api/security-advisories/");
+
     // A request that presents credentials is always validated below (honest
     // `docker login`, correct audit attribution) — never short-circuited to
     // anonymous. Anonymous Docker bypass applies only when no Authorization sent.
@@ -1047,7 +1058,7 @@ async fn authenticate(state: AppState, mut request: Request<Body>, next: Next) -
     // and so is /metrics: here it is closed (`public_metrics = false`; an open one
     // was served above), and `anonymous_read` opens registry reads, not metrics.
     if state.config.auth.anonymous_read
-        && (is_read_method || is_npm_audit)
+        && (is_read_method || is_npm_audit || is_composer_audit)
         && path != "/metrics"
         && !is_docker
         && !is_token_management
@@ -1063,17 +1074,40 @@ async fn authenticate(state: AppState, mut request: Request<Body>, next: Next) -
     // DELETE) are not read methods, so they fall through and still require auth.
     // With the flag off (default), `/v2/` returns 401 + WWW-Authenticate: Basic
     // so `docker login` works and the basic-auth-accepts-api-token contract holds.
+    //
+    // Except the ping when the Docker token service runs (#1226): a ping answered 200 tells
+    // docker the registry wants no credentials, and it never sends the ones `docker login`
+    // stored, so a push fails and a login with any password succeeds. The ping and every 401
+    // on a Docker path then send the client to the token service (Bearer challenge), which
+    // hands out a pull token without credentials and an identity token with them.
+    let docker_tokens = if is_docker {
+        state.docker_tokens.clone()
+    } else {
+        None
+    };
+    let is_docker_ping = path == "/v2" || path == "/v2/";
     if state.config.auth.docker_anon_pull
         && is_read_method
         && is_docker
         && !is_docker_catalog
         && !has_auth_header
+        && !(is_docker_ping && docker_tokens.is_some())
     {
         return anonymous_read_passthrough(request, next).await;
     }
 
     // Compute realm from public_url for WWW-Authenticate header
     let realm = state.config.server.public_url.as_deref().unwrap_or("Nora");
+
+    // A 401: a Basic challenge, or on a Docker path under the token service a Bearer one
+    // naming it, with the scope this request needs.
+    let bearer_challenge = docker_tokens
+        .as_ref()
+        .map(|_| docker_token::challenge(&state, path, is_write_method(request.method())));
+    let deny = |message: &str| match &bearer_challenge {
+        Some(challenge) => docker_token::unauthorized_with(challenge, message),
+        None => unauthorized_response(message, realm),
+    };
 
     // The client address the password lockout counts by.
     let client_ip = extract_client_ip(&request, &state.config.auth.trusted_proxies);
@@ -1086,11 +1120,69 @@ async fn authenticate(state: AppState, mut request: Request<Body>, next: Next) -
 
     let auth_header = match auth_header {
         Some(h) => h,
-        None => return unauthorized_response("Authentication required", realm),
+        None => return deny("Authentication required"),
     };
 
-    // Try Bearer token first (opaque nra_ tokens, then OIDC JWT)
+    // Try Bearer token first (NORA Docker tokens, then opaque nra_ tokens, then OIDC JWT)
     if let Some(token) = auth_header.strip_prefix("Bearer ") {
+        // 0. A NORA Docker token (#1226): honoured on the Docker paths only, never handed to
+        // the token store or an OIDC provider.
+        if docker_token::is_docker_token(token) {
+            let grant = docker_tokens
+                .as_ref()
+                .and_then(|tokens| tokens.verify(token, docker_token::now_secs()));
+            return match grant {
+                None => deny("Invalid or expired token"),
+                // What anonymous pull serves, nothing more: a write or the catalog is sent
+                // back to the token service for credentials.
+                Some(docker_token::Grant::Anonymous) => {
+                    if is_read_method && !is_docker_catalog {
+                        anonymous_read_passthrough(request, next).await
+                    } else {
+                        deny("authentication required")
+                    }
+                }
+                Some(docker_token::Grant::User {
+                    user,
+                    role,
+                    api_token,
+                }) => {
+                    // Issued on an API token: it speaks for that token, so it is refused once
+                    // the store has the token revoked or expired, at once on this instance.
+                    let (user, role) = match api_token {
+                        None => (user, role),
+                        Some(file_id) => {
+                            let verdict = match state.tokens.as_ref() {
+                                Some(s) => Some(s.verify_token_id(&file_id).await),
+                                None => None,
+                            };
+                            match verdict {
+                                Some(Ok(owner)) => owner,
+                                Some(Err(crate::tokens::TokenError::Storage(e))) => {
+                                    tracing::error!(error = %e, "token store read failed during Docker token check");
+                                    return (
+                                        StatusCode::SERVICE_UNAVAILABLE,
+                                        "Token verification unavailable",
+                                    )
+                                        .into_response();
+                                }
+                                Some(Err(_)) | None => return deny("Invalid or expired token"),
+                            }
+                        }
+                    };
+                    if is_write_method(request.method()) && !role.can_write() {
+                        return (StatusCode::FORBIDDEN, "Read-only token").into_response();
+                    }
+                    // Like the Basic identity it was issued for: not namespace-scoped.
+                    request
+                        .extensions_mut()
+                        .insert(NamespaceAuthority::Unrestricted);
+                    request.extensions_mut().insert(AuthenticatedUser(user));
+                    request.extensions_mut().insert(AuthenticatedRole(role));
+                    next.run(request).await
+                }
+            };
+        }
         // 0. Maestra: an OIDC session token (nrs_), never a JWT or an nra_ token.
         if token.starts_with(oidc_session::SESSION_TOKEN_PREFIX) {
             let verdict = match state.oidc.as_deref() {
@@ -1211,21 +1303,152 @@ async fn authenticate(state: AppState, mut request: Request<Body>, next: Next) -
         // (a random API token or a signed JWT), so a wrong one does not count
         // toward the password lockout: a client replaying an expired token
         // must not lock everyone behind its address out of their passwords.
-        return rejection.on(unauthorized_response("Invalid or expired token", realm));
+        return rejection.on(deny("Invalid or expired token"));
     }
 
     // Parse Basic auth
     if !auth_header.starts_with("Basic ") {
-        return AuthRejection::new("malformed").on(unauthorized_response(
-            "Basic or Bearer authentication required",
-            realm,
-        ));
+        return AuthRejection::new("malformed").on(deny("Basic or Bearer authentication required"));
     }
 
+    // `npm audit` POSTs with a read token, so it is gated as a read (is_npm_audit).
+    let gate_method = if is_npm_audit {
+        Method::GET
+    } else {
+        request.method().clone()
+    };
+    let encoded = &auth_header[6..];
+    let checked = check_basic(
+        &state,
+        client_ip,
+        htpasswd_peer_ok,
+        encoded,
+        &gate_method,
+        is_admin,
+    )
+    .await;
+    match checked.decision {
+        BasicDecision::Authenticated { user, role, .. } => {
+            // Basic-auth identities and opaque (nra_) tokens are not
+            // namespace-scoped (#583 is OIDC-only).
+            request
+                .extensions_mut()
+                .insert(NamespaceAuthority::Unrestricted);
+            request.extensions_mut().insert(AuthenticatedUser(user));
+            request.extensions_mut().insert(AuthenticatedRole(role));
+            next.run(request).await
+        }
+        // Valid credentials, not authorized: not a wrong password, so not
+        // counted.
+        BasicDecision::Forbidden(reason) => (StatusCode::FORBIDDEN, reason).into_response(),
+        BasicDecision::Unauthorized {
+            message,
+            record_failure,
+        } => {
+            let credentials = basic_credentials(encoded).ok();
+            let password = credentials.as_ref().map(|(_, password)| password.as_str());
+            let rejection = match (record_failure, password) {
+                // The challenge round of a password-less client (decide_basic_auth):
+                // counted in the metric, never logged, as an anonymous 401 is not.
+                (false, Some("")) => AuthRejection {
+                    log: false,
+                    ..AuthRejection::new("no_password")
+                },
+                (false, _) => AuthRejection::new("malformed"),
+                (true, Some(p)) if p.starts_with("nra_") => AuthRejection::new("token_invalid"),
+                (true, _) => AuthRejection::new("wrong_password"),
+            };
+            rejection.on(deny(message))
+        }
+        // Too many passwords of the account in flight: not a lockout, not logged.
+        BasicDecision::LockedOut(retry_after) if checked.busy => AuthRejection {
+            log: false,
+            retry_after: Some(retry_after),
+            ..AuthRejection::new("checks_in_flight")
+        }
+        .on(too_many_failed_attempts(retry_after)),
+        BasicDecision::LockedOut(retry_after) => {
+            let account = client_ip.zip(basic_credentials(encoded).ok().map(|(user, _)| user));
+            AuthRejection {
+                log: account
+                    .as_ref()
+                    .is_some_and(|(ip, user)| state.auth_failures.first_refusal(ip, user)),
+                retry_after: Some(retry_after),
+                ..AuthRejection::new("locked_out")
+            }
+            .on(too_many_failed_attempts(retry_after))
+        }
+        BasicDecision::ServiceUnavailable(e) => {
+            tracing::error!(error = %e, "token store read failed during Basic auth fallback");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Token verification unavailable",
+            )
+                .into_response()
+        }
+        BasicDecision::NotConfigured => {
+            AuthRejection::new("basic_not_configured").on(deny("Basic auth not configured"))
+        }
+    }
+}
+
+/// Maestra: whether htpasswd passwords are checked for a request from TCP `peer`
+/// (`auth.htpasswd_allowed_peers`; unset = every peer, as upstream). A request with no known
+/// peer is not in a configured list.
+pub(crate) fn htpasswd_peer_ok(state: &AppState, peer: Option<IpAddr>) -> bool {
+    match &state.config.auth.htpasswd_allowed_peers {
+        None => true,
+        Some(allowed) => peer.is_some_and(|ip| allowed.contains(ip)),
+    }
+}
+
+/// What [`check_basic`] decided, and whether a lockout answer was the in-flight bound
+/// (`CheckRefused::Busy`) rather than a lockout.
+pub(crate) struct BasicCheck {
+    pub(crate) decision: BasicDecision,
+    busy: bool,
+}
+
+/// Check Basic credentials (`encoded`, the header value after `Basic `) for a request with
+/// this method on an admin path or not, from `client_ip`: the htpasswd file and the token
+/// store as [`decide_basic_auth`] rules, under the password lockout as [`lockout_rule`]
+/// rules, with the lockout counts updated. The Docker token service decides a password with
+/// it too (#1226), so both decide a password alike. `htpasswd_peer_ok`: see
+/// [`htpasswd_peer_ok`].
+pub(crate) async fn authenticate_basic(
+    state: &AppState,
+    client_ip: Option<IpAddr>,
+    htpasswd_peer_ok: bool,
+    encoded: &str,
+    method: &Method,
+    is_admin: bool,
+) -> BasicDecision {
+    check_basic(
+        state,
+        client_ip,
+        htpasswd_peer_ok,
+        encoded,
+        method,
+        is_admin,
+    )
+    .await
+    .decision
+}
+
+/// [`authenticate_basic`], telling a busy refusal from a lockout.
+async fn check_basic(
+    state: &AppState,
+    client_ip: Option<IpAddr>,
+    htpasswd_peer_ok: bool,
+    encoded: &str,
+    gate_method: &Method,
+    is_admin: bool,
+) -> BasicCheck {
+    // Maestra: htpasswd applies only to a peer in auth.htpasswd_allowed_peers.
+    let htpasswd = state.auth.as_deref().filter(|_| htpasswd_peer_ok);
     // The account the password lockout counts by: the username at the client
     // address. A header that does not decode to `user:password` is refused
     // below without being counted.
-    let encoded = &auth_header[6..];
     let credentials = basic_credentials(encoded).ok();
     let account = client_ip.zip(credentials.as_ref().map(|(user, _)| user.clone()));
     // A password bcrypt will check takes a slot first, before any await, so guesses sent
@@ -1258,18 +1481,11 @@ async fn authenticate(state: AppState, mut request: Request<Body>, next: Next) -
     // `decide_basic_auth` reads, and hands it the verdict. A locked-out account gets no
     // password checked, so no bcrypt runs for it; an API token sent as the password
     // cannot be guessed, so it is still verified, as over Bearer: Docker has no other
-    // way to present one. Maestra: htpasswd applies only to a peer in
-    // auth.htpasswd_allowed_peers (`htpasswd` is None otherwise); `npm audit` POSTs
-    // with a read token, so it is gated as a read (is_npm_audit).
+    // way to present one.
     let htpasswd = htpasswd.filter(|_| locked_out.is_none());
     let htpasswd_matched = match (htpasswd, &credentials) {
         (Some(htpasswd), Some((user, password))) => htpasswd.verify(user, password).await,
         _ => false,
-    };
-    let gate_method = if is_npm_audit {
-        Method::GET
-    } else {
-        request.method().clone()
     };
     // The token store reads storage (async), so its verdict is taken here, only when
     // decide_basic_auth would ask for it: htpasswd did not match.
@@ -1285,7 +1501,7 @@ async fn authenticate(state: AppState, mut request: Request<Body>, next: Next) -
         encoded,
         htpasswd.map(|_| move |_: &str, _: &str| htpasswd_matched),
         token_verdict.map(|verdict| move |_: &str| verdict),
-        &gate_method,
+        gate_method,
         is_admin,
     );
     let (decision, count) = lockout_rule(
@@ -1306,76 +1522,30 @@ async fn authenticate(state: AppState, mut request: Request<Body>, next: Next) -
         (None, Some((ip, username))) => state.auth_failures.count(*ip, username, count),
         (None, None) => {}
     }
-    match decision {
-        BasicDecision::Authenticated { user, role } => {
-            // Maestra: an htpasswd user carries the role of auth.read_only_users;
-            // a token carries its own (decide_basic_auth gated that one already).
-            let role = if htpasswd_matched {
-                let role = state.config.auth.htpasswd_role(&user);
-                if is_write_method(&gate_method) && !role.can_write() {
-                    return (StatusCode::FORBIDDEN, "Read-only account").into_response();
-                }
-                role
+    // Maestra: an htpasswd user carries the role of auth.read_only_users; a token carries
+    // its own (decide_basic_auth gated that one already).
+    let decision = match decision {
+        BasicDecision::Authenticated {
+            user,
+            role: _,
+            api_token,
+        } if htpasswd_matched => {
+            let role = state.config.auth.htpasswd_role(&user);
+            if is_write_method(gate_method) && !role.can_write() {
+                BasicDecision::Forbidden("Read-only account")
             } else {
-                role
-            };
-            // Basic-auth identities and opaque (nra_) tokens are not
-            // namespace-scoped (#583 is OIDC-only).
-            request
-                .extensions_mut()
-                .insert(NamespaceAuthority::Unrestricted);
-            request.extensions_mut().insert(AuthenticatedUser(user));
-            request.extensions_mut().insert(AuthenticatedRole(role));
-            next.run(request).await
-        }
-        // Valid credentials, not authorized: not a wrong password, so not
-        // counted.
-        BasicDecision::Forbidden(reason) => (StatusCode::FORBIDDEN, reason).into_response(),
-        BasicDecision::Unauthorized {
-            message,
-            record_failure,
-        } => {
-            let password = credentials.as_ref().map(|(_, password)| password.as_str());
-            let rejection = match (record_failure, password) {
-                // The challenge round of a password-less client (decide_basic_auth):
-                // counted in the metric, never logged, as an anonymous 401 is not.
-                (false, Some("")) => AuthRejection {
-                    log: false,
-                    ..AuthRejection::new("no_password")
-                },
-                (false, _) => AuthRejection::new("malformed"),
-                (true, Some(p)) if p.starts_with("nra_") => AuthRejection::new("token_invalid"),
-                (true, _) => AuthRejection::new("wrong_password"),
-            };
-            rejection.on(unauthorized_response(message, realm))
-        }
-        // Too many passwords of the account in flight: not a lockout, not logged.
-        BasicDecision::LockedOut(retry_after) if refused == Some(CheckRefused::Busy) => {
-            AuthRejection {
-                log: false,
-                retry_after: Some(retry_after),
-                ..AuthRejection::new("checks_in_flight")
+                BasicDecision::Authenticated {
+                    user,
+                    role,
+                    api_token,
+                }
             }
-            .on(too_many_failed_attempts(retry_after))
         }
-        BasicDecision::LockedOut(retry_after) => AuthRejection {
-            log: account
-                .as_ref()
-                .is_some_and(|(ip, user)| state.auth_failures.first_refusal(ip, user)),
-            retry_after: Some(retry_after),
-            ..AuthRejection::new("locked_out")
-        }
-        .on(too_many_failed_attempts(retry_after)),
-        BasicDecision::ServiceUnavailable(e) => {
-            tracing::error!(error = %e, "token store read failed during Basic auth fallback");
-            (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Token verification unavailable",
-            )
-                .into_response()
-        }
-        BasicDecision::NotConfigured => AuthRejection::new("basic_not_configured")
-            .on(unauthorized_response("Basic auth not configured", realm)),
+        decision => decision,
+    };
+    BasicCheck {
+        decision,
+        busy: refused == Some(CheckRefused::Busy),
     }
 }
 
@@ -1383,10 +1553,14 @@ async fn authenticate(state: AppState, mut request: Request<Body>, next: Next) -
 /// decided by [`decide_basic_auth`].
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum BasicDecision {
-    /// Valid credentials, authorized: run the request as `user` with `role`.
+    /// Valid credentials, authorized: run the request as `user` with `role`. `api_token` is
+    /// the file id of the API token the password was, `None` for an htpasswd login: what is
+    /// issued on these credentials and outlives the request (a Docker token, #1226) is
+    /// checked against that token again, so its revoke or expiry ends it.
     Authenticated {
         user: String,
         role: crate::tokens::Role,
+        api_token: Option<String>,
     },
     /// Valid credentials, not authorized for this request (403). The
     /// credentials still count as a success for the failure tracker.
@@ -1536,6 +1710,7 @@ where
         return BasicDecision::Authenticated {
             user: username.to_string(),
             role: crate::tokens::Role::Write,
+            api_token: None,
         };
     }
 
@@ -1548,7 +1723,11 @@ where
                 // identity (#737), so it must clear the admin gate too.
                 BasicDecision::Forbidden("Admin role required")
             } else {
-                BasicDecision::Authenticated { user, role }
+                BasicDecision::Authenticated {
+                    user,
+                    role,
+                    api_token: Some(crate::tokens::file_id(password)),
+                }
             }
         }
         Some(Err(crate::tokens::TokenError::Storage(e))) => BasicDecision::ServiceUnavailable(e),

@@ -968,7 +968,9 @@ enum Missed<'a> {
 /// the status and logs it), with the OCI error body a client prints (#1189): a manifest or blob no
 /// upstream has is `MANIFEST_UNKNOWN` / `BLOB_UNKNOWN`, as a hosted miss answers; an upstream that
 /// failed or was skipped for its open breaker is `UNAVAILABLE`; a refusal of NORA's credentials
-/// is `DENIED` (#1196). Headers the status carries (`Retry-After` of a 503) are kept.
+/// is `DENIED` (#1196); an upstream that rate-limited NORA is `TOOMANYREQUESTS`, named with the
+/// wait and not with the upstream's own message (#1191). Headers the status carries
+/// (`Retry-After` of a 503 or a 429) are kept.
 fn docker_miss_response(miss: &UpstreamMiss, missed: Missed<'_>) -> Response {
     let path = match missed {
         Missed::Manifest { name, reference } => format!("{name}:{reference}"),
@@ -977,7 +979,13 @@ fn docker_miss_response(miss: &UpstreamMiss, missed: Missed<'_>) -> Response {
     };
     let response = miss.response("docker", &path);
     let status = response.status();
-    let (code, message, detail) = if miss.credentials_refused() {
+    let (code, message, detail) = if let Some((key, secs)) = miss.rate_limited() {
+        (
+            "TOOMANYREQUESTS",
+            format!("upstream {key} is rate-limiting NORA, retry after {secs} seconds"),
+            json!({ "retry_after": secs }),
+        )
+    } else if miss.credentials_refused() {
         (
             "DENIED",
             "an upstream registry refused NORA's credentials".to_string(),
@@ -2271,8 +2279,8 @@ async fn download_blob(
                             return StatusCode::INTERNAL_SERVER_ERROR.into_response()
                         }
                         Some(FillStartError::Budget(e)) => return e.response("docker"),
-                        // An open breaker skips this upstream for the next, as a failure
-                        // does (#1198).
+                        // An open breaker (#1198) or a rate limit (#1191) skips this
+                        // upstream for the next, as a failure does.
                         Some(FillStartError::Upstream(e)) => {
                             tracing::debug!(error = ?e, upstream = %upstream.url, name = %try_name, "Docker blob proxy fetch failed, trying next");
                             miss.record(&e);
@@ -3013,8 +3021,6 @@ async fn upload_blob(
 ///
 /// Returns `Some(Response)` on first successful upstream (or quarantine block),
 /// `None` if all upstreams failed.
-/// `rate_limited` is set to the upstream `Retry-After` (if any) when an upstream
-/// answered 429, so the caller can report throttling rather than a missing manifest.
 /// `cached` is the copy held for the reference and the namespace it is served from: a tag
 /// that moved to a held digest falls back to it ([`admitted_copy`]).
 #[allow(clippy::too_many_arguments)]
@@ -3027,7 +3033,6 @@ async fn try_fetch_and_cache(
     reference: &str,
     cache_ns: Option<&str>,
     cached: Option<(&Bytes, Option<&str>)>,
-    rate_limited: &mut Option<Option<String>>,
 ) -> Option<Response> {
     // Every copy this fetch writes — the tag, the digest copy and both metadata files — goes
     // under the namespace the request resolved to, where the reads look for them. On the
@@ -3364,11 +3369,9 @@ async fn try_fetch_and_cache(
 
                 return Some(manifest_response(data, content_type, digest));
             }
-            // An open breaker skips this upstream for the next, as a failure does (#1198).
+            // An open breaker (#1198) or a rate limit (#1191) skips this upstream for the next,
+            // as a failure does.
             Err(e) => {
-                if let ProxyError::RateLimited(retry_after) = &e {
-                    *rate_limited = Some(retry_after.clone());
-                }
                 tracing::debug!(error = ?e, upstream = %upstream.url, name = %upstream_name, reference = %reference, "Docker manifest proxy fetch failed, trying next");
                 miss.record(&e);
             }
@@ -3741,7 +3744,6 @@ async fn get_manifest(
         upstreams_count = upstreams_to_try.len(),
         "Trying upstream proxies"
     );
-    let mut rate_limited = None;
     // One record per upstream, across both names it may be asked under (library/ below).
     let mut misses: Vec<UpstreamMiss> = upstreams_to_try
         .iter()
@@ -3757,7 +3759,6 @@ async fn get_manifest(
         &reference,
         ns.as_deref(),
         copy,
-        &mut rate_limited,
     )
     .await
     {
@@ -3777,7 +3778,6 @@ async fn get_manifest(
             &reference,
             ns.as_deref(),
             copy,
-            &mut rate_limited,
         )
         .await
         {
@@ -3806,27 +3806,6 @@ async fn get_manifest(
             );
             return response;
         }
-    }
-
-    // Throttled upstream (Docker Hub pull-rate limit): 429 TOOMANYREQUESTS with its
-    // Retry-After, which docker/containerd report as such — not MANIFEST_UNKNOWN.
-    if let Some(retry_after) = rate_limited {
-        tracing::warn!(registry = "docker", name = %name, reference = %reference, ?retry_after, "upstream rate-limited the manifest pull, returning 429");
-        let retry_after = retry_after
-            .as_deref()
-            .and_then(|v| axum::http::HeaderValue::from_str(v).ok())
-            .unwrap_or_else(|| axum::http::HeaderValue::from_static("60"));
-        let body = serde_json::json!({"errors": [{
-            "code": "TOOMANYREQUESTS",
-            "message": "upstream registry rate limit exceeded",
-            "detail": {"name": name, "reference": reference},
-        }]});
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            [(header::RETRY_AFTER, retry_after)],
-            axum::Json(body),
-        )
-            .into_response();
     }
 
     let mut miss = UpstreamMiss::default();

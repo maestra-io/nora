@@ -57,6 +57,9 @@ pub(super) trait OsRepo {
     fn validate_package_path(repo: &str, path: &str) -> Result<(), &'static str>;
     /// A package payload (immutable, Range-served), from its lowercased path.
     fn is_package(lower: &str) -> bool;
+    /// Whether a proxied path holds only bytes of the format (upstream #1249): checked before
+    /// the upstream is asked.
+    fn upstream_path_ok(path: &str) -> bool;
     /// A stored path (relative to the repo) the reindex treats as a package.
     fn is_stored_package(rest: &str) -> bool;
     /// An index rewritten in place: served `no-cache`.
@@ -126,10 +129,11 @@ pub(super) async fn download<F: OsRepo>(
         let key = F::package_key(&repo, &path);
         // The path goes into the upstream URL as written: a byte the URL parser strips or
         // reads as a delimiter (control, space, `#`, `?`) would let the package gate and the
-        // package class judge another file than the one the upstream serves.
+        // package class judge another file than the one the upstream serves. The format's byte
+        // allowlist (upstream #1249) refuses every such byte.
         if validate_storage_key(&key).is_err()
             || path.starts_with(META_DIR)
-            || !crate::validation::is_url_path_stable(&path)
+            || !F::upstream_path_ok(&path)
         {
             return StatusCode::BAD_REQUEST.into_response();
         }
