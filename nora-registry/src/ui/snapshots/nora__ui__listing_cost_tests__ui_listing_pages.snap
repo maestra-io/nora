@@ -78,8 +78,8 @@ expression: shown
   "go dir /": [
     [
       "github.com",
-      8,
-      2264,
+      4,
+      2203,
       "1 hour ago",
       false
     ],
@@ -94,8 +94,8 @@ expression: shown
   "go dir github.com": [
     [
       "acme",
-      8,
-      2264,
+      4,
+      2203,
       "1 hour ago",
       false
     ]
@@ -110,8 +110,8 @@ expression: shown
     ],
     [
       "mod",
-      7,
-      1564,
+      3,
+      1503,
       "1 hour ago",
       false
     ]
