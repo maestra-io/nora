@@ -1308,6 +1308,7 @@ pub(crate) fn deb_upstream_path_ok(path: &str) -> bool {
 /// `validate_version`) admits alphanumerics and `._+%{}~^`. `^` is the RPM snapshot operator, which
 /// the URL parser keeps, so it is admitted here. `%` and `{}` are not: a `%` past the edge check is
 /// refused anyway, and `{}` are spec-macro bytes that no lead or measurement asked for.
+#[cfg(feature = "rpm")]
 pub(crate) fn rpm_upstream_path_ok(path: &str) -> bool {
     path_bytes_within(path, b"-_+~:^")
 }
