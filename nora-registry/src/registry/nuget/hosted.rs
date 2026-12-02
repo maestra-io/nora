@@ -1326,12 +1326,12 @@ async fn registration_leaf(
     }
     match lookup(&state, &id_lower).await {
         Lookup::NotHosted => {
-            super::registration_leaf(
+            Box::pin(super::registration_leaf(
                 State(state),
                 headers,
                 Path((id, leaf_name)),
                 super::HIVE_SEMVER2,
-            )
+            ))
             .await
         }
         Lookup::Unavailable => unavailable(),

@@ -2605,6 +2605,7 @@ fn render_variant(
 /// and repeated requests ([`crate::packument_memo`]), on the blocking pool: the parse of a
 /// large packument is not run on a runtime worker (R4-P02). `pin` is the document's storage
 /// pin when it was read from storage; without one the document is hashed here.
+#[allow(clippy::too_many_arguments)]
 async fn shared_render(
     state: &AppState,
     headers: &HeaderMap,
