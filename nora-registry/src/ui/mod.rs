@@ -3073,7 +3073,12 @@ mod mount_points {
     /// dashboard says the upstream is hidden; signed in, the address shows, credentials cut.
     #[tokio::test]
     async fn every_format_with_an_upstream_reports_it() {
-        for reg in RegistryType::all().iter().copied() {
+        // A format this build leaves out (the release features have no rpm) has no mount.
+        for reg in RegistryType::all()
+            .iter()
+            .copied()
+            .filter(RegistryType::compiled_in)
+        {
             let url = format!("https://ci-bot:s3cr3t@up-{}.example/x", reg.as_str());
             let mut proxies = false;
             let only = vec![reg.as_str().to_string()];
@@ -3242,7 +3247,13 @@ mod registry_pages {
             .iter()
             .map(|r| r["name"].as_str().unwrap().to_string())
             .collect();
-        assert_eq!(cards, names(RegistryType::all()), "a card per registry");
+        // A format this build leaves out (the release features have no rpm) has no card.
+        let built: Vec<RegistryType> = RegistryType::all()
+            .iter()
+            .copied()
+            .filter(RegistryType::compiled_in)
+            .collect();
+        assert_eq!(cards, names(&built), "a card per registry");
 
         let linked = card_links(&dashboard);
         assert!(cards.is_subset(&linked), "each card links its page");
