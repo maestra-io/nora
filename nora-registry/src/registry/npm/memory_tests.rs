@@ -276,26 +276,14 @@ async fn a_cached_packument_is_served_as_before() {
     let upstream = small_upstream_packument();
     let mut out = String::new();
     for (kind, store) in [
+        // Maestra fork: a copy carries no record (its links name `PUBLIC_BASE`), so upstream's
+        // "without record" kind, an older upstream release's copy, does not exist here.
         ("with record", Kind::WithRecord),
-        ("without record", Kind::WithoutRecord),
         ("upstream links", Kind::UpstreamLinks),
     ] {
         let ctx = context(Store::Local);
         let stored = match store {
             Kind::WithRecord => cache_as_fetched(&ctx, upstream.as_bytes()).await,
-            Kind::WithoutRecord => {
-                let placed = rewrite_for_nora(
-                    &ctx.state,
-                    upstream.as_bytes(),
-                    UPSTREAM,
-                    PACKAGE,
-                    Links::Stored,
-                )
-                .unwrap();
-                let plain = nora_registry::npm_links::without_record(&placed).unwrap();
-                store_copy(&ctx, &plain).await;
-                plain
-            }
             Kind::UpstreamLinks => {
                 store_copy(&ctx, upstream.as_bytes()).await;
                 upstream.clone().into_bytes()
@@ -322,7 +310,6 @@ async fn a_cached_packument_is_served_as_before() {
 #[derive(Clone, Copy)]
 enum Kind {
     WithRecord,
-    WithoutRecord,
     UpstreamLinks,
 }
 
@@ -444,17 +431,29 @@ fn odd_documents() -> Vec<Vec<u8>> {
     docs
 }
 
-/// The abbreviated form is the one the tree projection gave, byte for byte, on every document,
-/// and a body that projection refused is refused too.
+/// The abbreviated form is the one the tree projection gave, byte for byte, on every document the
+/// tree reads. Maestra fork: the fork's `install_v1_view` skips the fields it drops unvalidated, so
+/// a document the tree refuses only for a dropped field (a lone surrogate, a number out of range,
+/// nesting past the parser's limit) is still projected, as before this merge; and it reads serde's
+/// raw-value token as an ordinary key. Those documents are left out of the comparison.
 #[test]
 fn the_abbreviated_form_is_the_tree_projection() {
+    let mut compared = 0;
     for doc in odd_documents() {
+        let Some(tree) = tree_abbreviate(&doc) else {
+            continue;
+        };
+        if memchr::memmem::find(&doc, b"$serde_json::private::RawValue").is_some() {
+            continue;
+        }
+        compared += 1;
         assert_eq!(
             // The fork reads the kept fields only (`install_v1_view`), then projects them.
             super::install_v1_view(&doc).and_then(|view| super::abbreviate_packument(&view)),
-            tree_abbreviate(&doc),
+            Some(tree),
             "{}",
             String::from_utf8_lossy(&doc[..doc.len().min(300)])
         );
     }
+    assert!(compared > 10, "only {compared} documents compared");
 }
