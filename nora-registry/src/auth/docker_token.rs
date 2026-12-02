@@ -861,12 +861,39 @@ mod tests {
     /// issued for 300 s.
     #[tokio::test]
     async fn an_expired_api_token_does_not_keep_writing_through_its_docker_token() {
+        // Fork: the API token is expired by rewriting its record, not by a 1 s lifetime and a
+        // sleep, which lost the race on a loaded runner (the exchange itself got 401).
         let ctx = ctx();
-        let (token, _) =
-            docker_token_for_api_token(&ctx, "bob", crate::tokens::MintLifetime::days(1, Some(1)))
-                .await;
-        // The store refuses a token once a whole second is past its expiry.
-        tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
+        let minted = ctx
+            .state
+            .tokens
+            .as_ref()
+            .unwrap()
+            .mint_token(
+                "bob",
+                crate::tokens::MintLifetime::days(1, None),
+                None,
+                crate::tokens::Role::Write,
+            )
+            .await
+            .unwrap();
+        let (status, token) =
+            token(&ctx, vec![("authorization", &basic("bob", &minted.token))]).await;
+        assert_eq!(status, StatusCode::OK);
+        let token = token.unwrap();
+        let record = format!(
+            "{}{}.json",
+            crate::tokens::STORAGE_PREFIX,
+            crate::tokens::file_id(&minted.token)
+        );
+        let mut info: crate::tokens::TokenInfo =
+            serde_json::from_slice(&ctx.state.storage.get(&record).await.unwrap()).unwrap();
+        info.expires_at = info.created_at.saturating_sub(1);
+        ctx.state
+            .storage
+            .put(&record, &serde_json::to_vec(&info).unwrap())
+            .await
+            .unwrap();
         assert_eq!(
             with_bearer(&ctx, Method::POST, UPLOAD, &token)
                 .await
