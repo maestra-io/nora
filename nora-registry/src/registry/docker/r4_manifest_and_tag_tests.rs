@@ -45,6 +45,7 @@ fn upstream(url: String, namespace: &str) -> DockerUpstream {
         namespace: Some(namespace.into()),
         prefix: None,
         namespaces: Vec::new(),
+        metadata_ttl: None,
     }
 }
 

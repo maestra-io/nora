@@ -5,7 +5,7 @@
 
 pub(crate) mod ansible;
 pub(crate) mod apk;
-mod cargo_registry;
+pub(crate) mod cargo_registry;
 pub(crate) mod composer;
 mod conan;
 pub(crate) mod cpan;
@@ -57,6 +57,7 @@ pub use docker_auth::DockerAuth;
 pub use docker_dates::Walks as DockerDateWalks;
 pub use gems::routes as gems_routes;
 pub use github::routes as github_routes;
+pub(crate) use go::is_canonical_go_version;
 pub use go::routes as go_routes;
 pub use hashicorp::routes as hashicorp_routes;
 pub use helm::routes as helm_routes;
@@ -68,6 +69,9 @@ pub use upstream_dates::Memo as UpstreamDateMemo;
 // Storage-key builders reused by `nora import` so imported keys are
 // byte-identical to the keys these handlers serve — GC/retention/UI browse walk
 // keys as strings (review R7, contract `import-key-format-equals-handler-key-format`).
+pub(crate) use maven::artifact_metadata_lock_key as maven_artifact_metadata_lock_key;
+pub(crate) use maven::reconcile_metadata_after_retention as maven_reconcile_metadata_after_retention;
+pub(crate) use maven::reconcile_version_metadata_after_retention as maven_reconcile_version_metadata_after_retention;
 pub(crate) use maven::storage_key as maven_storage_key;
 pub use nuget::alias_routes as nuget_alias_routes;
 pub use nuget::routes as nuget_routes;
@@ -652,6 +656,27 @@ impl UpstreamMiss {
         }
     }
 
+    /// Whether no upstream answered at all: every one asked failed (5xx, unreachable, timed out)
+    /// or was skipped for its open breaker, and none said "not found", refused NORA's credentials
+    /// or rate-limited it. The miss is then an outage, and says nothing of the artifact.
+    pub(crate) fn unanswered(&self) -> bool {
+        (self.failed || self.open.is_some())
+            && !self.not_found
+            && !self.refused
+            && self.limited.is_none()
+    }
+
+    /// Whether every upstream asked said "not found", and none failed, was skipped for its open
+    /// breaker, refused NORA's credentials or rate-limited it: a miss that is safe to remember,
+    /// since no upstream that may hold the artifact went unasked or unanswered (#1192).
+    pub(crate) fn all_not_found(&self) -> bool {
+        self.not_found
+            && !self.failed
+            && !self.refused
+            && self.open.is_none()
+            && self.limited.is_none()
+    }
+
     /// The breaker key of the first upstream skipped for its open breaker, when that made the
     /// miss a 503.
     pub(crate) fn open_key(&self) -> Option<&str> {
@@ -890,7 +915,7 @@ where
     proxy_fetch_core_with(
         client,
         url,
-        timeout,
+        (timeout, Retry::Once),
         headers_only,
         auth,
         extra_headers,
@@ -901,6 +926,37 @@ where
     .await
 }
 
+/// Whether an upstream request that failed — a 5xx, a network error, a timeout — is sent once
+/// more, a second later, before the caller gets the failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Retry {
+    /// Sent once more: the caller has nothing else to answer with.
+    Once,
+    /// Not sent again: the caller answers from a stored copy when the upstream fails, and a
+    /// second attempt would hold that answer back by another timeout (#1230).
+    Never,
+}
+
+impl Retry {
+    /// [`Retry::Never`] for a caller that falls back to a stored copy when the upstream fails,
+    /// [`Retry::Once`] for one that has nothing to fall back to.
+    pub(crate) fn unless_fallback(fallback: bool) -> Self {
+        if fallback {
+            Retry::Never
+        } else {
+            Retry::Once
+        }
+    }
+
+    /// How many times a request is sent at most.
+    fn attempts(self) -> u32 {
+        match self {
+            Retry::Once => 2,
+            Retry::Never => 1,
+        }
+    }
+}
+
 /// [`proxy_fetch_core`] reading a response with `(extract, redirected)`: a redirect handed back
 /// unfollowed is answered by `redirected` when it makes something of it, else an `Upstream`
 /// error of its status.
@@ -908,7 +964,7 @@ where
 async fn proxy_fetch_core_with<T, F, Fut, R>(
     client: &reqwest::Client,
     url: &str,
-    timeout: Duration,
+    (timeout, retry): (Duration, Retry),
     headers_only: bool,
     auth: Option<UpstreamAuth<'_>>,
     extra_headers: Option<(&str, &str)>,
@@ -925,7 +981,7 @@ where
     proxy_fetch_prepared(
         client,
         url,
-        timeout,
+        (timeout, retry),
         headers_only,
         auth_header,
         extra_headers,
@@ -944,7 +1000,7 @@ where
 async fn proxy_fetch_prepared<T, F, Fut, R>(
     client: &reqwest::Client,
     url: &str,
-    timeout: Duration,
+    (timeout, retry): (Duration, Retry),
     headers_only: bool,
     auth_header: Option<reqwest::header::HeaderValue>,
     extra_headers: Option<(&str, &str)>,
@@ -960,8 +1016,10 @@ where
     let registry_str = scope.registry().as_str();
     let cb_key = scope.key();
     let probe = cb.check(&cb_key)?;
+    let attempts = retry.attempts();
 
-    for attempt in 0..2 {
+    for attempt in 0..attempts {
+        let last = attempt + 1 == attempts;
         let mut request = client.get(url);
         if !headers_only {
             request = request.timeout(timeout);
@@ -1060,7 +1118,7 @@ where
                     }
                     return Err(err);
                 }
-                if attempt == 0 {
+                if !last {
                     UPSTREAM_REQUEST_DURATION
                         .with_label_values(&[registry_str, "5xx"])
                         .observe(elapsed);
@@ -1084,7 +1142,7 @@ where
                 UPSTREAM_REQUEST_DURATION
                     .with_label_values(&[registry_str, status_label])
                     .observe(elapsed);
-                if attempt == 0 {
+                if !last {
                     tracing::debug!(url, error = ?e, "upstream error, retrying in 1s");
                     tokio::time::sleep(Duration::from_secs(1)).await;
                     continue;
@@ -1181,6 +1239,42 @@ pub(crate) async fn proxy_fetch(
     .await
 }
 
+/// [`proxy_fetch_text`] with the retry the caller chooses, and no extra header: a caller that
+/// answers from a stored copy when the upstream fails asks it once ([`Retry::Never`]), so the copy
+/// comes within one timeout (#1230).
+pub(crate) async fn proxy_fetch_text_with_retry(
+    client: &reqwest::Client,
+    url: &str,
+    timeout: Duration,
+    auth: Option<UpstreamAuth<'_>>,
+    cb: &CircuitBreakerRegistry,
+    scope: impl Into<BreakerScope<'_>>,
+    retry: Retry,
+) -> Result<String, ProxyError> {
+    proxy_fetch_core_with(
+        client,
+        url,
+        (timeout, retry),
+        false,
+        auth,
+        None,
+        (
+            // As `proxy_fetch_text`: a UTF-8 body, capped.
+            |r: reqwest::Response| async {
+                let body = read_buffered(r).await?;
+                Ok(match String::from_utf8(body) {
+                    Ok(text) => text,
+                    Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+                })
+            },
+            |_: &reqwest::Response| None,
+        ),
+        (cb, scope.into()),
+        false,
+    )
+    .await
+}
+
 /// What one request of a redirect chain NORA walks itself gave, with a client that follows no
 /// redirect (`build_no_redirect_client`).
 #[derive(Debug)]
@@ -1204,7 +1298,7 @@ pub(crate) async fn proxy_fetch_hop(
     proxy_fetch_core_with(
         client,
         url,
-        timeout,
+        (timeout, Retry::Once),
         false,
         auth,
         None,
@@ -1246,7 +1340,7 @@ pub(crate) async fn proxy_fetch_capped_as(
     proxy_fetch_core_with(
         client,
         url,
-        timeout,
+        (timeout, Retry::Once),
         false,
         auth,
         None,
@@ -2148,7 +2242,7 @@ fn owned_artifact_fetch(
         proxy_fetch_prepared(
             &client,
             &url,
-            timeout,
+            (timeout, Retry::Once),
             true,
             auth_header,
             None,
@@ -4501,6 +4595,54 @@ mod tests {
         );
     }
 
+    /// A miss is unanswered only when every upstream asked failed or was skipped for its open
+    /// breaker: one "not found", one refused credential or one rate limit is an answer, and a miss
+    /// that asked nobody is not an outage.
+    #[test]
+    fn a_miss_is_unanswered_only_when_every_upstream_failed_or_was_skipped() {
+        let miss = |answers: &[ProxyError]| {
+            let mut m = UpstreamMiss::default();
+            for a in answers {
+                m.record(a);
+            }
+            m
+        };
+        let down = || ProxyError::Upstream(503);
+        let unreachable = || ProxyError::Network("refused".into());
+        let open = || ProxyError::CircuitOpen("docker".into());
+        let limited = || ProxyError::RateLimited {
+            key: "docker".into(),
+            retry_after: 7,
+        };
+        for answers in [
+            vec![down()],
+            vec![unreachable()],
+            vec![open()],
+            vec![down(), open()],
+            vec![unreachable(), down()],
+        ] {
+            assert!(miss(&answers).unanswered(), "{answers:?}");
+        }
+        for answers in [
+            vec![],
+            vec![ProxyError::NotFound],
+            vec![ProxyError::Upstream(404)],
+            vec![down(), ProxyError::NotFound],
+            vec![ProxyError::CredentialsRefused],
+            vec![down(), ProxyError::CredentialsRefused],
+            vec![open(), ProxyError::CredentialsRefused],
+            vec![limited()],
+            vec![unreachable(), limited()],
+        ] {
+            assert!(!miss(&answers).unanswered(), "{answers:?}");
+        }
+        // Folded over the names one upstream was asked under: a failure under one name and
+        // "not found" under the other is a failed upstream, so still no answer.
+        let mut folded = UpstreamMiss::default();
+        folded.record_upstream(&miss(&[ProxyError::NotFound, down()]));
+        assert!(folded.unanswered());
+    }
+
     /// #1196: an upstream that refused NORA's credentials did not say "not found": alone it is
     /// a 502 that says so; another upstream's "not found" still decides 404, as for an outage.
     #[test]
@@ -6733,6 +6875,7 @@ mod first_download_integrity {
                     trust_upstream_dates: false,
                     date_token_file: None,
                     token_hosts: Vec::new(),
+                    metadata_ttl: None,
                     url: u,
                     auth: None,
                     auth_env: None,
@@ -6832,6 +6975,7 @@ mod first_download_integrity {
                     trust_upstream_dates: false,
                     date_token_file: None,
                     token_hosts: Vec::new(),
+                    metadata_ttl: None,
                     url: u,
                     auth: None,
                     auth_env: None,
@@ -7967,6 +8111,7 @@ mod upstream_failure_matrix {
                 trust_upstream_dates: false,
                 date_token_file: None,
                 token_hosts: Vec::new(),
+                metadata_ttl: None,
                 url,
                 auth: None,
                 auth_env: None,
@@ -8424,5 +8569,97 @@ mod curation_label_whitelist {
                 "{file} names another registry to curation"
             );
         }
+    }
+}
+
+/// The retry an upstream request gets is the caller's choice (#1230): asked once more after a
+/// failure by default — every format but Terraform's stale-capable metadata paths still is — and
+/// once only for a caller that falls back to a stored copy.
+#[cfg(test)]
+mod retry_choice {
+    #![allow(clippy::unwrap_used)]
+
+    use super::{proxy_fetch_text, proxy_fetch_text_with_retry, ProxyError, Retry};
+    use crate::circuit_breaker::CircuitBreakerRegistry;
+    use crate::registry_type::RegistryType;
+    use crate::test_helpers::{create_test_context_with_config, send};
+    use axum::http::{Method, StatusCode};
+    use std::time::Duration;
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    async fn failing() -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    async fn asked(server: &MockServer, ending: &str) -> usize {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.path().ends_with(ending))
+            .count()
+    }
+
+    #[tokio::test]
+    async fn a_failed_request_is_asked_again_unless_the_caller_has_a_copy() {
+        let cb = CircuitBreakerRegistry::new(crate::config::CircuitBreakerConfig::default());
+        let client = reqwest::Client::new();
+        for (retry, times) in [(None, 2), (Some(Retry::Once), 2), (Some(Retry::Never), 1)] {
+            let server = failing().await;
+            let url = format!("{}/thing", server.uri());
+            let timeout = Duration::from_secs(5);
+            let got = match retry {
+                None => {
+                    proxy_fetch_text(&client, &url, timeout, None, None, &cb, RegistryType::Maven)
+                        .await
+                }
+                Some(retry) => {
+                    proxy_fetch_text_with_retry(
+                        &client,
+                        &url,
+                        timeout,
+                        None,
+                        &cb,
+                        RegistryType::Maven,
+                        retry,
+                    )
+                    .await
+                }
+            };
+            assert!(
+                matches!(got, Err(ProxyError::Upstream(503))),
+                "{retry:?}: {got:?}"
+            );
+            assert_eq!(asked(&server, "/thing").await, times, "{retry:?}");
+        }
+        assert_eq!(Retry::unless_fallback(true), Retry::Never);
+        assert_eq!(Retry::unless_fallback(false), Retry::Once);
+    }
+
+    /// Another format's cold miss is still asked of its upstream twice before the 502.
+    #[tokio::test]
+    async fn another_format_still_asks_twice() {
+        let server = failing().await;
+        let url = server.uri();
+        let ctx = create_test_context_with_config(move |cfg| {
+            cfg.maven.proxies = vec![crate::config::MavenProxyEntry::Simple(url)];
+            cfg.maven.proxy_timeout = 5;
+        });
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            "/maven2/com/example/lib/1.0/lib-1.0.jar",
+            "",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(asked(&server, "lib-1.0.jar").await, 2);
     }
 }

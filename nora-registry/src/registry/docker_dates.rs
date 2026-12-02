@@ -702,6 +702,7 @@ mod tests {
             namespace: Some(ns.into()),
             prefix: None,
             namespaces: Vec::new(),
+            metadata_ttl: None,
         }
     }
 

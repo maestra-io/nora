@@ -3268,7 +3268,7 @@ async fn try_fetch_and_cache(
                         let key_clone = manifest_key(cache_ns, name, &digest);
                         let repo_index = Arc::clone(&state.repo_index);
                         let held_data = data.clone();
-                        tokio::spawn(async move {
+                        state.cache_writes.spawn("docker", async move {
                             if let Err(e) = storage.put(&key_clone, &held_data).await {
                                 tracing::warn!(key = %key_clone, error = %e, "cache write failed (quarantine pre-cache)");
                                 crate::metrics::CACHE_WRITE_ERRORS
@@ -3308,7 +3308,7 @@ async fn try_fetch_and_cache(
                 let digest_clone = digest.clone();
                 let repo_index = Arc::clone(&state.repo_index);
                 let state_clone = state.clone();
-                tokio::spawn(async move {
+                state.cache_writes.spawn("docker", async move {
                     // Store manifest by tag and digest (namespaced). A held digest does not
                     // replace the admitted tag copy under observe either, so a tag that
                     // moved just before enforce still has one behind it.
@@ -3541,6 +3541,68 @@ fn manifest_cache_fresh(
             .unwrap_or(false)
 }
 
+/// The staleness window of the tag copies stored under `namespace` (#1222): the `metadata_ttl` of
+/// the upstream whose storage namespace it is (the first one with that namespace, in config
+/// order), else the global `[docker] metadata_ttl`. A copy from a fallback chain is stored under
+/// its first upstream's namespace, so it takes that upstream's window.
+fn docker_metadata_ttl(config: &crate::config::DockerConfig, namespace: Option<&str>) -> i64 {
+    namespace
+        .and_then(|ns| {
+            config
+                .upstreams
+                .iter()
+                .find(|u| u.resolved_namespace() == ns)
+        })
+        .and_then(|u| u.metadata_ttl)
+        .unwrap_or(config.metadata_ttl)
+}
+
+/// Tags that no upstream has, remembered for `miss_ttl` seconds (#1192), keyed by the proxied
+/// name, its storage namespace and the reference. In memory only: a restart forgets them, which
+/// costs one more upstream request per name, as the in-flight map of the proxy path does.
+#[derive(Default)]
+pub(crate) struct MissCache {
+    until: parking_lot::RwLock<HashMap<String, std::time::Instant>>,
+}
+
+/// Past this many entries, the expired ones are dropped; past it again, the map is emptied. Only
+/// the upstream requests the entries saved are lost.
+const MISS_CACHE_MAX: usize = 10_000;
+
+impl MissCache {
+    /// Whether `key` was recorded as missing and its window has not ended at `now`.
+    pub(crate) fn is_fresh(&self, key: &str, now: std::time::Instant) -> bool {
+        self.until.read().get(key).is_some_and(|until| *until > now)
+    }
+
+    /// Record `key` as missing from `now` for `ttl`. A window that does not fit in time is not
+    /// recorded.
+    pub(crate) fn record(&self, key: &str, ttl: Duration, now: std::time::Instant) {
+        let Some(until) = now.checked_add(ttl) else {
+            return;
+        };
+        let mut map = self.until.write();
+        if map.len() >= MISS_CACHE_MAX {
+            map.retain(|_, u| *u > now);
+            if map.len() >= MISS_CACHE_MAX {
+                map.clear();
+            }
+        }
+        map.insert(key.to_string(), until);
+    }
+
+    /// Forget `key`: its tag was pushed, so it exists here now.
+    pub(crate) fn forget(&self, key: &str) {
+        self.until.write().remove(key);
+    }
+}
+
+/// The key a proxied tag's miss is remembered and shared under: its storage namespace, the
+/// proxied name and the reference (#1192).
+fn miss_key(namespace: Option<&str>, name: &str, reference: &str) -> String {
+    format!("{}\n{name}\n{reference}", namespace.unwrap_or(""))
+}
+
 async fn get_manifest(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
@@ -3707,7 +3769,7 @@ async fn get_manifest(
         manifest_cache_fresh(
             is_digest,
             revalidate,
-            state.config.docker.metadata_ttl,
+            docker_metadata_ttl(&state.config.docker, ns.as_deref()),
             modified,
         )
     } else {
@@ -3739,7 +3801,19 @@ async fn get_manifest(
         return manifest_unknown_response(&name, &reference);
     }
 
-    // Try upstream proxies (always if no cache, or if cache is stale)
+    // A tag that no upstream has is remembered for `miss_ttl` seconds (#1192), so a repeat is
+    // answered without asking again. Only a tag with no stored copy takes that shortcut: a copy
+    // goes through the upstreams as before and, failing them, through the stale path below.
+    let miss_key = miss_key(ns.as_deref(), &name, &reference);
+    if cached.is_none()
+        && state
+            .manifest_misses
+            .is_fresh(&miss_key, std::time::Instant::now())
+    {
+        return manifest_unknown_response(&name, &reference);
+    }
+
+    // Try upstream proxies (always if no cache, or if cache is stale).
     tracing::debug!(
         upstreams_count = upstreams_to_try.len(),
         "Trying upstream proxies"
@@ -3812,6 +3886,43 @@ async fn get_manifest(
     for asked in &misses {
         miss.record_upstream(asked);
     }
+    // A tag every upstream answered "not found" for is remembered for `miss_ttl` (#1192). A
+    // referrers tag never is: its 404 holds only while the upstream is silent.
+    let miss_ttl = Duration::from_secs(state.config.docker.miss_ttl);
+    if cached.is_none()
+        && miss.all_not_found()
+        && !miss_ttl.is_zero()
+        && !is_referrers_tag(&reference)
+    {
+        state
+            .manifest_misses
+            .record(&miss_key, miss_ttl, std::time::Instant::now());
+    }
+
+    // A referrers tag (`sha256-<hex>`, OCI referrers tag schema) is how a client looks for an
+    // image's signatures and attestations, and Docker ends the pull on a 5xx for it (#1253).
+    // With serve_stale on, no upstream answering at all and no copy of the tag held (served
+    // stale above), it is answered as a registry without referrers answers it: 404, marked
+    // stale, `no-store` so no HTTP cache keeps it once the upstream is back. Any other tag
+    // stays the gateway failure; a refused credential and a rate limit keep their answers.
+    if state.config.docker.serve_stale && miss.unanswered() && is_referrers_tag(&reference) {
+        tracing::warn!(
+            registry = "docker",
+            name = %name,
+            reference = %reference,
+            "Upstream failed and no copy of this referrers tag is cached; answering 404, no referrers"
+        );
+        let mut response = manifest_unknown_response(&name, &reference);
+        response.headers_mut().insert(
+            axum::http::header::HeaderName::from_static("x-nora-stale"),
+            axum::http::header::HeaderValue::from_static("true"),
+        );
+        response.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::header::HeaderValue::from_static("no-store"),
+        );
+        return response;
+    }
     docker_miss_response(
         &miss,
         Missed::Manifest {
@@ -3829,6 +3940,15 @@ fn only_if_cached(headers: &axum::http::HeaderMap) -> bool {
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(','))
         .any(|d| d.trim().eq_ignore_ascii_case("only-if-cached"))
+}
+
+/// Whether a reference is a tag of the OCI referrers tag schema: `sha256-<64 lowercase hex>`, the
+/// tag that holds the referrers of `sha256:<hex>`. Not a digest, nor cosign's `sha256-<hex>.sig`.
+/// Pure: the whole test is this function.
+fn is_referrers_tag(reference: &str) -> bool {
+    reference.strip_prefix("sha256-").is_some_and(|hex| {
+        hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
 }
 
 /// Serve a manifest from local cache with all required headers and side-effects.
@@ -4183,6 +4303,10 @@ async fn put_manifest(
         "manifest",
     ));
     state.repo_index.invalidate("docker");
+    // The tag exists here now, so a miss remembered for it no longer applies (#1192).
+    state
+        .manifest_misses
+        .forget(&miss_key(ns.as_deref(), &name, &reference));
 
     let location = format!("/v2/{}/manifests/{}", repository, reference);
     (

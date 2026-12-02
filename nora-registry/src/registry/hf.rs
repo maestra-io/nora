@@ -48,7 +48,7 @@ use axum::{
     routing::get,
     Json, Router,
 };
-use futures::{FutureExt, StreamExt};
+use futures::StreamExt;
 use nora_registry::verified::{stream_body, verify_while_streaming};
 use serde_json::Value;
 use sha2::Digest as _;
@@ -1155,6 +1155,8 @@ struct FillStore {
     written: u64,
     /// `server.proxy_max_artifact`: a bigger file is served, not cached.
     cap: Option<u64>,
+    /// The commit runs after the response; a graceful stop waits for it.
+    writes: crate::cache_writes::CacheWrites,
 }
 
 /// Plans the check (and the fill) of a full GET. `None` — the file is passed through unchecked
@@ -1230,6 +1232,7 @@ async fn fill_store(state: &AppState, key: String, expected_len: u64) -> Option<
             reservation,
             written: 0,
             cap,
+            writes: state.cache_writes.clone(),
         }),
         Err(e) => {
             tracing::warn!(registry = "hf", path = %path.display(), error = %e, "no temp file for the cache fill; serving uncached");
@@ -1328,6 +1331,7 @@ mod checked {
             crate::storage::Storage,
             std::sync::Arc<crate::repo_index::RepoIndex>,
             String,
+            crate::cache_writes::CacheWrites,
         )>,
     }
 
@@ -1336,10 +1340,11 @@ mod checked {
         storage: crate::storage::Storage,
         index: std::sync::Arc<crate::repo_index::RepoIndex>,
         key: String,
+        writes: crate::cache_writes::CacheWrites,
     ) -> Healing {
         Healing {
             inner,
-            drop_on_mismatch: Some((storage, index, key)),
+            drop_on_mismatch: Some((storage, index, key, writes)),
         }
     }
 
@@ -1350,8 +1355,8 @@ mod checked {
             let next = Pin::new(&mut self.inner).poll_next(cx);
             if let Poll::Ready(Some(Err(e))) = &next {
                 if e.kind() == std::io::ErrorKind::InvalidData {
-                    if let Some((storage, index, key)) = self.drop_on_mismatch.take() {
-                        super::drop_bad_copy(storage, index, key);
+                    if let Some((storage, index, key, writes)) = self.drop_on_mismatch.take() {
+                        super::drop_bad_copy(storage, index, key, &writes);
                     }
                 }
             }
@@ -1417,9 +1422,9 @@ fn drop_bad_copy(
     storage: Storage,
     index: std::sync::Arc<crate::repo_index::RepoIndex>,
     key: String,
+    writes: &crate::cache_writes::CacheWrites,
 ) {
-    use std::panic::AssertUnwindSafe;
-    let task = async move {
+    writes.spawn("hf", async move {
         match storage.delete(&key).await {
             Ok(()) => {
                 index.invalidate("hf");
@@ -1429,20 +1434,15 @@ fn drop_bad_copy(
                 tracing::warn!(registry = "hf", key = %key, error = %e, "cached copy failed its pin; drop failed")
             }
         }
-    };
-    tokio::spawn(AssertUnwindSafe(task).catch_unwind().map(|done| {
-        if let Err(panic) = done {
-            tracing::error!(panic = ?panic, "hf bad-copy drop task panicked");
-        }
-    }));
+    });
 }
 
 /// Commits a verified fill under its key, pinned to its sha256, in a task of its own: the
 /// client already has its bytes, and a client gone at the last moment must not cancel the
 /// commit halfway. A failure leaves the file uncached (the guard removes the temp file).
 fn commit_fill(store: FillStore, sha256: String) {
-    use std::panic::AssertUnwindSafe;
-    let task = async move {
+    let writes = store.writes.clone();
+    writes.spawn("hf", async move {
         let FillStore {
             storage,
             index,
@@ -1463,12 +1463,7 @@ fn commit_fill(store: FillStore, sha256: String) {
                 tracing::warn!(registry = "hf", key = %key, error = %e, "cache fill not committed")
             }
         }
-    };
-    tokio::spawn(AssertUnwindSafe(task).catch_unwind().map(|done| {
-        if let Err(panic) = done {
-            tracing::error!(panic = ?panic, "hf cache fill task panicked");
-        }
-    }));
+    });
 }
 
 /// Why a verified fill was not committed.
@@ -1578,6 +1573,7 @@ async fn cached_response(
             state.storage.clone(),
             std::sync::Arc::clone(&state.repo_index),
             key.to_string(),
+            state.cache_writes.clone(),
         )))
         .ok()
 }
@@ -4195,27 +4191,22 @@ mod tests {
         format!("hf/models/org/model/blobs/{CONFIG_BLOB}")
     }
 
-    /// A fill is committed by a task of its own once the body ends: wait for it, with a deadline.
-    /// Committed means pinned — the object is visible a moment before its pin is recorded, and
-    /// a copy without a pin is not served.
+    /// A fill is committed by a task of its own once the body ends, a counted cache write: wait
+    /// for the cache writes to finish. Committed means pinned — the object is visible a moment
+    /// before its pin is recorded, and a copy without a pin is not served.
     async fn wait_stored(ctx: &TestContext, key: &str) {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while !matches!(ctx.state.storage.get_reader(key).await, Ok((_, Some(_), _))) {
-            assert!(tokio::time::Instant::now() < deadline, "{key} never stored");
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        ctx.state.cache_writes.settled().await;
+        assert!(
+            matches!(ctx.state.storage.get_reader(key).await, Ok((_, Some(_), _))),
+            "{key} never stored"
+        );
     }
 
-    /// A failed commit removes its temp file from its own task: wait for it, with a deadline.
+    /// A failed commit removes its temp file from its own task, a counted cache write: wait for
+    /// the cache writes to finish.
     async fn wait_no_fill_temps(ctx: &TestContext) {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while fill_temps(ctx) != 0 {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "a fill temp file stayed behind"
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        ctx.state.cache_writes.settled().await;
+        assert_eq!(fill_temps(ctx), 0, "a fill temp file stayed behind");
     }
 
     /// Long enough for a fill task that should not exist to have run.
@@ -4316,21 +4307,16 @@ mod tests {
         assert_eq!(body_bytes(second).await.to_vec(), CONFIG);
         wait_stored(&ctx, &config_key()).await;
         let size = (weights().len() + CONFIG.len()) as u64;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            let idx = ctx.state.repo_index.get("hf", &ctx.state).await;
-            if idx.first().is_some_and(|r| r.versions == 2) {
-                assert_eq!(idx.len(), 1, "{idx:?}");
-                assert_eq!(idx[0].name, "org/model");
-                assert_eq!(idx[0].size, size);
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the index never saw both cached files: {idx:?}"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
+        // Both commits have finished (wait_stored), and each marked the index stale on its way
+        // out: it is rebuilt on this read.
+        let idx = ctx.state.repo_index.get("hf", &ctx.state).await;
+        assert!(
+            idx.first().is_some_and(|r| r.versions == 2),
+            "the index did not see both cached files: {idx:?}"
+        );
+        assert_eq!(idx.len(), 1, "{idx:?}");
+        assert_eq!(idx[0].name, "org/model");
+        assert_eq!(idx[0].size, size);
         let stats: Value = serde_json::from_slice(
             &body_bytes(send(&ctx.app, Method::GET, "/api/ui/stats", "").await).await,
         )
@@ -4721,6 +4707,7 @@ mod tests {
                 reservation: ctx.state.spool.reserve(0).unwrap(),
                 written: 0,
                 cap: None,
+                writes: ctx.state.cache_writes.clone(),
             }),
         };
         let body = weights();
@@ -4764,14 +4751,11 @@ mod tests {
         assert_eq!(upstream_paths(&cdn).await.len(), 1);
         // A copy that fails its pin is dropped, so the next download heals the cache instead
         // of failing the same way forever (a torn write after a power cut ends here too).
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while ctx.state.storage.stat(&weights_key()).await.is_some() {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "the bad copy stayed"
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        ctx.state.cache_writes.settled().await;
+        assert!(
+            ctx.state.storage.stat(&weights_key()).await.is_none(),
+            "the bad copy stayed"
+        );
         let resp = send(&ctx.app, Method::GET, WEIGHTS_PATH, "").await;
         assert_eq!(received(resp).await, (weights(), true));
         assert_eq!(upstream_paths(&cdn).await.len(), 2);

@@ -130,6 +130,7 @@ async fn fx(upstream_ns: bool, local: bool) -> Fx {
                 namespace: Some("docker.io".into()),
                 prefix: None,
                 namespaces: Vec::new(),
+                metadata_ttl: None,
             }]
         } else {
             vec![]

@@ -21,6 +21,7 @@ fn ctx() -> crate::test_helpers::TestContext {
             namespace: Some("docker.io".into()),
             prefix: None,
             namespaces: Vec::new(),
+            metadata_ttl: None,
         }];
     })
 }

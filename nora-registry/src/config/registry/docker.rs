@@ -39,6 +39,10 @@ pub struct DockerConfig {
     pub read_timeout: u64,
     #[serde(default = "default_docker_metadata_ttl")]
     pub metadata_ttl: i64,
+    /// Seconds a tag that no upstream has is answered as missing without asking the upstreams
+    /// again (#1192); `0` disables that. A push of the tag is answered at once regardless.
+    #[serde(default = "default_docker_miss_ttl")]
+    pub miss_ttl: u64,
     #[serde(default = "super::super::default_true")]
     pub serve_stale: bool,
     /// What to do with a name that no `prefix`, `namespaces` or registry host routes.
@@ -119,6 +123,13 @@ pub struct DockerUpstream {
     /// `auth.docker.io` is built in. `NORA_DOCKER_PROXIES` takes them as a fifth field.
     #[serde(default)]
     pub token_hosts: Vec<String>,
+    /// Staleness window, in seconds, of the tag copies this upstream serves, as
+    /// `[docker] metadata_ttl`: a positive value serves a copy from cache for that long, and a
+    /// value that is not positive (the default `-1` among them) revalidates every pull. Unset:
+    /// the global value applies. A copy takes the window of the upstream whose storage namespace
+    /// it is stored under (#1222).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata_ttl: Option<i64>,
 }
 
 /// Where a registry publishes the date a manifest was pushed, read by the registry
@@ -222,14 +233,8 @@ impl DockerUpstream {
     /// name that reaches NORA cannot carry one, `:` is refused before routing. Each of
     /// [`DOCKER_HUB_HOSTS`] names an upstream that any other of them names.
     pub fn serves_host(&self, host: &str) -> bool {
-        let url_host = self
-            .url
-            .strip_prefix("https://")
-            .or_else(|| self.url.strip_prefix("http://"))
-            .unwrap_or(&self.url)
-            .split(['/', ':'])
-            .next()
-            .unwrap_or_default();
+        let url_host = crate::url_userinfo::written_host(&self.url).unwrap_or_default();
+        let url_host = url_host.as_str();
         let named = |h: &str| {
             h.eq_ignore_ascii_case(host) || (is_docker_hub_host(h) && is_docker_hub_host(host))
         };
@@ -301,18 +306,13 @@ fn internal_pattern_meets_mask(pattern: &str, mask: &str) -> bool {
     }
 }
 
-/// Derive a storage namespace from a Docker registry URL.
+/// Derive a storage namespace from a Docker registry URL: its host as written, read after the
+/// parser takes the userinfo out ([`crate::url_userinfo::written_host`]), so a user is never a
+/// namespace (a storage key, a name `/api/ui/docker/list` shows). A URL without userinfo gives
+/// the namespace it always gave; one the parser cannot read but with an `@` gives `default`.
 pub fn extract_docker_namespace(url: &str) -> String {
-    let host = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))
-        .unwrap_or(url)
-        .split('/')
-        .next()
-        .unwrap_or("default")
-        .split(':')
-        .next()
-        .unwrap_or("default");
+    let host = crate::url_userinfo::written_host(url).unwrap_or_else(|| "default".to_string());
+    let host = host.as_str();
     let host = host.strip_prefix("registry-1.").unwrap_or(host);
     let host = host.strip_prefix("registry.").unwrap_or(host);
     host.to_string()
@@ -330,6 +330,11 @@ fn default_docker_metadata_ttl() -> i64 {
     -1
 }
 
+/// Default `miss_ttl`: 30 seconds (#1192).
+fn default_docker_miss_ttl() -> u64 {
+    30
+}
+
 /// Default Docker upstream. Single source for the serde field-default and the
 /// `Default` impl so a present-but-empty `[docker]` table keeps the upstream
 /// instead of silently going local-only (the npm/pypi `#[serde(default)]`
@@ -339,6 +344,7 @@ fn default_docker_upstreams() -> Vec<DockerUpstream> {
         trust_upstream_dates: false,
         date_token_file: None,
         token_hosts: Vec::new(),
+        metadata_ttl: None,
         url: "https://registry-1.docker.io".to_string(),
         auth: None,
         auth_env: None,
@@ -355,6 +361,7 @@ impl Default for DockerConfig {
             proxy_timeout: 300,
             read_timeout: 60,
             metadata_ttl: -1,
+            miss_ttl: default_docker_miss_ttl(),
             serve_stale: true,
             default_action: DefaultAction::default(),
             upstreams: default_docker_upstreams(),
@@ -524,6 +531,9 @@ impl DockerConfig {
         if let Ok(val) = env::var("NORA_DOCKER_METADATA_TTL") {
             super::super::parse_env_warn("NORA_DOCKER_METADATA_TTL", &val, &mut self.metadata_ttl);
         }
+        if let Ok(val) = env::var("NORA_DOCKER_MISS_TTL") {
+            super::super::parse_env_warn("NORA_DOCKER_MISS_TTL", &val, &mut self.miss_ttl);
+        }
         if let Ok(val) = env::var("NORA_DOCKER_SERVE_STALE") {
             self.serve_stale = !matches!(val.as_str(), "false" | "0");
         }
@@ -580,6 +590,7 @@ impl DockerConfig {
                         trust_upstream_dates: false,
                         date_token_file: None,
                         token_hosts: list(4),
+                        metadata_ttl: None,
                         url: parts[0].to_string(),
                         auth,
                         auth_env: None,

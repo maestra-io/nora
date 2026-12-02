@@ -176,6 +176,7 @@ async fn test_upstream_429_is_429_not_404() {
             namespace: None,
             prefix: None,
             namespaces: Vec::new(),
+            metadata_ttl: None,
         }];
     });
     let resp = send(
@@ -269,6 +270,7 @@ async fn a_cold_miss_is_404_only_when_an_upstream_said_not_found() {
                     namespace: None,
                     prefix: None,
                     namespaces: Vec::new(),
+                    metadata_ttl: None,
                 })
                 .collect();
         });
@@ -350,6 +352,7 @@ async fn a_bound_namespace_never_falls_through_to_another_upstream() {
                 trust_upstream_dates: false,
                 date_token_file: None,
                 token_hosts: Vec::new(),
+                metadata_ttl: None,
             };
             let hub = DockerUpstream {
                 url: squatter.uri(),
@@ -361,6 +364,7 @@ async fn a_bound_namespace_never_falls_through_to_another_upstream() {
                 trust_upstream_dates: false,
                 date_token_file: None,
                 token_hosts: Vec::new(),
+                metadata_ttl: None,
             };
             let upstreams = if harbor_first {
                 vec![bound, hub]
@@ -437,6 +441,7 @@ async fn under_deny_an_unrouted_name_is_refused_and_a_bound_name_is_not() {
                 trust_upstream_dates: false,
                 date_token_file: None,
                 token_hosts: Vec::new(),
+                metadata_ttl: None,
             },
             DockerUpstream {
                 url: harbor_url,
@@ -448,6 +453,7 @@ async fn under_deny_an_unrouted_name_is_refused_and_a_bound_name_is_not() {
                 trust_upstream_dates: false,
                 date_token_file: None,
                 token_hosts: Vec::new(),
+                metadata_ttl: None,
             },
         ];
     });
@@ -532,6 +538,7 @@ async fn a_bound_namespace_is_fetched_whole_and_cached_under_its_owner() {
                 trust_upstream_dates: false,
                 date_token_file: None,
                 token_hosts: Vec::new(),
+                metadata_ttl: None,
             },
             DockerUpstream {
                 url: harbor_url,
@@ -543,6 +550,7 @@ async fn a_bound_namespace_is_fetched_whole_and_cached_under_its_owner() {
                 trust_upstream_dates: false,
                 date_token_file: None,
                 token_hosts: Vec::new(),
+                metadata_ttl: None,
             },
         ];
     });
@@ -624,6 +632,7 @@ async fn a_hosted_image_under_a_bound_namespace_is_served_locally() {
             trust_upstream_dates: false,
             date_token_file: None,
             token_hosts: Vec::new(),
+            metadata_ttl: None,
         }];
         cfg.curation.internal_namespaces = vec!["team-a/*".to_string()];
     });
@@ -736,6 +745,7 @@ async fn a_name_behind_an_unknown_registry_host_is_not_answered_by_another_regis
             trust_upstream_dates: false,
             date_token_file: None,
             token_hosts: Vec::new(),
+            metadata_ttl: None,
         }];
     });
 
@@ -898,6 +908,7 @@ async fn an_upstream_that_refuses_noras_credentials_is_a_502_that_says_so() {
                 trust_upstream_dates: false,
                 date_token_file: None,
                 token_hosts: Vec::new(),
+                metadata_ttl: None,
             }];
         });
         let case = format!("{challenge:?} token={token:?} credential={credential}");
@@ -971,6 +982,7 @@ async fn an_upstream_that_refuses_noras_credentials_is_a_502_that_says_so() {
                     trust_upstream_dates: false,
                     date_token_file: None,
                     token_hosts: Vec::new(),
+                    metadata_ttl: None,
                 })
                 .collect();
         });
@@ -993,6 +1005,7 @@ fn upstreams_of(entries: Vec<(String, Vec<String>)>) -> Vec<crate::config::Docke
             trust_upstream_dates: false,
             date_token_file: None,
             token_hosts: Vec::new(),
+            metadata_ttl: None,
         })
         .collect()
 }
@@ -1278,6 +1291,7 @@ async fn a_proxied_miss_is_an_oci_error() {
                 trust_upstream_dates: false,
                 date_token_file: None,
                 token_hosts: Vec::new(),
+                metadata_ttl: None,
             }];
         });
         if open {
@@ -1642,6 +1656,7 @@ async fn test_hosted_manifest_skips_upstream_revalidation() {
             namespace: None,
             prefix: None,
             namespaces: Vec::new(),
+            metadata_ttl: None,
         }];
     });
 
@@ -1781,6 +1796,7 @@ async fn a_manifest_by_digest_is_served_only_if_it_has_that_digest() {
         namespace: None,
         prefix: prefix.map(str::to_string),
         namespaces: Vec::new(),
+        metadata_ttl: None,
     };
     // (case, upstream answer for the asked name, request path, whether the answer is honest)
     for (case, honest) in [
@@ -1914,6 +1930,7 @@ async fn a_stored_copy_by_digest_is_served_only_if_it_has_that_digest() {
         namespace: None,
         prefix: None,
         namespaces: Vec::new(),
+        metadata_ttl: None,
     };
     let ns = upstream.resolved_namespace();
     let ctx = create_test_context_with_config(move |cfg| {
@@ -2035,6 +2052,7 @@ async fn a_push_pins_a_tag_that_was_pulled_through_the_proxy() {
             namespace: None,
             prefix: None,
             namespaces: Vec::new(),
+            metadata_ttl: None,
         }];
     });
 
@@ -2131,6 +2149,7 @@ async fn table_context() -> (
         namespace: None,
         prefix: None,
         namespaces: Vec::new(),
+        metadata_ttl: None,
     };
     let ns = upstream.resolved_namespace();
     let ctx = crate::test_helpers::create_test_context_with_config(move |cfg| {
@@ -2211,6 +2230,7 @@ async fn row1_a_pull_of_a_pushed_tag_reads_its_metadata_once() {
         namespace: None,
         prefix: None,
         namespaces: Vec::new(),
+        metadata_ttl: None,
     };
     let ns = upstream.resolved_namespace();
     let ctx =
@@ -2250,6 +2270,7 @@ async fn a_pull_by_digest_of_a_proxied_copy_reads_two_documents() {
         namespace: None,
         prefix: None,
         namespaces: Vec::new(),
+        metadata_ttl: None,
     };
     let ns = upstream.resolved_namespace();
     let ctx =
@@ -2518,6 +2539,7 @@ async fn row7b_curation_dates_a_tag_by_the_push_that_answers_it() {
             namespace: None,
             prefix: None,
             namespaces: Vec::new(),
+            metadata_ttl: None,
         };
         let ns = upstream.resolved_namespace();
         let ctx = crate::test_helpers::create_test_context_with_config(move |cfg| {
@@ -2603,6 +2625,7 @@ async fn docker_zero_min_release_age_lets_the_second_pull_of_a_fresh_tag_through
             namespace: None,
             prefix: None,
             namespaces: Vec::new(),
+            metadata_ttl: None,
         };
         let ns = upstream.resolved_namespace();
         let ctx = crate::test_helpers::create_test_context_with_config(move |cfg| {
@@ -3057,6 +3080,7 @@ async fn a_hosted_pull_counts_against_the_pushed_image() {
             namespace: Some("docker.io".into()),
             prefix: None,
             namespaces: Vec::new(),
+            metadata_ttl: None,
         }];
     });
     let manifest = serde_json::json!({
@@ -3533,6 +3557,7 @@ async fn a_later_pull_keeps_the_push_date() {
             namespace: Some("docker.io".into()),
             prefix: None,
             namespaces: Vec::new(),
+            metadata_ttl: None,
         }];
     });
     let manifest = serde_json::json!({
@@ -3619,6 +3644,7 @@ async fn a_proxied_pull_counts_against_the_proxied_copy() {
             namespace: Some("docker.io".into()),
             prefix: None,
             namespaces: Vec::new(),
+            metadata_ttl: None,
         }];
     });
     let manifest = br#"{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"digest":"sha256:aaaa"},"layers":[]}"#;
@@ -5142,6 +5168,7 @@ async fn test_docker_circuit_breaker_trips() {
             namespace: None,
             prefix: None,
             namespaces: Vec::new(),
+            metadata_ttl: None,
         }];
     });
 
@@ -5407,6 +5434,7 @@ async fn test_docker_circuit_breaker_per_upstream() {
                 namespace: None,
                 prefix: None,
                 namespaces: Vec::new(),
+                metadata_ttl: None,
             },
             DockerUpstream {
                 trust_upstream_dates: false,
@@ -5418,6 +5446,7 @@ async fn test_docker_circuit_breaker_per_upstream() {
                 namespace: None,
                 prefix: None,
                 namespaces: Vec::new(),
+                metadata_ttl: None,
             },
         ];
     });
@@ -5563,6 +5592,7 @@ fn test_canonicalize_prefix_routing() {
         namespace: Some("docker.io".to_string()),
         prefix: Some("docker-hub".to_string()),
         namespaces: Vec::new(),
+        metadata_ttl: None,
     }];
     let cfg = docker_config_allow(upstreams.clone());
 
@@ -5585,6 +5615,7 @@ fn test_canonicalize_hostname_detection() {
         namespace: Some("docker.io".to_string()),
         prefix: None,
         namespaces: Vec::new(),
+        metadata_ttl: None,
     }];
     let cfg = docker_config_allow(upstreams.clone());
 
@@ -5615,6 +5646,7 @@ fn test_canonicalize_fallback() {
         namespace: Some("docker.io".to_string()),
         prefix: None,
         namespaces: Vec::new(),
+        metadata_ttl: None,
     }];
     let cfg = docker_config_allow(upstreams.clone());
 
@@ -5690,6 +5722,7 @@ fn test_canonicalize_multi_upstream() {
             namespace: Some("docker.io".to_string()),
             prefix: Some("docker-hub".to_string()),
             namespaces: Vec::new(),
+            metadata_ttl: None,
         },
         crate::config::DockerUpstream {
             trust_upstream_dates: false,
@@ -5701,6 +5734,7 @@ fn test_canonicalize_multi_upstream() {
             namespace: Some("ghcr.io".to_string()),
             prefix: Some("ghcr".to_string()),
             namespaces: Vec::new(),
+            metadata_ttl: None,
         },
     ];
     let cfg = docker_config_allow(upstreams.clone());
@@ -5734,6 +5768,7 @@ fn test_canonicalize_deny_mode_blocks_unmatched() {
             namespace: Some("docker.io".to_string()),
             prefix: Some("docker-hub".to_string()),
             namespaces: Vec::new(),
+            metadata_ttl: None,
         },
         crate::config::DockerUpstream {
             trust_upstream_dates: false,
@@ -5745,6 +5780,7 @@ fn test_canonicalize_deny_mode_blocks_unmatched() {
             namespace: Some("ghcr.io".to_string()),
             prefix: Some("ghcr".to_string()),
             namespaces: Vec::new(),
+            metadata_ttl: None,
         },
     ];
     let cfg = docker_config_deny(upstreams.clone());
@@ -5780,6 +5816,7 @@ fn test_canonicalize_deny_mode_allows_known_hostname() {
         namespace: Some("docker.io".to_string()),
         prefix: None,
         namespaces: Vec::new(),
+        metadata_ttl: None,
     }];
     let cfg = docker_config_deny(upstreams.clone());
 
@@ -5804,6 +5841,7 @@ fn bound_upstreams() -> Vec<crate::config::DockerUpstream> {
             trust_upstream_dates: false,
             date_token_file: None,
             token_hosts: Vec::new(),
+            metadata_ttl: None,
         };
     vec![
         entry("https://ghcr.io", "ghcr.io", Some("ghcr"), &[]),
@@ -5912,6 +5950,7 @@ fn test_canonicalize_registry_host_decision_table() {
         trust_upstream_dates: false,
         date_token_file: None,
         token_hosts: Vec::new(),
+        metadata_ttl: None,
     };
     let with_hub = vec![
         entry("https://registry.gitlab.com", None, &[]),
@@ -6012,6 +6051,7 @@ fn test_denied_response_format() {
         namespace: Some("docker.io".to_string()),
         prefix: Some("hub".to_string()),
         namespaces: Vec::new(),
+        metadata_ttl: None,
     }];
     let cfg = docker_config_deny(upstreams);
 
@@ -6068,6 +6108,7 @@ async fn test_docker_proxy_blob_sha256_mismatch_rejected() {
             namespace: None,
             prefix: None,
             namespaces: Vec::new(),
+            metadata_ttl: None,
         }];
     });
 
@@ -6156,6 +6197,7 @@ async fn test_docker_proxy_tag_revalidates_on_upstream_change() {
             namespace: None,
             prefix: None,
             namespaces: Vec::new(),
+            metadata_ttl: None,
         }];
     });
 
@@ -6257,6 +6299,7 @@ async fn quarantine_dates_what_a_manifest_names_at_its_own_first_seen() {
                 namespace: None,
                 prefix: None,
                 namespaces: Vec::new(),
+                metadata_ttl: None,
             }];
             cfg.curation.quarantine = Some(QuarantineMode::Enforce);
             cfg.curation.quarantine_ttl = Some("1h".to_string());
@@ -6377,6 +6420,7 @@ async fn a_quarantine_exception_admits_the_image_and_what_it_names() {
                 namespace: None,
                 prefix: None,
                 namespaces: Vec::new(),
+                metadata_ttl: None,
             }];
             cfg.curation.quarantine = Some(QuarantineMode::Enforce);
             cfg.curation.quarantine_ttl = Some("1h".to_string());
@@ -6517,6 +6561,7 @@ async fn a_quarantine_exempt_repository_is_served_while_fresh_and_its_sibling_he
             namespace: Some("ghcr.io".to_string()),
             prefix: Some("ghcr".to_string()),
             namespaces: Vec::new(),
+            metadata_ttl: None,
         }];
         cfg.docker.quarantine_exempt = vec![QuarantineExempt {
             repository: "ghcr.io/aquasecurity/trivy-db".to_string(),
@@ -6669,6 +6714,7 @@ mod trust_upstream_dates {
             namespace: Some("quay.io".into()),
             prefix: None,
             namespaces: Vec::new(),
+            metadata_ttl: None,
         }];
         cfg.curation.quarantine = Some(mode);
         cfg.curation.quarantine_ttl = Some("3d".to_string());
@@ -6709,6 +6755,7 @@ mod trust_upstream_dates {
                 namespace: Some(namespace.clone()),
                 prefix: None,
                 namespaces: Vec::new(),
+                metadata_ttl: None,
             }];
             cfg.curation.quarantine = Some(QuarantineMode::Enforce);
             cfg.curation.quarantine_ttl = Some("3d".to_string());
@@ -8594,6 +8641,7 @@ async fn test_docker_proxy_blob_sha256_match_served_and_cached() {
             namespace: None,
             prefix: None,
             namespaces: Vec::new(),
+            metadata_ttl: None,
         }];
     });
 
@@ -8712,6 +8760,7 @@ fn unreachable_upstream() -> crate::config::DockerUpstream {
         namespace: None,
         prefix: None,
         namespaces: Vec::new(),
+        metadata_ttl: None,
     }
 }
 
@@ -8875,6 +8924,7 @@ async fn a_token_realm_off_the_upstreams_origin_is_refused() {
                 trust_upstream_dates: false,
                 date_token_file: None,
                 token_hosts,
+                metadata_ttl: None,
             }];
         });
         let resp = send(
@@ -8992,6 +9042,7 @@ async fn a_push_answers_only_the_name_it_was_pushed_as() {
         trust_upstream_dates: false,
         date_token_file: None,
         token_hosts: Vec::new(),
+        metadata_ttl: None,
     };
     let upstreams = vec![entry("docker.io", None), entry("hubmirror", Some("hub"))];
     let ctx = create_test_context_with_config(move |cfg| cfg.docker.upstreams = upstreams);
@@ -9063,3 +9114,1279 @@ async fn a_push_answers_only_the_name_it_was_pushed_as() {
     }
     assert!(!repos.contains(&"other/img"), "{repos:?}");
 }
+
+fn sha256_of(data: &[u8]) -> String {
+    format!("sha256:{}", hex::encode(sha2::Sha256::digest(data)))
+}
+
+/// An image as BuildKit and Docker Hub publish it: an index naming one platform manifest and
+/// the attestation manifest that describes it (`vnd.docker.reference.type:
+/// attestation-manifest`), and the blobs the two reference. `(digest, bytes)` throughout.
+struct AttestedImage {
+    index: (String, Vec<u8>),
+    manifest: (String, Vec<u8>),
+    attestation: (String, Vec<u8>),
+    /// The platform config first, then its layer, the attestation's config and statement.
+    blobs: Vec<(String, Vec<u8>)>,
+}
+
+impl AttestedImage {
+    fn new() -> Self {
+        let blob = |b: &[u8]| (sha256_of(b), b.to_vec());
+        let config = blob(
+            br#"{"architecture":"amd64","os":"linux","rootfs":{"type":"layers","diff_ids":[]}}"#,
+        );
+        let layer = blob(b"platform layer");
+        let att_config = blob(br#"{"architecture":"unknown","os":"unknown","rootfs":{"type":"layers","diff_ids":[]}}"#);
+        let statement = blob(br#"{"_type":"https://in-toto.io/Statement/v0.1","predicateType":"https://slsa.dev/provenance/v0.2"}"#);
+        let image_manifest = |config: &(String, Vec<u8>), layer: &(String, Vec<u8>), kind: &str| {
+            let body = serde_json::to_vec(&serde_json::json!({
+                "schemaVersion": 2,
+                "mediaType": OCI_MANIFEST,
+                "config": {
+                    "mediaType": "application/vnd.oci.image.config.v1+json",
+                    "digest": config.0,
+                    "size": config.1.len(),
+                },
+                "layers": [{ "mediaType": kind, "digest": layer.0, "size": layer.1.len() }],
+            }))
+            .unwrap();
+            (sha256_of(&body), body)
+        };
+        let manifest = image_manifest(
+            &config,
+            &layer,
+            "application/vnd.oci.image.layer.v1.tar+gzip",
+        );
+        let attestation = image_manifest(&att_config, &statement, "application/vnd.in-toto+json");
+        let index = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": OCI_INDEX,
+            "manifests": [
+                {
+                    "mediaType": OCI_MANIFEST,
+                    "digest": manifest.0,
+                    "size": manifest.1.len(),
+                    "platform": { "architecture": "amd64", "os": "linux" },
+                },
+                {
+                    "mediaType": OCI_MANIFEST,
+                    "digest": attestation.0,
+                    "size": attestation.1.len(),
+                    "platform": { "architecture": "unknown", "os": "unknown" },
+                    "annotations": {
+                        "vnd.docker.reference.digest": manifest.0,
+                        "vnd.docker.reference.type": "attestation-manifest",
+                    },
+                },
+            ],
+        }))
+        .unwrap();
+        Self {
+            index: (sha256_of(&index), index),
+            manifest,
+            attestation,
+            blobs: vec![config, layer, att_config, statement],
+        }
+    }
+
+    /// The attestation manifest's tag in the OCI referrers tag schema: `sha256-<hex>`.
+    fn referrers_tag(&self) -> String {
+        self.attestation.0.replacen(':', "-", 1)
+    }
+
+    /// Serve the image under `name` from `server` as a registry without referrers does: every
+    /// manifest (by tag and by digest) and blob, and `404 MANIFEST_UNKNOWN` for the
+    /// referrers tag.
+    async fn mount(&self, server: &wiremock::MockServer, name: &str) {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let manifests = [
+            ("latest".to_string(), &self.index.1, OCI_INDEX),
+            (self.index.0.clone(), &self.index.1, OCI_INDEX),
+            (self.manifest.0.clone(), &self.manifest.1, OCI_MANIFEST),
+            (
+                self.attestation.0.clone(),
+                &self.attestation.1,
+                OCI_MANIFEST,
+            ),
+        ];
+        for (reference, body, kind) in manifests {
+            Mock::given(method("GET"))
+                .and(path(format!("/v2/{name}/manifests/{reference}")))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("Content-Type", kind)
+                        .set_body_bytes(body.clone()),
+                )
+                .mount(server)
+                .await;
+        }
+        for (digest, body) in &self.blobs {
+            Mock::given(method("GET"))
+                .and(path(format!("/v2/{name}/blobs/{digest}")))
+                .respond_with(ResponseTemplate::new(200).set_body_bytes(body.clone()))
+                .mount(server)
+                .await;
+        }
+        Mock::given(method("GET"))
+            .and(path(format!(
+                "/v2/{name}/manifests/{}",
+                self.referrers_tag()
+            )))
+            .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+                "errors": [{ "code": "MANIFEST_UNKNOWN", "message": "manifest unknown" }]
+            })))
+            .mount(server)
+            .await;
+    }
+
+    /// The requests a Docker 29 client (containerd image store) makes to pull `name:latest`,
+    /// in order, with the status each needs for the pull to complete, as measured through
+    /// NORA: the referrers API (NORA has none) and the referrers tag schema fallback answer
+    /// 404, "no referrers"; everything else 200. A failure on any of them ends the pull.
+    fn client_pull(&self, name: &str) -> Vec<(Method, String, StatusCode)> {
+        let m = |r: &str| format!("/v2/{name}/manifests/{r}");
+        let b = |d: &str| format!("/v2/{name}/blobs/{d}");
+        let ok = StatusCode::OK;
+        let mut steps = vec![
+            (Method::HEAD, m("latest"), ok),
+            (Method::GET, m(&self.index.0), ok),
+            (Method::GET, m(&self.manifest.0), ok),
+            (Method::GET, b(&self.blobs[0].0), ok),
+            (Method::GET, m(&self.attestation.0), ok),
+            (
+                Method::GET,
+                format!("/v2/{name}/referrers/{}", self.attestation.0),
+                StatusCode::NOT_FOUND,
+            ),
+            (Method::GET, m(&self.referrers_tag()), StatusCode::NOT_FOUND),
+        ];
+        steps.extend(self.blobs[1..].iter().map(|(d, _)| (Method::GET, b(d), ok)));
+        steps
+    }
+
+    /// Wait, with a deadline, until every manifest and blob of the image is stored: copies
+    /// are written in the background after the answer.
+    async fn await_cached(&self, storage: &crate::storage::Storage) {
+        let mut want: Vec<String> = [&self.index.0, &self.manifest.0, &self.attestation.0]
+            .iter()
+            .map(|d| format!("/manifests/{d}.json"))
+            .collect();
+        want.push("/manifests/latest.json".to_string());
+        want.extend(self.blobs.iter().map(|(d, _)| format!("/blobs/{d}")));
+        for _ in 0..500 {
+            if let Ok(keys) = storage.list("docker/").await {
+                if want.iter().all(|w| keys.iter().any(|k| k.ends_with(w))) {
+                    return;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("the image was not cached: {want:?}");
+    }
+}
+
+/// Run the client's requests, one after the other: what each was answered.
+async fn run_pull(
+    app: &axum::Router,
+    steps: &[(Method, String, StatusCode)],
+) -> Vec<(String, StatusCode)> {
+    let mut got = Vec::new();
+    for (m, uri, _) in steps {
+        let resp = send(app, m.clone(), uri, Body::empty()).await;
+        got.push((format!("{m} {uri}"), resp.status()));
+    }
+    got
+}
+
+fn wanted(steps: &[(Method, String, StatusCode)]) -> Vec<(String, StatusCode)> {
+    steps
+        .iter()
+        .map(|(m, uri, status)| (format!("{m} {uri}"), *status))
+        .collect()
+}
+
+/// How the upstream of a cached image stops answering.
+#[derive(Debug, Clone, Copy)]
+enum Outage {
+    /// NORA restarted (breaker closed) and the upstream cannot be reached: the issue's case.
+    Unreachable,
+    /// The upstream answers 503 to everything, NORA still running.
+    Answers5xx,
+    /// Its circuit breaker is open: the upstream is not asked (#1198).
+    BreakerOpen,
+    /// It rate-limits NORA (#1191).
+    RateLimited,
+    /// It refuses NORA's credentials (#1196).
+    RefusesCredentials,
+}
+
+/// Warm NORA with an attested image through `upstream`, then stop the upstream answering as
+/// `outage` says. The context that answers afterwards is returned with the one that warmed
+/// (whose storage and tempdir it shares).
+async fn warm_then(
+    outage: Outage,
+    upstream: &wiremock::MockServer,
+    name: &str,
+    img: &AttestedImage,
+    bind: &[&str],
+    others: Vec<String>,
+) -> (
+    crate::test_helpers::TestContext,
+    Option<crate::test_helpers::TestContext>,
+) {
+    use crate::circuit_breaker::upstream_key;
+    use crate::test_helpers::create_test_context_with_storage_and_config;
+    use wiremock::matchers::any;
+    use wiremock::{Mock, ResponseTemplate};
+
+    img.mount(upstream, name).await;
+    let url = upstream.uri();
+    let namespaces: Vec<String> = bind.iter().map(|s| s.to_string()).collect();
+    let mut entries = vec![(url.clone(), namespaces.clone())];
+    entries.extend(others.iter().map(|u| (u.clone(), Vec::new())));
+    let warm_entries = entries.clone();
+    let warm = create_test_context_with_config(move |cfg| {
+        cfg.circuit_breaker.enabled = true;
+        cfg.circuit_breaker.reset_timeout = 3600;
+        cfg.docker.proxy_timeout = 1;
+        cfg.docker.upstreams = upstreams_of(warm_entries);
+    });
+    let steps = img.client_pull(name);
+    assert_eq!(run_pull(&warm.app, &steps).await, wanted(&steps), "warm");
+    img.await_cached(&warm.state.storage).await;
+
+    let refuse = |status: u16| async move {
+        upstream.reset().await;
+        let mut template = ResponseTemplate::new(status);
+        if status == 429 {
+            template = template.insert_header("Retry-After", "7");
+        }
+        if status == 401 {
+            template = template.insert_header("Www-Authenticate", "Basic realm=\"harbor\"");
+        }
+        Mock::given(any())
+            .respond_with(template)
+            .mount(upstream)
+            .await;
+    };
+    let restarted = match outage {
+        Outage::Unreachable => {
+            let mut entries = entries;
+            entries[0].0 = "http://127.0.0.1:9".to_string();
+            Some(create_test_context_with_storage_and_config(
+                warm.state.storage.clone(),
+                move |cfg| {
+                    cfg.docker.proxy_timeout = 1;
+                    cfg.docker.upstreams = upstreams_of(entries);
+                },
+            ))
+        }
+        Outage::Answers5xx => {
+            refuse(503).await;
+            None
+        }
+        Outage::BreakerOpen => {
+            warm.state
+                .circuit_breaker
+                .open_for_test(&upstream_key("docker", &url));
+            None
+        }
+        Outage::RateLimited => {
+            refuse(429).await;
+            None
+        }
+        Outage::RefusesCredentials => {
+            refuse(401).await;
+            None
+        }
+    };
+    (warm, restarted)
+}
+
+/// A cached proxied image pulls while its upstream does not answer (unreachable, 5xx, or
+/// skipped for its open breaker), with `serve_stale` on (the default). A Docker 29 client
+/// asks for the attestation manifest's referrers tag (`sha256-<hex>`, OCI referrers tag
+/// schema); the upstream answered 404 for it, and NORA, holding no copy of that tag, answers
+/// 404 too rather than failing the pull with a 5xx. The answer is marked stale.
+#[tokio::test]
+async fn a_cached_image_pulls_while_its_upstream_does_not_answer() {
+    let name = "myorg/app";
+    let img = AttestedImage::new();
+    let steps = img.client_pull(name);
+    for outage in [Outage::Unreachable, Outage::Answers5xx, Outage::BreakerOpen] {
+        let upstream = wiremock::MockServer::start().await;
+        let (warm, restarted) = warm_then(outage, &upstream, name, &img, &[], Vec::new()).await;
+        let app = restarted.as_ref().map_or(&warm.app, |c| &c.app);
+        assert_eq!(run_pull(app, &steps).await, wanted(&steps), "{outage:?}");
+        let tag = format!("/v2/{name}/manifests/{}", img.referrers_tag());
+        for m in [Method::GET, Method::HEAD] {
+            let resp = send(app, m.clone(), &tag, Body::empty()).await;
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{outage:?} {m}");
+            assert_eq!(
+                resp.headers().get("x-nora-stale").map(|v| v.as_bytes()),
+                Some(b"true".as_slice()),
+                "{outage:?} {m}"
+            );
+            if m == Method::GET {
+                let body: serde_json::Value =
+                    serde_json::from_slice(&body_bytes(resp).await).unwrap();
+                assert_eq!(body["errors"][0]["code"], "MANIFEST_UNKNOWN", "{outage:?}");
+            }
+        }
+    }
+}
+
+/// Whether a `Cache-Control` value forbids a cache to answer from a stored copy without asking
+/// NORA again (RFC 9111 §5.2.2): `no-store` or `no-cache`, or a lifetime of zero that must be
+/// revalidated once stale. A bare `max-age=0` is not enough: a disconnected cache may still
+/// serve a stale response (RFC 9111 §4.2.4).
+fn forbids_reuse(cache_control: &str) -> bool {
+    let directives: Vec<String> = cache_control
+        .split(',')
+        .map(|d| d.trim().to_ascii_lowercase())
+        .collect();
+    let has = |d: &str| directives.iter().any(|v| v == d);
+    has("no-store")
+        || has("no-cache")
+        || ((has("max-age=0") || has("s-maxage=0"))
+            && (has("must-revalidate") || has("proxy-revalidate")))
+}
+
+/// NORA's 404 for a referrers tag while no upstream answers holds only for that moment. A 404
+/// is heuristically cacheable (RFC 9110 §15.5.5), so without a directive an HTTP cache in front
+/// of NORA may keep it and, once the upstream is back, go on hiding the signatures and
+/// attestations under the tag. The 404 forbids reuse, on GET and HEAD; and once the upstream
+/// answers with the tag, NORA serves it.
+#[tokio::test]
+async fn a_referrers_404_while_the_upstream_is_down_is_not_kept_by_a_cache() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, ResponseTemplate};
+
+    let name = "myorg/app";
+    let img = AttestedImage::new();
+    let upstream = wiremock::MockServer::start().await;
+    let (warm, _) = warm_then(Outage::Answers5xx, &upstream, name, &img, &[], Vec::new()).await;
+    let tag = format!("/v2/{name}/manifests/{}", img.referrers_tag());
+    for m in [Method::GET, Method::HEAD] {
+        let resp = send(&warm.app, m.clone(), &tag, Body::empty()).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{m}");
+        let cache_control = resp
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            forbids_reuse(&cache_control),
+            "{m}: Cache-Control {cache_control:?}"
+        );
+    }
+
+    // The upstream is back, and now holds a referrers index for the attestation manifest.
+    let referrers = serde_json::to_vec(&serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": OCI_INDEX,
+        "manifests": [{
+            "mediaType": OCI_MANIFEST,
+            "digest": img.manifest.0,
+            "size": img.manifest.1.len(),
+            "artifactType": "application/vnd.dev.sigstore.bundle.v0.3+json",
+        }],
+    }))
+    .unwrap();
+    upstream.reset().await;
+    Mock::given(method("GET"))
+        .and(path(tag.clone()))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("Content-Type", OCI_INDEX)
+                .set_body_bytes(referrers.clone()),
+        )
+        .mount(&upstream)
+        .await;
+    let resp = send(&warm.app, Method::GET, &tag, Body::empty()).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(resp.headers().get("x-nora-stale").is_none());
+    assert_eq!(body_bytes(resp).await.as_ref(), referrers.as_slice());
+}
+
+/// The rule the test above judges `Cache-Control` by: directives that forbid reuse without
+/// asking again, and lifetimes that allow it.
+#[test]
+fn forbids_reuse_reads_the_directives() {
+    for allows in [
+        "",
+        "public",
+        "max-age=0",
+        "public, max-age=60",
+        "must-revalidate",
+    ] {
+        assert!(!forbids_reuse(allows), "{allows:?}");
+    }
+    for forbids in [
+        "no-store",
+        "No-Store",
+        "private, no-cache",
+        "public, max-age=0, must-revalidate",
+        "s-maxage=0, proxy-revalidate",
+    ] {
+        assert!(forbids_reuse(forbids), "{forbids:?}");
+    }
+}
+
+/// A client whose content store already holds the image (pulled before, through NORA or not)
+/// resolves the tag and looks up the attestation's referrers, and asks for nothing else — as
+/// measured with Docker 29 through NORA against Docker Hub. NORA then holds the index but not
+/// the attestation manifest the referrers tag names; the pull still completes while the
+/// upstream cannot be reached.
+#[tokio::test]
+async fn a_client_holding_the_content_repulls_while_the_upstream_is_unreachable() {
+    use crate::test_helpers::create_test_context_with_storage_and_config;
+
+    let name = "myorg/app";
+    let img = AttestedImage::new();
+    let upstream = wiremock::MockServer::start().await;
+    img.mount(&upstream, name).await;
+    let ok = StatusCode::OK;
+    let not_found = StatusCode::NOT_FOUND;
+    let steps = vec![
+        (Method::HEAD, format!("/v2/{name}/manifests/latest"), ok),
+        (
+            Method::GET,
+            format!("/v2/{name}/referrers/{}", img.attestation.0),
+            not_found,
+        ),
+        (
+            Method::GET,
+            format!("/v2/{name}/manifests/{}", img.referrers_tag()),
+            not_found,
+        ),
+    ];
+    let entries = vec![(upstream.uri(), Vec::new())];
+    let warm = create_test_context_with_config(move |cfg| {
+        cfg.docker.upstreams = upstreams_of(entries);
+    });
+    assert_eq!(run_pull(&warm.app, &steps).await, wanted(&steps), "warm");
+    let mut cached = false;
+    for _ in 0..500 {
+        if let Ok(keys) = warm.state.storage.list("docker/").await {
+            if keys.iter().any(|k| k.ends_with("/manifests/latest.json")) {
+                cached = keys.iter().all(|k| !k.contains(&img.attestation.0));
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        cached,
+        "the tag is cached and the attestation manifest is not"
+    );
+
+    let entries = vec![("http://127.0.0.1:9".to_string(), Vec::new())];
+    let offline =
+        create_test_context_with_storage_and_config(warm.state.storage.clone(), move |cfg| {
+            cfg.docker.proxy_timeout = 1;
+            cfg.docker.upstreams = upstreams_of(entries);
+        });
+    assert_eq!(run_pull(&offline.app, &steps).await, wanted(&steps));
+}
+
+/// #1188: the owner of a bound namespace is the only upstream asked for its names, down or
+/// not. Its cached image pulls while it does not answer, and the chain is not asked for the
+/// referrers tag instead.
+#[tokio::test]
+async fn a_bound_cached_image_pulls_without_asking_the_chain() {
+    use wiremock::matchers::any;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let name = "team-a/app";
+    let img = AttestedImage::new();
+    let (owner, chain) = (MockServer::start().await, MockServer::start().await);
+    Mock::given(any())
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&chain)
+        .await;
+    let (warm, restarted) = warm_then(
+        Outage::Unreachable,
+        &owner,
+        name,
+        &img,
+        &["team-a"],
+        vec![chain.uri()],
+    )
+    .await;
+    let app = &restarted.as_ref().unwrap().app;
+    let steps = img.client_pull(name);
+    assert_eq!(run_pull(app, &steps).await, wanted(&steps));
+    chain.verify().await;
+    drop(warm);
+}
+
+/// What NORA cannot vouch for stays the gateway failure it is while the upstream does not
+/// answer: a tag that is not a referrers tag (the client would conclude the image does not
+/// exist), a near-miss of the `sha256-<64 lowercase hex>` form, and the referrers tag itself
+/// with `serve_stale` off. While the upstream answers, its own 404 for the referrers tag is
+/// not marked stale. An upstream that answered without the tag keeps its own answer for it:
+/// a rate limit stays 429 (#1191), a refused credential stays the named 502 (#1196).
+#[tokio::test]
+async fn a_tag_nora_cannot_vouch_for_stays_a_gateway_failure() {
+    use crate::test_helpers::create_test_context_with_storage_and_config;
+
+    let name = "myorg/app";
+    let img = AttestedImage::new();
+    let upstream = wiremock::MockServer::start().await;
+    let (warm, restarted) =
+        warm_then(Outage::Unreachable, &upstream, name, &img, &[], Vec::new()).await;
+    let resp = send(
+        &warm.app,
+        Method::GET,
+        &format!("/v2/{name}/manifests/{}", img.referrers_tag()),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    assert!(resp.headers().get("x-nora-stale").is_none());
+
+    let offline = restarted.unwrap();
+    let referrers_tag = img.referrers_tag();
+    let hex = referrers_tag.trim_start_matches("sha256-");
+    let rows = [
+        ("a tag never cached", "2.0".to_string()),
+        ("cosign signature tag", format!("{referrers_tag}.sig")),
+        ("uppercase hex", format!("sha256-{}", hex.to_uppercase())),
+        ("63 hex digits", format!("sha256-{}", &hex[1..])),
+    ];
+    for (row, reference) in &rows {
+        let uri = format!("/v2/{name}/manifests/{reference}");
+        let resp = send(&offline.app, Method::GET, &uri, Body::empty()).await;
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY, "{row}");
+    }
+
+    let entries = vec![("http://127.0.0.1:9".to_string(), Vec::new())];
+    let strict =
+        create_test_context_with_storage_and_config(warm.state.storage.clone(), move |cfg| {
+            cfg.docker.serve_stale = false;
+            cfg.docker.proxy_timeout = 1;
+            cfg.docker.upstreams = upstreams_of(entries);
+        });
+    let uri = format!("/v2/{name}/manifests/{referrers_tag}");
+    let resp = send(&strict.app, Method::GET, &uri, Body::empty()).await;
+    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY, "serve_stale off");
+
+    for (outage, status, code) in [
+        (
+            Outage::RateLimited,
+            StatusCode::TOO_MANY_REQUESTS,
+            "TOOMANYREQUESTS",
+        ),
+        (
+            Outage::RefusesCredentials,
+            StatusCode::BAD_GATEWAY,
+            "DENIED",
+        ),
+    ] {
+        let upstream = wiremock::MockServer::start().await;
+        let (answering, _) = warm_then(outage, &upstream, name, &img, &[], Vec::new()).await;
+        let resp = send(&answering.app, Method::GET, &uri, Body::empty()).await;
+        assert_eq!(resp.status(), status, "{outage:?}");
+        let body: serde_json::Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+        assert_eq!(body["errors"][0]["code"], code, "{outage:?}");
+    }
+}
+
+/// A pull through the proxy stores the layers under the upstream namespace, and the HEAD probe
+/// (check_blob) answers 200 for them. A client that pushes the same image to that name then
+/// skips the upload on the 200 and sends only the manifest: the manifest check must find the
+/// blobs where the probe found them, or the push is refused for content the registry holds.
+#[tokio::test]
+async fn a_push_after_a_pull_finds_the_layers_the_pull_cached() {
+    use crate::config::DockerUpstream;
+    use crate::test_helpers::create_test_context_with_config;
+    use sha2::Digest;
+    use wiremock::MockServer;
+
+    let server = MockServer::start().await;
+    let upstream = DockerUpstream {
+        url: server.uri(),
+        auth: None,
+        namespace: None,
+        prefix: None,
+        namespaces: Vec::new(),
+        metadata_ttl: None,
+        auth_env: None,
+        trust_upstream_dates: false,
+        date_token_file: None,
+        token_hosts: Vec::new(),
+    };
+    let ns = upstream.resolved_namespace();
+    let ctx = create_test_context_with_config(move |cfg| {
+        cfg.docker.upstreams = vec![upstream];
+    });
+    let config = b"{\"architecture\":\"amd64\",\"os\":\"linux\"}".to_vec();
+    let layer = b"layer bytes that a pull through the proxy cached".to_vec();
+    let config_digest = format!("sha256:{}", hex::encode(sha2::Sha256::digest(&config)));
+    let layer_digest = format!("sha256:{}", hex::encode(sha2::Sha256::digest(&layer)));
+    for (digest, bytes) in [(&config_digest, &config), (&layer_digest, &layer)] {
+        ctx.state
+            .storage
+            .put(&super::blob_key(Some(&ns), "corp/app", digest), bytes)
+            .await
+            .unwrap();
+    }
+    let manifest = |layer_digest: &str| {
+        serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.docker.distribution.manifest.v2+json",
+            "config": {
+                "mediaType": "application/vnd.docker.container.image.v1+json",
+                "size": config.len(),
+                "digest": config_digest
+            },
+            "layers": [{
+                "mediaType": "application/vnd.docker.image.rootfs.diff.tar.gzip",
+                "size": layer.len(),
+                "digest": layer_digest
+            }]
+        }))
+        .unwrap()
+    };
+
+    let probe = send(
+        &ctx.app,
+        Method::HEAD,
+        &format!("/v2/corp/app/blobs/{layer_digest}"),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(
+        probe.status(),
+        StatusCode::OK,
+        "the probe sees the cached layer"
+    );
+    let resp = send(
+        &ctx.app,
+        Method::PUT,
+        "/v2/corp/app/manifests/1.0",
+        Body::from(manifest(&layer_digest)),
+    )
+    .await;
+    let status = resp.status();
+    let body = String::from_utf8_lossy(&body_bytes(resp).await).into_owned();
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "the push that skipped the upload is accepted: {body}"
+    );
+
+    // Control: a layer present under neither key is still refused.
+    let absent = format!(
+        "sha256:{}",
+        hex::encode(sha2::Sha256::digest(b"never stored anywhere"))
+    );
+    let resp = send(
+        &ctx.app,
+        Method::PUT,
+        "/v2/corp/app/manifests/2.0",
+        Body::from(manifest(&absent)),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body = String::from_utf8_lossy(&body_bytes(resp).await).into_owned();
+    assert!(body.contains("MANIFEST_BLOB_UNKNOWN"), "{body}");
+}
+
+/// An image index whose sub-manifest a pull cached under the upstream namespace is accepted
+/// for the same reason: the sub-manifest check reads the copy the pull stored.
+#[tokio::test]
+async fn a_push_of_an_index_finds_the_sub_manifests_the_pull_cached() {
+    use crate::config::DockerUpstream;
+    use crate::test_helpers::create_test_context_with_config;
+    use sha2::Digest;
+    use wiremock::MockServer;
+
+    let server = MockServer::start().await;
+    let upstream = DockerUpstream {
+        url: server.uri(),
+        auth: None,
+        namespace: None,
+        prefix: None,
+        namespaces: Vec::new(),
+        metadata_ttl: None,
+        auth_env: None,
+        trust_upstream_dates: false,
+        date_token_file: None,
+        token_hosts: Vec::new(),
+    };
+    let ns = upstream.resolved_namespace();
+    let ctx = create_test_context_with_config(move |cfg| {
+        cfg.docker.upstreams = vec![upstream];
+    });
+    let child = b"{\"schemaVersion\":2,\"layers\":[]}".to_vec();
+    let child_digest = format!("sha256:{}", hex::encode(sha2::Sha256::digest(&child)));
+    ctx.state
+        .storage
+        .put(
+            &super::manifest_key(Some(&ns), "corp/app", &child_digest),
+            &child,
+        )
+        .await
+        .unwrap();
+    let index = serde_json::to_vec(&serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.docker.distribution.manifest.list.v2+json",
+        "manifests": [{
+            "mediaType": "application/vnd.docker.distribution.manifest.v2+json",
+            "size": child.len(),
+            "digest": child_digest,
+            "platform": { "architecture": "amd64", "os": "linux" }
+        }]
+    }))
+    .unwrap();
+    let resp = send(
+        &ctx.app,
+        Method::PUT,
+        "/v2/corp/app/manifests/1.0",
+        Body::from(index),
+    )
+    .await;
+    let status = resp.status();
+    let body = String::from_utf8_lossy(&body_bytes(resp).await).into_owned();
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "the index whose sub-manifest the pull cached is accepted: {body}"
+    );
+}
+
+/// A layer a client uploaded under the bare name (no pull through the proxy) is still found
+/// by the manifest check when the image is pushed to the proxied name.
+#[tokio::test]
+async fn a_push_finds_a_layer_uploaded_under_the_bare_name() {
+    use crate::config::DockerUpstream;
+    use crate::test_helpers::create_test_context_with_config;
+    use sha2::Digest;
+    use wiremock::MockServer;
+
+    let server = MockServer::start().await;
+    let upstream = DockerUpstream {
+        url: server.uri(),
+        auth: None,
+        namespace: None,
+        prefix: None,
+        namespaces: Vec::new(),
+        metadata_ttl: None,
+        auth_env: None,
+        trust_upstream_dates: false,
+        date_token_file: None,
+        token_hosts: Vec::new(),
+    };
+    let ctx = create_test_context_with_config(move |cfg| {
+        cfg.docker.upstreams = vec![upstream];
+    });
+    let config = b"{\"architecture\":\"amd64\",\"os\":\"linux\"}".to_vec();
+    let layer = b"layer uploaded by a plain push".to_vec();
+    let config_digest = format!("sha256:{}", hex::encode(sha2::Sha256::digest(&config)));
+    let layer_digest = format!("sha256:{}", hex::encode(sha2::Sha256::digest(&layer)));
+    for (digest, bytes) in [(&config_digest, &config), (&layer_digest, &layer)] {
+        ctx.state
+            .storage
+            .put(&super::blob_key(None, "corp/app", digest), bytes)
+            .await
+            .unwrap();
+    }
+    let manifest = serde_json::to_vec(&serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.docker.distribution.manifest.v2+json",
+        "config": {
+            "mediaType": "application/vnd.docker.container.image.v1+json",
+            "size": config.len(),
+            "digest": config_digest
+        },
+        "layers": [{
+            "mediaType": "application/vnd.docker.image.rootfs.diff.tar.gzip",
+            "size": layer.len(),
+            "digest": layer_digest
+        }]
+    }))
+    .unwrap();
+    let resp = send(
+        &ctx.app,
+        Method::PUT,
+        "/v2/corp/app/manifests/1.0",
+        Body::from(manifest),
+    )
+    .await;
+    let status = resp.status();
+    let body = String::from_utf8_lossy(&body_bytes(resp).await).into_owned();
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "a layer under the bare name satisfies the manifest: {body}"
+    );
+}
+
+const WINDOW_MANIFEST: &[u8] = br#"{"schemaVersion":2,"mediaType":"application/vnd.docker.distribution.manifest.v2+json","config":{"mediaType":"application/vnd.docker.container.image.v1+json","size":0,"digest":"sha256:0000000000000000000000000000000000000000000000000000000000000000"},"layers":[]}"#;
+
+/// `[docker] metadata_ttl = 3600` with two upstreams. `/v2/a/…` is asked of `up-a`, whose own
+/// window is 60 seconds; `/v2/b/…` of `up-b`, which has none and follows the global one.
+fn window_config(url: String) -> impl FnOnce(&mut crate::config::Config) {
+    move |cfg| {
+        cfg.docker.metadata_ttl = 3600;
+        cfg.docker.upstreams = vec![
+            crate::config::DockerUpstream {
+                url: url.clone(),
+                auth: None,
+                namespace: Some("up-a".to_string()),
+                prefix: Some("a".to_string()),
+                namespaces: Vec::new(),
+                metadata_ttl: Some(60),
+                auth_env: None,
+                trust_upstream_dates: false,
+                date_token_file: None,
+                token_hosts: Vec::new(),
+            },
+            crate::config::DockerUpstream {
+                url,
+                auth: None,
+                namespace: Some("up-b".to_string()),
+                prefix: Some("b".to_string()),
+                namespaces: Vec::new(),
+                metadata_ttl: None,
+                auth_env: None,
+                trust_upstream_dates: false,
+                date_token_file: None,
+                token_hosts: Vec::new(),
+            },
+        ];
+    }
+}
+
+async fn hub_serving_app() -> wiremock::MockServer {
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let hub = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            WINDOW_MANIFEST,
+            "application/vnd.docker.distribution.manifest.v2+json",
+        ))
+        .mount(&hub)
+        .await;
+    hub
+}
+
+/// The copy of `app:v1` that an upstream's namespace stores.
+fn window_key(namespace: &str) -> String {
+    super::manifest_key(Some(namespace), "app", "v1")
+}
+
+/// Both upstreams' copies of `app:v1`, stored as an earlier pull left them.
+async fn seed_window_copies(storage: &crate::storage::Storage) {
+    for namespace in ["up-a", "up-b"] {
+        storage
+            .put(&window_key(namespace), WINDOW_MANIFEST)
+            .await
+            .unwrap();
+    }
+}
+
+/// Pull `app:v1` through the path of one upstream. Returns the status, and how many requests
+/// the hub has received so far.
+async fn pull_through(
+    ctx: &crate::test_helpers::TestContext,
+    hub: &wiremock::MockServer,
+    prefix: &str,
+) -> (StatusCode, usize) {
+    let resp = send(
+        &ctx.app,
+        Method::GET,
+        &format!("/v2/{prefix}/app/manifests/v1"),
+        Body::empty(),
+    )
+    .await;
+    let asked = hub.received_requests().await.unwrap().len();
+    (resp.status(), asked)
+}
+
+/// A context on local storage whose copies are `age_a` and `age_b` seconds old (#1222).
+async fn window_ctx_local(
+    hub: &wiremock::MockServer,
+    age_a: u64,
+    age_b: u64,
+) -> crate::test_helpers::TestContext {
+    let ctx = create_test_context_with_config(window_config(hub.uri()));
+    seed_window_copies(&ctx.state.storage).await;
+    let root = std::path::Path::new(&ctx.state.config.storage.path).to_path_buf();
+    for (namespace, age) in [("up-a", age_a), ("up-b", age_b)] {
+        let then = std::time::SystemTime::now() - std::time::Duration::from_secs(age);
+        std::fs::File::options()
+            .write(true)
+            .open(root.join(window_key(namespace)))
+            .unwrap()
+            .set_modified(then)
+            .unwrap();
+    }
+    ctx
+}
+
+/// The object store stamps every object with the time it was written, which a test cannot
+/// set. This stands in for an object store whose objects are `age` seconds old: a key takes
+/// the age of the first fragment it contains (#1222).
+struct AgedObjects {
+    inner: crate::storage::ObjectStorage,
+    ages: Vec<(&'static str, u64)>,
+}
+
+#[async_trait::async_trait]
+impl crate::storage::StorageBackend for AgedObjects {
+    async fn put(&self, key: &str, data: &[u8], sha256: &str) -> crate::storage::Result<()> {
+        self.inner.put(key, data, sha256).await
+    }
+    async fn get(&self, key: &str) -> crate::storage::Result<(axum::body::Bytes, Option<String>)> {
+        self.inner.get(key).await
+    }
+    async fn pin(&self, key: &str) -> Option<String> {
+        self.inner.pin(key).await
+    }
+    async fn delete(&self, key: &str) -> crate::storage::Result<()> {
+        self.inner.delete(key).await
+    }
+    async fn list(&self, prefix: &str) -> crate::storage::Result<Vec<String>> {
+        self.inner.list(prefix).await
+    }
+    async fn stat(&self, key: &str) -> Option<crate::storage::FileMeta> {
+        let mut meta = self.inner.stat(key).await?;
+        let age = self
+            .ages
+            .iter()
+            .find(|(fragment, _)| key.contains(fragment))
+            .map_or(0, |(_, age)| *age);
+        meta.modified = meta.modified.saturating_sub(age);
+        Some(meta)
+    }
+    async fn health_check(&self) -> bool {
+        true
+    }
+    async fn total_size(&self) -> u64 {
+        self.inner.total_size().await
+    }
+    fn backend_name(&self) -> &'static str {
+        "aged-objects-test"
+    }
+    async fn copy(&self, src: &str, dst: &str, sha256: Option<&str>) -> crate::storage::Result<()> {
+        self.inner.copy(src, dst, sha256).await
+    }
+    async fn put_from_path(
+        &self,
+        key: &str,
+        src: &std::path::Path,
+        sha256: Option<&str>,
+    ) -> crate::storage::Result<()> {
+        self.inner.put_from_path(key, src, sha256).await
+    }
+    async fn get_reader(
+        &self,
+        key: &str,
+    ) -> crate::storage::Result<(
+        u64,
+        Option<String>,
+        std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send + Unpin>>,
+    )> {
+        self.inner.get_reader(key).await
+    }
+}
+
+/// A context on an object store whose copies are `age_a` and `age_b` seconds old (#1222).
+async fn window_ctx_objects(
+    hub: &wiremock::MockServer,
+    age_a: u64,
+    age_b: u64,
+) -> crate::test_helpers::TestContext {
+    let storage = crate::storage::Storage::from_backend(std::sync::Arc::new(AgedObjects {
+        inner: crate::storage::ObjectStorage::in_memory(),
+        ages: vec![("/up-a/", age_a), ("/up-b/", age_b)],
+    }));
+    let ctx = crate::test_helpers::create_test_context_with_storage_and_config(
+        storage,
+        window_config(hub.uri()),
+    );
+    seed_window_copies(&ctx.state.storage).await;
+    ctx
+}
+
+/// A copy inside its upstream's own window is served from cache, and so is a copy of the other
+/// upstream inside the global window (#1222). Local storage.
+#[tokio::test]
+async fn docker_upstream_window_serves_a_copy_inside_it_local() {
+    let hub = hub_serving_app().await;
+    let ctx = window_ctx_local(&hub, 30, 120).await;
+    assert_eq!(pull_through(&ctx, &hub, "a").await, (StatusCode::OK, 0));
+    assert_eq!(pull_through(&ctx, &hub, "b").await, (StatusCode::OK, 0));
+}
+
+/// A copy past its upstream's own window is revalidated, though the global window would still
+/// serve it; a copy past the global window is revalidated as before (#1222). Local storage.
+#[tokio::test]
+async fn docker_upstream_window_revalidates_a_copy_past_it_local() {
+    let hub = hub_serving_app().await;
+    let ctx = window_ctx_local(&hub, 120, 7200).await;
+    assert_eq!(pull_through(&ctx, &hub, "a").await, (StatusCode::OK, 1));
+    assert_eq!(pull_through(&ctx, &hub, "b").await, (StatusCode::OK, 2));
+}
+
+/// The same as `docker_upstream_window_serves_a_copy_inside_it_local`, on an object store (#1222).
+#[tokio::test]
+async fn docker_upstream_window_serves_a_copy_inside_it_objects() {
+    let hub = hub_serving_app().await;
+    let ctx = window_ctx_objects(&hub, 30, 120).await;
+    assert_eq!(pull_through(&ctx, &hub, "a").await, (StatusCode::OK, 0));
+    assert_eq!(pull_through(&ctx, &hub, "b").await, (StatusCode::OK, 0));
+}
+
+/// The same as `docker_upstream_window_revalidates_a_copy_past_it_local`, on an object store
+/// (#1222).
+#[tokio::test]
+async fn docker_upstream_window_revalidates_a_copy_past_it_objects() {
+    let hub = hub_serving_app().await;
+    let ctx = window_ctx_objects(&hub, 120, 7200).await;
+    assert_eq!(pull_through(&ctx, &hub, "a").await, (StatusCode::OK, 1));
+    assert_eq!(pull_through(&ctx, &hub, "b").await, (StatusCode::OK, 2));
+}
+
+/// `metadata_ttl` is optional on an upstream: set, it is read; unset, the upstream follows the
+/// global window (#1222).
+#[test]
+fn docker_upstream_metadata_ttl_is_optional() {
+    let parsed: crate::config::DockerConfig = toml::from_str(
+        "[[upstreams]]\nurl = \"https://registry-1.docker.io\"\nmetadata_ttl = 60\n\n[[upstreams]]\nurl = \"https://private.example\"\n",
+    )
+    .unwrap();
+    assert_eq!(parsed.upstreams[0].metadata_ttl, Some(60));
+    assert_eq!(parsed.upstreams[1].metadata_ttl, None);
+}
+
+/// A proxied copy's upstream: a fallback-chain entry under `namespace`, with no window of its
+/// own.
+fn miss_upstream(url: String, namespace: &str) -> crate::config::DockerUpstream {
+    crate::config::DockerUpstream {
+        url,
+        auth: None,
+        namespace: Some(namespace.to_string()),
+        prefix: None,
+        namespaces: Vec::new(),
+        metadata_ttl: None,
+        auth_env: None,
+        trust_upstream_dates: false,
+        date_token_file: None,
+        token_hosts: Vec::new(),
+    }
+}
+
+/// An upstream that has no manifest of any name, answering after `delay`.
+async fn missing_hub(delay: std::time::Duration) -> wiremock::MockServer {
+    use wiremock::matchers::any;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let hub = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(ResponseTemplate::new(404).set_delay(delay))
+        .mount(&hub)
+        .await;
+    hub
+}
+
+/// Two upstreams that have nothing, in the fallback chain of a name, with `miss_ttl` seconds
+/// of remembering.
+async fn two_missing_hubs(
+    delay: std::time::Duration,
+    miss_ttl: u64,
+) -> (
+    wiremock::MockServer,
+    wiremock::MockServer,
+    crate::test_helpers::TestContext,
+) {
+    let a = missing_hub(delay).await;
+    let b = missing_hub(delay).await;
+    let (url_a, url_b) = (a.uri(), b.uri());
+    let ctx = create_test_context_with_config(move |cfg| {
+        cfg.docker.miss_ttl = miss_ttl;
+        cfg.docker.upstreams = vec![miss_upstream(url_a, "ns-a"), miss_upstream(url_b, "ns-b")];
+    });
+    (a, b, ctx)
+}
+
+/// Repeats of a tag that no upstream has, within `miss_ttl`, are answered without asking the
+/// upstreams again (#1192).
+#[tokio::test]
+async fn docker_manifest_miss_repeats_within_its_ttl_ask_nothing() {
+    let (a, b, ctx) = two_missing_hubs(std::time::Duration::ZERO, 60).await;
+    for _ in 0..5 {
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            "/v2/team/app/manifests/v9",
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+    assert_eq!(a.received_requests().await.unwrap().len(), 1);
+    assert_eq!(b.received_requests().await.unwrap().len(), 1);
+}
+
+/// A repeat after `miss_ttl` asks the upstreams again (#1192).
+#[tokio::test]
+async fn docker_manifest_miss_is_asked_again_after_its_ttl() {
+    let (a, _b, ctx) = two_missing_hubs(std::time::Duration::ZERO, 1).await;
+    let resp = send(
+        &ctx.app,
+        Method::GET,
+        "/v2/team/app/manifests/v9",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    assert_eq!(a.received_requests().await.unwrap().len(), 1);
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let resp = send(
+        &ctx.app,
+        Method::GET,
+        "/v2/team/app/manifests/v9",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    assert_eq!(a.received_requests().await.unwrap().len(), 2);
+}
+
+/// A miss in which an upstream failed is not remembered: that upstream may have the tag, so
+/// the next request asks again (#1192).
+#[tokio::test]
+async fn docker_manifest_miss_with_a_failed_upstream_is_not_remembered() {
+    use wiremock::matchers::any;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let failing = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&failing)
+        .await;
+    let answering = missing_hub(std::time::Duration::ZERO).await;
+    let (url_a, url_b) = (failing.uri(), answering.uri());
+    let ctx = create_test_context_with_config(move |cfg| {
+        cfg.docker.miss_ttl = 60;
+        cfg.docker.upstreams = vec![miss_upstream(url_a, "ns-a"), miss_upstream(url_b, "ns-b")];
+    });
+    let _ = send(
+        &ctx.app,
+        Method::GET,
+        "/v2/team/app/manifests/v9",
+        Body::empty(),
+    )
+    .await;
+    let first = failing.received_requests().await.unwrap().len();
+    let _ = send(
+        &ctx.app,
+        Method::GET,
+        "/v2/team/app/manifests/v9",
+        Body::empty(),
+    )
+    .await;
+    let second = failing.received_requests().await.unwrap().len();
+    assert!(
+        second > first,
+        "a miss with a failed upstream was remembered: the upstream was not asked again"
+    );
+}
+
+/// A tag pushed after it was remembered as missing is served at once, from this registry, and
+/// the upstreams are not asked for it (#1192).
+#[tokio::test]
+async fn docker_manifest_pushed_after_a_miss_is_served_at_once() {
+    let (a, _b, ctx) = two_missing_hubs(std::time::Duration::ZERO, 60).await;
+    let resp = send(
+        &ctx.app,
+        Method::GET,
+        "/v2/team/app/manifests/v9",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    let zero = format!("sha256:{}", "0".repeat(64));
+    ctx.state
+        .storage
+        .put(&format!("docker/team/app/blobs/{zero}"), b"x")
+        .await
+        .unwrap();
+    let manifest = serde_json::to_vec(&serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.docker.distribution.manifest.v2+json",
+        "config": {
+            "mediaType": "application/vnd.docker.container.image.v1+json",
+            "size": 1,
+            "digest": zero,
+        },
+        "layers": [],
+    }))
+    .unwrap();
+    let put = send(
+        &ctx.app,
+        Method::PUT,
+        "/v2/team/app/manifests/v9",
+        Body::from(manifest),
+    )
+    .await;
+    assert_eq!(put.status(), StatusCode::CREATED);
+    let resp = send(
+        &ctx.app,
+        Method::GET,
+        "/v2/team/app/manifests/v9",
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        a.received_requests().await.unwrap().len(),
+        1,
+        "a pushed tag was asked of the upstream again"
+    );
+    assert!(
+        !ctx.state.manifest_misses.is_fresh(
+            &super::miss_key(Some("ns-a"), "team/app", "v9"),
+            std::time::Instant::now()
+        ),
+        "the push did not forget the miss it answers"
+    );
+}
+
+/// `miss_ttl = 0` turns the remembering off: every repeat asks the upstreams (#1192).
+#[tokio::test]
+async fn docker_manifest_miss_ttl_zero_remembers_nothing() {
+    let (a, _b, ctx) = two_missing_hubs(std::time::Duration::ZERO, 0).await;
+    for _ in 0..3 {
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            "/v2/team/app/manifests/v9",
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+    assert_eq!(a.received_requests().await.unwrap().len(), 3);
+}
+
+/// `miss_ttl` is read from `[docker]`, and defaults to 30 seconds (#1192).
+#[test]
+fn docker_miss_ttl_is_read_and_defaults_to_thirty_seconds() {
+    let parsed: crate::config::DockerConfig = toml::from_str("miss_ttl = 60\n").unwrap();
+    assert_eq!(parsed.miss_ttl, 60);
+    assert_eq!(crate::config::DockerConfig::default().miss_ttl, 30);
+}
+
+const OCI_MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
+const OCI_INDEX: &str = "application/vnd.oci.image.index.v1+json";

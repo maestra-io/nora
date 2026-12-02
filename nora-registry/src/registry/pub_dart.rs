@@ -394,7 +394,7 @@ async fn package_listing(
             // Record the revalidation in the `.meta` sidecar; no body re-upload (C56).
             let storage = state.storage.clone();
             let key_clone = key.clone();
-            tokio::spawn(async move {
+            state.cache_writes.spawn("pub", async move {
                 crate::registry::mark_revalidated(&storage, "pub", &key_clone).await;
             });
             pub_json_response(body.to_vec())

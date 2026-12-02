@@ -1056,6 +1056,32 @@ fn test_s3_default_url() {
     assert_eq!(config.storage.s3_url, "http://127.0.0.1:9000");
 }
 
+/// The Terraform revalidation ceiling: 5 s by default, below the 10 s Terraform waits for a
+/// mirror request (#1230); `NORA_TF_REVALIDATE_TIMEOUT` sets it; a zero is refused, since every
+/// request with a stored copy would time out at once and the copy never be refreshed.
+#[test]
+fn terraform_revalidate_timeout_default_env_and_zero() {
+    let _lock = env_lock();
+    let config = Config::default();
+    assert_eq!(config.terraform.revalidate_timeout, 5);
+    let mut config = Config::default();
+    std::env::set_var("NORA_TF_REVALIDATE_TIMEOUT", "3");
+    let applied = config.apply_env_overrides();
+    std::env::remove_var("NORA_TF_REVALIDATE_TIMEOUT");
+    applied.unwrap();
+    assert_eq!(config.terraform.revalidate_timeout, 3);
+    let (_, errors) = config.validate();
+    assert!(errors.is_empty(), "{errors:?}");
+    config.terraform.revalidate_timeout = 0;
+    let (_, errors) = config.validate();
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("terraform.revalidate_timeout")),
+        "{errors:?}"
+    );
+}
+
 #[test]
 fn test_env_override_npm() {
     let _lock = env_lock();
@@ -2641,6 +2667,7 @@ fn docker_problems(
         .iter()
         .enumerate()
         .map(|(i, (prefix, masks))| DockerUpstream {
+            metadata_ttl: None,
             trust_upstream_dates: false,
             date_token_file: None,
             token_hosts: Vec::new(),
@@ -2733,6 +2760,7 @@ fn docker_namespace_of_pushes_under_a_host_is_refused_to_an_upstream() {
         trust_upstream_dates: false,
         date_token_file: None,
         token_hosts: Vec::new(),
+        metadata_ttl: None,
     }];
     let (_, errors) = config.validate();
     assert!(
@@ -2742,6 +2770,31 @@ fn docker_namespace_of_pushes_under_a_host_is_refused_to_an_upstream() {
         "{errors:?}"
     );
     config.docker.upstreams[0].namespace = Some("r0".to_string());
+    let (_, errors) = config.validate();
+    assert!(!errors.iter().any(|e| e.contains("docker")), "{errors:?}");
+}
+
+/// #1271: a namespace with no dot is a namespace like any other — derived from a host
+/// (`http://harbor:5000`) or given explicitly, the config does not refuse it.
+#[test]
+fn a_dotless_docker_namespace_is_accepted() {
+    let _lock = crate::test_env::env_lock();
+    let mut config = Config::default();
+    config.docker.upstreams = vec![DockerUpstream {
+        url: "http://harbor:5000".to_string(),
+        auth: None,
+        auth_env: None,
+        namespace: None,
+        prefix: None,
+        namespaces: Vec::new(),
+        trust_upstream_dates: false,
+        date_token_file: None,
+        token_hosts: Vec::new(),
+        metadata_ttl: None,
+    }];
+    let (_, errors) = config.validate();
+    assert!(!errors.iter().any(|e| e.contains("docker")), "{errors:?}");
+    config.docker.upstreams[0].namespace = Some("harbor".to_string());
     let (_, errors) = config.validate();
     assert!(!errors.iter().any(|e| e.contains("docker")), "{errors:?}");
 }
@@ -5497,6 +5550,7 @@ fn test_storage_config_debug_redacts_credentials() {
         s3_anonymous: false,
         gcs_service_account_path: None,
         gcs_base_url: None,
+        answer_timeout_secs: 10,
     };
     let debug_output = format!("{:?}", config);
     assert!(
@@ -5939,4 +5993,31 @@ fn quarantine_exempt_needs_a_reason_and_an_exact_repository() {
         toml::from_str::<Config>(&toml).is_err(),
         "a misspelt key is refused"
     );
+}
+
+#[allow(clippy::unwrap_used)]
+mod reload_userinfo_tests {
+    use super::Config;
+
+    /// A reload (SIGHUP) of a file that is not TOML, or that the settings cannot be read from,
+    /// says where without the line, and no value it quotes shows its userinfo.
+    #[test]
+    fn a_reload_of_a_broken_file_shows_no_userinfo() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        for password in ["s3cr3t", "pa ss", "pa %73s"] {
+            for text in [
+                format!("[npm]\nproxy = \"https://ci-bot:{password}@mirror.example/npm\" oops\n"),
+                format!("[server]\nport = \"https://ci-bot:{password}@mirror.example/npm\"\n"),
+            ] {
+                std::fs::write(&path, &text).unwrap();
+                let error = Config::try_load_from(Some(path.to_str().unwrap().to_string()))
+                    .expect_err("broken file");
+                assert!(error.contains("line 2, column"), "{text}: {error}");
+                for secret in ["ci-bot", password, "pa%20ss", "pa%20%73s"] {
+                    assert!(!error.contains(secret), "{text}: shows {secret}: {error}");
+                }
+            }
+        }
+    }
 }

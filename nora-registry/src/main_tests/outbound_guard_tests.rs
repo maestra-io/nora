@@ -66,6 +66,7 @@ fn docker_upstream(url: String) -> DockerUpstream {
         namespace: None,
         prefix: None,
         namespaces: Vec::new(),
+        metadata_ttl: None,
     }
 }
 

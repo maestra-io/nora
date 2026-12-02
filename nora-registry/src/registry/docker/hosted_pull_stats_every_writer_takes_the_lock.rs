@@ -119,6 +119,7 @@ async fn fx(local: bool, held_key: impl Fn(&str) -> String) -> Fx {
             namespace: Some("docker.io".into()),
             prefix: None,
             namespaces: Vec::new(),
+            metadata_ttl: None,
         }];
     });
     let manifest = Bytes::from(

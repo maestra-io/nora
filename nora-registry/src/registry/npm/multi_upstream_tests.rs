@@ -1050,3 +1050,27 @@ async fn every_tarball_path_with_an_empty_segment_never_reaches_upstream() {
     .await;
     assert_eq!(resp.status(), StatusCode::OK, "control");
 }
+
+/// The tests here wait for the cache writes that follow a response by waiting for them to
+/// finish, not for a deadline: over a store whose writes take a while, the wait still ends
+/// with the packument stored, which only holds while npm's writes are counted (#1267).
+#[tokio::test]
+async fn waiting_for_the_cache_writes_waits_for_npms_own() {
+    let public = public_upstream().await;
+    let npm: NpmConfig = toml::from_str(&format!(r#"proxies = ["{}"]"#, public.uri())).unwrap();
+    let ctx = crate::test_helpers::create_test_context_with_storage_and_config(
+        crate::test_helpers::slow_write_storage(std::time::Duration::from_millis(300)),
+        move |cfg| cfg.npm.proxies = npm.proxies,
+    );
+    let resp = send(&ctx.app, Method::GET, "/npm/lodash", "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    ctx.state.cache_writes.settled().await;
+    assert!(
+        ctx.state
+            .storage
+            .stat("npm/lodash/upstream/packument.json")
+            .await
+            .is_some(),
+        "the wait ended before npm's cache write"
+    );
+}

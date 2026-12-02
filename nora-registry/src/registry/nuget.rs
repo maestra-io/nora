@@ -1285,13 +1285,15 @@ async fn flatcontainer_download(
                 spawn_cache_body(&state, "nuget", storage_key.clone(), body.clone());
             }
 
-            // Best-effort: fetch flatcontainer index.json if missing (for local search)
-            if nupkg {
+            // Best-effort: fetch flatcontainer index.json if missing (for local search). Not
+            // while the store leaves this request unanswered: the task runs outside it and
+            // would wait for the store as long as the client retries (#1182).
+            if nupkg && !crate::storage::answer::unanswered_in_this_request() {
                 let index_key = format!("nuget/flatcontainer/{}/index.json", id_lower);
                 let state2 = state.clone();
                 let proxy_url2 = proxy_url.clone();
                 let id2 = id_lower.clone();
-                tokio::spawn(async move {
+                state.cache_writes.spawn("nuget", async move {
                     if state2.storage.stat(&index_key).await.is_none() {
                         let url = format!(
                             "{}/v3-flatcontainer/{}/index.json",

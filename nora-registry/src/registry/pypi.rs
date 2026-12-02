@@ -320,8 +320,6 @@ async fn package_versions(
     }
 
     if !backfill.is_empty() {
-        use futures::FutureExt as _;
-        use std::panic::AssertUnwindSafe;
         let storage = state.storage.clone();
         let publish_locks = state.publish_locks.clone();
         let project = normalized.clone();
@@ -330,11 +328,7 @@ async fn package_versions(
                 backfill_hash_marker(&storage, &publish_locks, &project, &filename).await;
             }
         };
-        tokio::spawn(AssertUnwindSafe(task).catch_unwind().map(|done| {
-            if let Err(panic) = done {
-                tracing::error!(panic = ?panic, "pypi: hash marker backfill panicked");
-            }
-        }));
+        state.cache_writes.spawn("pypi", task);
     }
 
     // When proxy is configured, merge the upstream index with the local files.
@@ -974,7 +968,7 @@ async fn download_file(
                     let file_name = filename.clone();
                     let repo_index = Arc::clone(&state.repo_index);
                     let hash = sha256.clone();
-                    tokio::spawn(async move {
+                    state.cache_writes.spawn("pypi", async move {
                         let core_meta = if ends_with_ci(&file_name, ".whl") {
                             match &data_clone {
                                 ProxyBody::Mem(b) => {

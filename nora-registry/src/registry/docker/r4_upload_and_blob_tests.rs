@@ -27,6 +27,7 @@ fn proxying_ctx() -> TestContext {
             namespace: Some("docker.io".into()),
             prefix: None,
             namespaces: Vec::new(),
+            metadata_ttl: None,
         }];
     })
 }

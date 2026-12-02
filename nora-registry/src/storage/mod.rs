@@ -1,12 +1,16 @@
 // Copyright (c) 2026 The NORA Authors
 // SPDX-License-Identifier: MIT
 
+pub mod answer;
 mod local;
 mod object;
 
 pub use local::LocalStorage;
 pub(crate) use local::NameTaken;
-pub use object::ObjectStorage;
+pub use object::{root_certificates, ObjectStorage};
+
+/// A certificate the S3 or GCS client trusts besides the system trust store (`[tls] ca_cert`).
+pub type RootCertificate = object_store::Certificate;
 
 use crate::metrics::{
     STORAGE_GET_BYTES, STORAGE_OPERATIONS, STORAGE_OPERATION_DURATION_SECONDS,
@@ -52,6 +56,17 @@ pub struct FileMeta {
     pub modified: u64, // Unix timestamp
 }
 
+/// The objects under one prefix, each named by the key a read finds it under (#1172).
+#[derive(Debug, Default)]
+pub struct ListedAsRead {
+    /// Stored under the current encoding of their keys.
+    pub current: Vec<(String, FileMeta)>,
+    /// Stored under an older encoding that reads still fall back to — on S3, `@` spelled
+    /// `_at_` by NORA 0.9.2 and earlier (#534). `None` when the store holds no such form for
+    /// the prefix and was not asked.
+    pub older: Option<Vec<(String, FileMeta)>>,
+}
+
 #[derive(Debug, Error)]
 pub enum StorageError {
     #[error("Network error: {0}")]
@@ -71,6 +86,11 @@ pub enum StorageError {
     /// (handlers map this to 5xx). See #582.
     #[error("Integrity violation: artifact failed hash-pin verification")]
     IntegrityViolation,
+
+    /// The object store did not answer within `[storage] answer_timeout_secs`, or a write was
+    /// refused because it has not answered since it last failed to (#1182).
+    #[error("Storage unavailable: {0}")]
+    Unavailable(#[from] answer::Unanswered),
 }
 
 pub type Result<T> = std::result::Result<T, StorageError>;
@@ -223,6 +243,15 @@ pub trait StorageBackend: Send + Sync {
         }
         Ok(out)
     }
+    /// Every object under `prefix` with its size/mtime, each named by the key a read finds it
+    /// under — for a caller that looks keys up in the listing rather than stat each one (#1172).
+    /// Backends whose listing names are those keys use [`list_with_meta`](Self::list_with_meta).
+    async fn list_with_meta_as_read(&self, prefix: &str) -> Result<ListedAsRead> {
+        Ok(ListedAsRead {
+            current: self.list_with_meta(prefix).await?,
+            older: None,
+        })
+    }
     async fn health_check(&self) -> bool;
     /// Total size of all stored artifacts in bytes
     async fn total_size(&self) -> u64;
@@ -235,6 +264,9 @@ pub trait StorageBackend: Send + Sync {
     /// Drop the per-key write locks nobody holds, so the lock map does not keep every key
     /// ever written. No-op for backends without such locks.
     fn prune_locks(&self) {}
+    /// How long a read waits for the store's answer (`None`: as long as the client retries).
+    /// No-op for backends that do not wait on a remote store (#1182).
+    fn set_answer_timeout(&self, _limit: Option<std::time::Duration>) {}
     /// Refresh any cached size data. No-op for backends without caching. It may take as
     /// long as listing the whole store, and does not say whether the store answers.
     async fn refresh_total_size(&self) {}
@@ -395,6 +427,7 @@ impl Storage {
         secret_key: Option<&str>,
         credentials_dir: Option<&str>,
         virtual_hosted: bool,
+        roots: &[RootCertificate],
     ) -> Self {
         Self {
             inner: Arc::new(ObjectStorage::new_s3(
@@ -405,6 +438,7 @@ impl Storage {
                 secret_key,
                 credentials_dir,
                 virtual_hosted,
+                roots,
             )),
             empty: Arc::default(),
         }
@@ -414,12 +448,14 @@ impl Storage {
         bucket: &str,
         service_account_path: Option<&str>,
         base_url: Option<&str>,
+        roots: &[RootCertificate],
     ) -> Self {
         Self {
             inner: Arc::new(ObjectStorage::new_gcs(
                 bucket,
                 service_account_path,
                 base_url,
+                roots,
             )),
             empty: Arc::default(),
         }
@@ -893,6 +929,38 @@ impl Storage {
             .collect())
     }
 
+    /// Every object under `prefix`, named by the key a read finds it under, see
+    /// [`StorageBackend::list_with_meta_as_read`], with the `.nora-` filter of
+    /// [`list`](Self::list). Each listing the store does counts as one `list_with_meta`.
+    pub async fn list_with_meta_as_read(&self, prefix: &str) -> Result<ListedAsRead> {
+        if !prefix.is_empty() {
+            validate_storage_key(listing_key(prefix))?;
+        }
+        let listed = match self.inner.list_with_meta_as_read(prefix).await {
+            Ok(listed) => listed,
+            Err(e) => {
+                STORAGE_OPERATIONS
+                    .with_label_values(&["list_with_meta", "error"])
+                    .inc();
+                return Err(e);
+            }
+        };
+        let listings = if listed.older.is_some() { 2 } else { 1 };
+        STORAGE_OPERATIONS
+            .with_label_values(&["list_with_meta", "ok"])
+            .inc_by(listings);
+        let visible = |entries: Vec<(String, FileMeta)>| -> Vec<(String, FileMeta)> {
+            entries
+                .into_iter()
+                .filter(|(k, _)| !k.starts_with(".nora-"))
+                .collect()
+        };
+        Ok(ListedAsRead {
+            current: visible(listed.current),
+            older: listed.older.map(visible),
+        })
+    }
+
     pub async fn stat(&self, key: &str) -> Option<FileMeta> {
         if validate_storage_key(key).is_err() {
             return None;
@@ -1001,6 +1069,11 @@ impl Storage {
         }
         self.inner.put(key, &data, &expected).await?;
         Ok(RepinOutcome::Updated { old, new: expected })
+    }
+
+    /// See [`StorageBackend::set_answer_timeout`].
+    pub fn set_answer_timeout(&self, limit: Option<std::time::Duration>) {
+        self.inner.set_answer_timeout(limit);
     }
 
     /// See [`StorageBackend::refresh_reachability`].
@@ -1310,7 +1383,7 @@ mod tests {
     /// The GCS wrapper constructs without credentials or network.
     #[test]
     fn test_new_gcs_wrapper() {
-        let storage = Storage::new_gcs("test-bucket", None, Some("http://localhost:4443"));
+        let storage = Storage::new_gcs("test-bucket", None, Some("http://localhost:4443"), &[]);
         assert_eq!(storage.backend_name(), "gcs");
     }
 
@@ -1774,6 +1847,43 @@ mod tests {
             count("pin", "error"),
             b_pin_err,
             "an unpinned key must never be recorded as pin/error"
+        );
+    }
+
+    /// #1172: each listing an as-read listing makes is a round-trip, counted as a
+    /// `list_with_meta` — one where the store keeps no older key form for the prefix, two where
+    /// it does — and a refused one is an error.
+    #[tokio::test]
+    async fn as_read_listings_are_counted() {
+        let count =
+            |op: &str, status: &str| STORAGE_OPERATIONS.with_label_values(&[op, status]).get();
+        let (storage, outage) = crate::test_helpers::outage_storage();
+        let ok = count("list_with_meta", "ok");
+        let listed = storage
+            .list_with_meta_as_read("npm/@scope/pkg/tarballs/")
+            .await
+            .unwrap();
+        assert!(listed.older.is_some(), "an S3 store keeps the older form");
+        assert!(
+            count("list_with_meta", "ok") >= ok + 2,
+            "both listings counted"
+        );
+
+        let listed = storage
+            .list_with_meta_as_read("npm/pkg/tarballs/")
+            .await
+            .unwrap();
+        assert!(listed.older.is_none(), "no `@`: no older form, not asked");
+
+        outage.fail_older_listings_of("npm/@scope/pkg/tarballs/");
+        let error = count("list_with_meta", "error");
+        assert!(storage
+            .list_with_meta_as_read("npm/@scope/pkg/tarballs/")
+            .await
+            .is_err());
+        assert!(
+            count("list_with_meta", "error") > error,
+            "refused: an error"
         );
     }
 
@@ -2385,6 +2495,7 @@ mod tests {
         "list_internal",
         "list_often_empty",
         "list_with_meta",
+        "list_with_meta_as_read",
         "pin",
         "put",
         "put_bytes",
@@ -2476,6 +2587,10 @@ mod tests {
                     (
                         "list_claiming_empty",
                         s.list_claiming_empty(prefix).await.is_err(),
+                    ),
+                    (
+                        "list_with_meta_as_read",
+                        s.list_with_meta_as_read(prefix).await.is_err(),
                     ),
                 ];
                 for (method, ok) in checks {

@@ -92,6 +92,7 @@ async fn push_date_after_re_push(with_pull: bool) -> i64 {
             namespace: Some("docker.io".into()),
             prefix: None,
             namespaces: Vec::new(),
+            metadata_ttl: None,
         }];
     });
     let meta_key = "docker/race-img/manifests/v1.meta.json";
@@ -215,6 +216,7 @@ async fn a_delete_during_a_pull_leaves_no_metadata() {
             namespace: Some("docker.io".into()),
             prefix: None,
             namespaces: Vec::new(),
+            metadata_ttl: None,
         }];
     });
     let meta_key = "docker/race-img/manifests/v1.meta.json";

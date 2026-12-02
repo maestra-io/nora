@@ -709,3 +709,39 @@ fn test_reject_malformed_metadata() {
     assert_eq!(classify_metadata_level(b"<metadata>"), None);
     assert_eq!(classify_metadata_level(b"<project/>"), None);
 }
+
+/// Retention reconciles the document under the artifact's publish lock, after the
+/// deletions. A retired version deployed again in between holds keys and stays listed;
+/// a version the document does not list changes nothing, not even `lastUpdated`.
+#[tokio::test]
+async fn test_reconcile_after_retention_keeps_a_version_stored_again() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let storage = crate::storage::Storage::new_local(dir.path().to_str().unwrap());
+    let doc = generate_metadata_xml_with_versioning(
+        "com.example",
+        "lib",
+        &["1.0.0".to_string(), "2.0.0".to_string()],
+        "2.0.0",
+        "2.0.0",
+        Some("20260101000000"),
+    );
+    let key = "maven/com/example/lib/maven-metadata.xml";
+    storage.put(key, doc.as_bytes()).await.unwrap();
+    for v in ["1.0.0", "2.0.0"] {
+        storage
+            .put(&format!("maven/com/example/lib/{v}/lib-{v}.jar"), b"jar")
+            .await
+            .unwrap();
+    }
+    for retired in ["2.0.0", "3.0.0"] {
+        reconcile_metadata_after_retention(
+            &storage,
+            "com/example",
+            "lib",
+            &BTreeSet::from([retired.to_string()]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(storage.get(key).await.unwrap().as_ref(), doc.as_bytes());
+    }
+}

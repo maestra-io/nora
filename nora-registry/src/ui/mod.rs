@@ -50,6 +50,13 @@ struct DetailQuery {
     all: Option<bool>,
 }
 
+/// The repository page's query: the language, and the tag filter (#855).
+#[derive(Debug, serde::Deserialize)]
+struct DockerDetailQuery {
+    lang: Option<String>,
+    q: Option<String>,
+}
+
 #[derive(Debug, serde::Deserialize)]
 struct ListQuery {
     lang: Option<String>,
@@ -148,6 +155,8 @@ pub fn routes() -> Router<AppState> {
         .route("/ui/cpan/{*path}", get(cpan_browse))
         .route("/ui/composer", get(generic_registry_list))
         .route("/ui/composer/{*name}", get(composer_detail))
+        .route("/ui/hf", get(generic_registry_list))
+        .route("/ui/hf/{*name}", get(hf_detail))
         .route("/ui/gems/{name}", get(generic_registry_detail))
         .route("/ui/terraform/{*name}", get(generic_registry_detail))
         // Token management UI (protected by auth middleware)
@@ -281,7 +290,9 @@ async fn dashboard(
     let auth_enabled = state.auth.is_some();
     let authenticated = user.map(|Extension(u)| u.0 != "anonymous").unwrap_or(false);
     let response = build_dashboard_response(&state, authenticated).await;
-    Html(render_dashboard(&response, lang, auth_enabled))
+    // Offer sign-in only to a caller who can sign in and has not.
+    let can_sign_in = auth_enabled && !authenticated;
+    Html(render_dashboard(&response, lang, auth_enabled, can_sign_in))
 }
 
 // Maestra: developer setup guide
@@ -385,19 +396,23 @@ async fn docker_list(
 async fn docker_detail(
     State(state): State<AppState>,
     Path(name): Path<String>,
-    Query(query): Query<LangQuery>,
+    Query(query): Query<DockerDetailQuery>,
     headers: axum::http::HeaderMap,
 ) -> impl IntoResponse {
     let lang = extract_lang(
-        &Query(query),
+        &Query(LangQuery {
+            lang: query.lang.clone(),
+        }),
         headers.get("cookie").and_then(|v| v.to_str().ok()),
     );
     let base_url = resolve_base_url(&state);
     let auth_enabled = state.auth.is_some();
     let detail = get_docker_detail(&state, &name).await;
+    let filter = query.q.unwrap_or_default();
     Html(render_docker_detail(
         &name,
         &detail,
+        &filter,
         lang,
         &base_url,
         auth_enabled,
@@ -804,6 +819,7 @@ async fn generic_registry_list(
         Some(crate::registry_type::RegistryType::Deb) => "Debian (APT)",
         Some(crate::registry_type::RegistryType::Cpan) => "CPAN",
         Some(crate::registry_type::RegistryType::Composer) => "Composer (PHP)",
+        Some(crate::registry_type::RegistryType::HuggingFace) => "Hugging Face Hub",
         _ => registry_key,
     };
 
@@ -981,6 +997,39 @@ async fn composer_detail(
         &name,
         &detail,
         lang,
+        auth_enabled,
+    ))
+    .into_response()
+}
+
+// Hugging Face detail: a repository id is `name` or `org/name`, linked with its slash encoded
+// or not; the page lists the files NORA has cached for it.
+async fn hf_detail(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    Query(query): Query<LangQuery>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    // An id NORA holds no file of has nothing to show or download: no page, as for an id
+    // that is not one.
+    let Some(detail) = api::get_hf_detail(&state.storage, &name)
+        .await
+        .filter(|detail| !detail.versions.is_empty())
+    else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let lang = extract_lang(
+        &Query(query),
+        headers.get("cookie").and_then(|v| v.to_str().ok()),
+    );
+    let base_url = resolve_base_url(&state);
+    let auth_enabled = state.auth.is_some();
+    Html(templates::render_package_detail(
+        "hf",
+        &name,
+        &detail,
+        lang,
+        &base_url,
         auth_enabled,
     ))
     .into_response()
@@ -1797,6 +1846,680 @@ mod composer_pages {
 }
 
 #[cfg(test)]
+/// #1172: a UI page that lists stored files takes their size and time from the listing
+/// that names them. On an object store every `stat` is one HEAD request, sent one after
+/// another, so a page that stats each listed file costs a request per stored version.
+mod listing_cost_tests {
+    use super::api::{
+        get_cargo_detail, get_generic_detail, get_go_detail, get_npm_detail, get_pypi_detail,
+        get_raw_detail, get_raw_dir_listing, index_dir_listing, DirCount, PackageDetail,
+    };
+    use crate::repo_index::RepoInfo;
+    use crate::storage::Storage;
+    use crate::test_helpers::{
+        body_bytes, create_test_context_with_storage, op_counting_storage, send,
+    };
+    use axum::http::{Method, StatusCode};
+    use serde_json::{json, Value};
+    use std::collections::BTreeMap;
+
+    /// Stored files of every page under test, `n` versions of each package: key and length.
+    /// Lengths differ per file, so a page that shows one file's size for another shows it.
+    fn layout(n: usize) -> Vec<(String, Vec<u8>)> {
+        let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+        let sized = |key: String, len: usize| (key, vec![b'x'; len]);
+
+        // Go: one module with `n` cached versions and one more its list names but not cached,
+        // and two more modules for the namespace pages.
+        let mut list = String::new();
+        for k in 0..n {
+            list.push_str(&format!("v1.{k}.0\n"));
+            files.push(sized(
+                format!("go/github.com/acme/mod/@v/v1.{k}.0.zip"),
+                500 + k,
+            ));
+            files.push(sized(
+                format!("go/github.com/acme/mod/@v/v1.{k}.0.mod"),
+                10 + k,
+            ));
+        }
+        list.push_str("v2.0.0\n");
+        files.push((
+            "go/github.com/acme/mod/@v/list".to_string(),
+            list.into_bytes(),
+        ));
+        files.push(sized(
+            "go/github.com/acme/lib/@v/v0.1.0.zip".to_string(),
+            700,
+        ));
+        files.push(sized(
+            "go/golang.org/x/text/@v/v0.20.0.zip".to_string(),
+            900,
+        ));
+
+        // npm: a packument naming `n` versions with stored tarballs and one without, and a
+        // stored tarball the packument does not name.
+        let mut versions = serde_json::Map::new();
+        let mut time = serde_json::Map::new();
+        for k in 0..n {
+            let v = format!("1.0.{k}");
+            versions.insert(v.clone(), json!({"dist": {"unpackedSize": 5}}));
+            time.insert(v.clone(), json!("2026-01-02T03:04:05.000Z"));
+            files.push(sized(format!("npm/pkg/tarballs/pkg-{v}.tgz"), 2000 + k));
+        }
+        versions.insert("2.0.0".to_string(), json!({"dist": {"unpackedSize": 77}}));
+        time.insert("2.0.0".to_string(), json!("2026-03-04T05:06:07.000Z"));
+        files.push(sized("npm/pkg/tarballs/pkg-3.0.0.tgz".to_string(), 3000));
+        files.push((
+            "npm/pkg/metadata.json".to_string(),
+            serde_json::to_vec(&json!({"versions": versions, "time": time})).unwrap(),
+        ));
+
+        for k in 0..n {
+            files.push(sized(
+                format!("cargo/serde/1.0.{k}/serde-1.0.{k}.crate"),
+                3100 + k,
+            ));
+            files.push(sized(
+                format!("pypi/requests/requests-2.0.{k}.tar.gz"),
+                3200 + k,
+            ));
+            files.push(sized(format!("conan/zlib/1.{k}.0/_/_/revisions.json"), 30));
+            files.push(sized(
+                format!("conan/zlib/1.{k}.0/_/_/rrev/export/conanfile.py"),
+                3300 + k,
+            ));
+            files.push(sized(
+                format!("pub/packages/http/versions/1.0.{k}.tar.gz"),
+                3400 + k,
+            ));
+            files.push(sized(
+                format!("pub/packages/http/versions/1.0.{k}.tar.gz.sha256"),
+                64,
+            ));
+            files.push(sized(
+                format!("ansible/download/community-general-1.0.{k}.tar.gz"),
+                3500 + k,
+            ));
+            files.push(sized(format!("terraform/aws/5.0.{k}.zip"), 3600 + k));
+            files.push(sized(format!("raw/tools/file-{k}.bin"), 3700 + k));
+            files.push(sized(format!("raw/tools/sub/part-{k}.bin"), 3800 + k));
+        }
+        files.push(sized(
+            "ansible/download/community-other-0.1.0.tar.gz".to_string(),
+            3550,
+        ));
+        files
+    }
+
+    /// What one page shows: every listed entry with the size and time it shows.
+    fn detail_view(d: &PackageDetail) -> Value {
+        let versions: Vec<Value> = d
+            .versions
+            .iter()
+            .map(|v| json!([v.version, v.size, v.published, v.cached]))
+            .collect();
+        json!({"versions": versions, "prerelease": d.prerelease_count, "stable": d.total_stable})
+    }
+
+    fn dir_view(entries: &[RepoInfo]) -> Value {
+        let rows: Vec<Value> = entries
+            .iter()
+            .map(|e| json!([e.name, e.versions, e.size, e.updated, e.is_file]))
+            .collect();
+        Value::Array(rows)
+    }
+
+    /// How many pages [`page`] shows.
+    const PAGES: usize = 13;
+
+    /// Page `i` under test, by name, as it shows the stored files.
+    // Fork: the Go directory pages and the generic detail read through the app state (index).
+    async fn page(state: &crate::AppState, i: usize) -> (&'static str, Value) {
+        let storage = &state.storage;
+        let detail = |name, d: PackageDetail| (name, detail_view(&d));
+        let dir = |name, entries: Vec<RepoInfo>| (name, dir_view(&entries));
+        match i {
+            0 => dir(
+                "go dir /",
+                index_dir_listing(state, "go", "", DirCount::Versions)
+                    .await
+                    .0,
+            ),
+            1 => dir(
+                "go dir github.com",
+                index_dir_listing(state, "go", "github.com", DirCount::Versions)
+                    .await
+                    .0,
+            ),
+            2 => dir(
+                "go dir github.com/acme",
+                index_dir_listing(state, "go", "github.com/acme", DirCount::Versions)
+                    .await
+                    .0,
+            ),
+            3 => detail(
+                "go module",
+                get_go_detail(storage, "github.com/acme/mod", true, true).await,
+            ),
+            4 => detail("npm", get_npm_detail(storage, "pkg", true, true).await),
+            5 => detail(
+                "cargo",
+                get_cargo_detail(storage, "serde", true, true).await,
+            ),
+            6 => detail(
+                "pypi",
+                get_pypi_detail(storage, "requests", true, true).await,
+            ),
+            7 => detail(
+                "conan",
+                get_generic_detail(state, "conan", "zlib", true, true).await,
+            ),
+            8 => detail(
+                "pub",
+                get_generic_detail(state, "pub", "http", true, true).await,
+            ),
+            9 => detail(
+                "ansible",
+                get_generic_detail(state, "ansible", "community.general", true, true).await,
+            ),
+            10 => detail(
+                "terraform (storage scan)",
+                get_generic_detail(state, "terraform", "aws", true, true).await,
+            ),
+            11 => detail("raw detail", get_raw_detail(storage, "tools").await),
+            12 => dir("raw dir", get_raw_dir_listing(storage, "tools").await.0),
+            _ => panic!("no page {i}"),
+        }
+    }
+
+    /// Every page under test, by name, as it shows the stored files.
+    async fn pages(state: &crate::AppState) -> BTreeMap<&'static str, Value> {
+        let mut out = BTreeMap::new();
+        for i in 0..PAGES {
+            let (name, shown) = page(state, i).await;
+            out.insert(name, shown);
+        }
+        out
+    }
+
+    /// The round-trips each page costs against an object store, by page.
+    async fn costs(n: usize) -> BTreeMap<&'static str, BTreeMap<&'static str, usize>> {
+        let (storage, ops) = op_counting_storage();
+        for (key, data) in layout(n) {
+            storage.put(&key, &data).await.unwrap();
+        }
+        let ctx = create_test_context_with_storage(storage);
+        let mut out = BTreeMap::new();
+        for i in 0..PAGES {
+            // One page at a time, so each count is that page's own.
+            ops.reset();
+            let (name, shown) = page(&ctx.state, i).await;
+            assert_ne!(
+                shown,
+                json!({"versions": [], "prerelease": 0, "stable": 0}),
+                "{name}"
+            );
+            assert_ne!(shown, json!([]), "{name}");
+            out.insert(name, ops.snapshot());
+        }
+        out
+    }
+
+    /// #1172: what a page costs against an object store does not grow with the number of
+    /// stored versions: 3 versions and 40 cost the same round-trips, method by method. A
+    /// page that stats each listed file costs 37 more HEADs at 40.
+    #[tokio::test]
+    async fn a_listing_page_costs_the_same_requests_for_3_versions_and_for_40() {
+        let few = costs(3).await;
+        let many = costs(40).await;
+        let mut grew = Vec::new();
+        for (page, cost) in &many {
+            if few[page] != *cost {
+                grew.push(format!(
+                    "{page}: 3 versions {:?}, 40 versions {cost:?}",
+                    few[page]
+                ));
+            }
+        }
+        assert!(
+            grew.is_empty(),
+            "requests grow with versions:\n{}",
+            grew.join("\n")
+        );
+    }
+
+    /// #1172, the reported pages: the Go root, a namespace and a module's versions, through
+    /// the router, send no `stat` at all — the listing already carries size and time.
+    #[tokio::test]
+    async fn the_go_pages_send_no_stat_per_stored_file() {
+        let (storage, ops) = op_counting_storage();
+        for (key, data) in layout(40) {
+            storage.put(&key, &data).await.unwrap();
+        }
+        let ctx = create_test_context_with_storage(storage);
+        for uri in ["/ui/go", "/ui/go/github.com", "/ui/go/github.com/acme/mod"] {
+            ops.reset();
+            let resp = send(&ctx.app, Method::GET, uri, "").await;
+            assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+            let page = String::from_utf8(body_bytes(resp).await.to_vec()).unwrap();
+            let cost = ops.snapshot();
+            assert_eq!(cost.get("stat"), None, "{uri}: {cost:?}");
+            if uri.ends_with("/mod") {
+                // The page does show the stored versions, with their own sizes.
+                assert!(
+                    page.contains("v1.39.0") && page.contains("v2.0.0"),
+                    "{page}"
+                );
+                assert!(page.contains("539 B"), "{page}");
+            }
+        }
+    }
+
+    /// #1172: what the pages show — each entry's size and time, cached or not — on the
+    /// local store, whose file times the test sets. Times are set back from now by a
+    /// different number of hours per file, so a page that shows one file's time for another
+    /// shows a different "N hours ago". Recorded before the change, unchanged by it.
+    #[tokio::test]
+    async fn the_listing_pages_show_each_files_own_size_and_time() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let storage = Storage::new_local(dir.path().to_str().unwrap());
+        let now = std::time::SystemTime::now();
+        // Per top-level directory, the next file is one hour older: at most 23 per directory
+        // keep the "N hours ago" form.
+        let mut per_registry: BTreeMap<String, u64> = BTreeMap::new();
+        for (key, data) in layout(3) {
+            storage.put(&key, &data).await.unwrap();
+            let registry = key.split('/').next().unwrap().to_string();
+            let slot = per_registry.entry(registry).or_insert(0);
+            *slot += 1;
+            assert!(*slot < 23, "{key}: too many files to tell apart by hour");
+            let age = std::time::Duration::from_secs(*slot * 3600 + 1800);
+            std::fs::File::options()
+                .write(true)
+                .open(dir.path().join(&key))
+                .unwrap()
+                .set_modified(now - age)
+                .unwrap();
+        }
+        let shown = pages(&create_test_context_with_storage(storage).state).await;
+        insta::assert_json_snapshot!("ui_listing_pages", shown);
+    }
+
+    /// #1172: a folded entry (a Go namespace, a raw directory, a Conan version) is as recent
+    /// as its newest file wherever that file comes in the listing, and as large as all of
+    /// them. The newest file is listed between two older ones here: the first one seen and
+    /// the last one seen are both older.
+    #[tokio::test]
+    async fn a_folded_entry_is_as_recent_as_its_newest_file_wherever_it_is_listed() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let storage = Storage::new_local(dir.path().to_str().unwrap());
+        let now = std::time::SystemTime::now();
+        let hours = |h: u64| now - std::time::Duration::from_secs(h * 3600 + 1800);
+        let groups = [
+            "go/example.com/m/@v/v1.",
+            "raw/t/sub/",
+            "conan/z/1.0.0/_/_/rrev/export/",
+        ];
+        for prefix in groups {
+            // Listed in this order; the middle one is the newest.
+            for (file, age, len) in [("0.zip", 5, 100), ("1.zip", 1, 20), ("2.zip", 3, 3)] {
+                let key = format!("{prefix}{file}");
+                storage.put(&key, &vec![b'x'; len]).await.unwrap();
+                std::fs::File::options()
+                    .write(true)
+                    .open(dir.path().join(&key))
+                    .unwrap()
+                    .set_modified(hours(age))
+                    .unwrap();
+            }
+        }
+        let raw = get_raw_dir_listing(&storage, "t").await.0;
+        let ctx = create_test_context_with_storage(storage);
+        let go = index_dir_listing(&ctx.state, "go", "", DirCount::Versions)
+            .await
+            .0;
+        let conan = get_generic_detail(&ctx.state, "conan", "z", true, true).await;
+        let shown = json!({
+            "go": dir_view(&go),
+            "raw": dir_view(&raw),
+            "conan": detail_view(&conan),
+        });
+        assert_eq!(
+            shown,
+            json!({
+                "go": [["example.com", 3, 123, "1 hour ago", false]],
+                "raw": [["sub", 3, 123, "1 hour ago", false]],
+                "conan": {"versions": [["1.0.0", 123, "1 hour ago", true]], "prerelease": 0, "stable": 1},
+            })
+        );
+    }
+
+    /// Each version as its page shows it: version, size, time, cached.
+    fn rows(detail: &PackageDetail) -> Vec<(String, u64, String, bool)> {
+        detail
+            .versions
+            .iter()
+            .map(|v| (v.version.clone(), v.size, v.published.clone(), v.cached))
+            .collect()
+    }
+
+    fn row(version: &str, size: u64, published: &str, cached: bool) -> (String, u64, String, bool) {
+        (version.to_string(), size, published.to_string(), cached)
+    }
+
+    /// An in-memory object store, and a writer of objects under the key a NORA of 0.9.2 or
+    /// earlier gave them: `@` spelled `_at_`, the encoding #534 replaced and reads still
+    /// fall back to.
+    fn object_store_with_old_keys() -> (
+        Storage,
+        impl Fn(&'static str, &'static [u8]) -> futures::future::BoxFuture<'static, ()>,
+    ) {
+        use crate::storage::{ObjectStorage, StorageBackend};
+        use object_store::{path::Path, ObjectStoreExt, PutPayload};
+        use std::sync::Arc;
+
+        let backend = Arc::new(ObjectStorage::in_memory());
+        let storage = Storage::from_backend(Arc::clone(&backend) as Arc<dyn StorageBackend>);
+        let put_old = move |key: &'static str, data: &'static [u8]| {
+            let backend = Arc::clone(&backend);
+            let old = key.replace('@', "_at_");
+            Box::pin(async move {
+                backend
+                    .store()
+                    .put(&Path::from(old.as_str()), PutPayload::from_static(data))
+                    .await
+                    .unwrap();
+            }) as futures::future::BoxFuture<'static, ()>
+        };
+        (storage, put_old)
+    }
+
+    /// #1172: on an object store, a Go version stored by NORA 0.9.2 or earlier — under the
+    /// `_at_` key encoding #534 replaced, which reads still fall back to — shows as it did
+    /// with a stat per version: cached, with its archive's size and time; a version list
+    /// stored that way gives the time of the versions not cached. Where both forms hold a
+    /// file, the current one is shown, as a read finds it first.
+    #[tokio::test]
+    async fn a_go_version_stored_under_the_pre_534_key_encoding_shows_as_cached() {
+        let (storage, put_old) = object_store_with_old_keys();
+        put_old("go/example.com/m/@v/list", b"v1.0.0\nv1.1.0\nv2.0.0\n").await;
+        put_old("go/example.com/m/@v/v1.0.0.zip", b"legacy").await;
+        put_old("go/example.com/m/@v/v1.1.0.zip", &[b'o'; 99]).await;
+        storage
+            .put("go/example.com/m/@v/v1.1.0.zip", &[b'x'; 11])
+            .await
+            .unwrap();
+
+        let detail = get_go_detail(&storage, "example.com/m", true, true).await;
+        assert_eq!(
+            rows(&detail),
+            [
+                row("v2.0.0", 0, "just now", false),
+                row("v1.1.0", 11, "just now", true),
+                row("v1.0.0", 6, "just now", true),
+            ]
+        );
+    }
+
+    /// Characters `object_store` percent-encodes in a part of a key (its `INVALID` set, less
+    /// `/` and the control characters storage keys refuse).
+    const ENCODED_BY_OBJECT_STORE: &[char] = &[
+        '\\', '{', '^', '}', '%', '`', ']', '"', '>', '[', '~', '<', '#', '|', '*', '?',
+    ];
+
+    /// Write `data` at `path` of the raw store, as `object_store` names it.
+    async fn put_raw(raw: &object_store::memory::InMemory, path: &str, data: &[u8]) {
+        use object_store::ObjectStoreExt;
+        raw.put(
+            &object_store::path::Path::from(path),
+            object_store::PutPayload::from(data.to_vec()),
+        )
+        .await
+        .unwrap();
+    }
+
+    /// #1172: on S3, a Go module whose path holds a character `object_store` encodes shows its
+    /// versions as a stat per version did: the current file wins over one under the old key
+    /// form, and with no old one the current file still shows as cached with its size.
+    #[tokio::test]
+    async fn go_versions_under_keys_object_store_encodes_show_as_a_read_finds_them() {
+        let mut taken = Vec::new();
+        let mut wrong = Vec::new();
+        for &c in ENCODED_BY_OBJECT_STORE {
+            let (storage, raw, _) = crate::test_helpers::list_counting_storage("s3");
+            let both = format!("example.com/m{c}x");
+            let current_only = format!("example.com/n{c}x");
+            // A key storage refuses is not one a page can show.
+            if storage
+                .put(&format!("go/{both}/@v/list"), b"v1.0.0\n")
+                .await
+                .is_err()
+            {
+                continue;
+            }
+            taken.push(c);
+            storage
+                .put(&format!("go/{both}/@v/v1.0.0.zip"), &[b'x'; 11])
+                .await
+                .unwrap();
+            put_raw(&raw, &format!("go/{both}/_at_v/v1.0.0.zip"), &[b'o'; 99]).await;
+            storage
+                .put(&format!("go/{current_only}/@v/list"), b"v1.0.0\n")
+                .await
+                .unwrap();
+            storage
+                .put(&format!("go/{current_only}/@v/v1.0.0.zip"), &[b'x'; 11])
+                .await
+                .unwrap();
+            for module in [&both, &current_only] {
+                let shown = rows(&get_go_detail(&storage, module, true, true).await);
+                if shown != [row("v1.0.0", 11, "just now", true)] {
+                    wrong.push(format!("{module}: {shown:?}"));
+                }
+            }
+        }
+        assert!(taken.contains(&'~'), "keys taken: {taken:?}");
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// #1172: the same on the npm versions page, for a scoped package whose name holds `~`.
+    #[tokio::test]
+    async fn an_npm_tarball_under_a_key_object_store_encodes_shows_as_a_read_finds_it() {
+        let (storage, raw, _) = crate::test_helpers::list_counting_storage("s3");
+        storage
+            .put("npm/@sc~pe/pkg/metadata.json", &npm_packument())
+            .await
+            .unwrap();
+        storage
+            .put("npm/@sc~pe/pkg/tarballs/pkg-1.1.0.tgz", &[b'x'; 11])
+            .await
+            .unwrap();
+        put_raw(
+            &raw,
+            "npm/_at_sc~pe/pkg/tarballs/pkg-1.1.0.tgz",
+            &[b'o'; 99],
+        )
+        .await;
+        storage
+            .put("npm/@sc~pe/pkg/tarballs/pkg-1.0.0.tgz", &[b'x'; 10])
+            .await
+            .unwrap();
+
+        let detail = get_npm_detail(&storage, "@sc~pe/pkg", true, true).await;
+        assert_eq!(
+            rows(&detail),
+            [
+                row("2.0.0", 77, "2026-03-04", false),
+                row("1.1.0", 11, "2026-01-02", true),
+                row("1.0.0", 10, "2026-01-02", true),
+            ]
+        );
+    }
+
+    /// #1172: only the S3 backend wrote keys in the old `_at_` form (NORA 0.9.2 and earlier;
+    /// the GCS backend came in 1.0.1): a versions page on GCS lists the current form alone, on
+    /// S3 the old form too.
+    #[tokio::test]
+    async fn the_go_versions_page_lists_the_old_key_form_on_s3_only() {
+        for (backend, expected) in [("gcs", (1, 0)), ("s3", (2, 1))] {
+            let (storage, _, listings) = crate::test_helpers::list_counting_storage(backend);
+            storage
+                .put("go/example.com/m/@v/list", b"v1.0.0\n")
+                .await
+                .unwrap();
+            storage
+                .put("go/example.com/m/@v/v1.0.0.zip", &[b'x'; 11])
+                .await
+                .unwrap();
+            listings.reset();
+
+            let shown = rows(&get_go_detail(&storage, "example.com/m", true, true).await);
+            assert_eq!(shown, [row("v1.0.0", 11, "just now", true)], "{backend}");
+            assert_eq!(
+                listings.counts(),
+                expected,
+                "{backend}: listings, of them in the old form"
+            );
+        }
+    }
+
+    /// #1172: when only the listing of the older key form fails, the page asks per version,
+    /// as before #1172 — a stat finds either form — rather than show what it could not list
+    /// as not cached.
+    #[tokio::test]
+    async fn a_failed_listing_of_older_keys_falls_back_to_reading_each_go_version() {
+        let (storage, outage) = crate::test_helpers::outage_storage();
+        storage
+            .put("go/example.com/m/@v/list", b"v1.0.0\nv1.1.0\nv2.0.0\n")
+            .await
+            .unwrap();
+        storage
+            .put("go/example.com/m/@v/v1.0.0.zip", &[b'x'; 10])
+            .await
+            .unwrap();
+        storage
+            .put("go/example.com/m/@v/v1.1.0.zip", &[b'x'; 11])
+            .await
+            .unwrap();
+        outage.fail_older_listings_of("go/example.com/m/@v/");
+
+        let detail = get_go_detail(&storage, "example.com/m", true, true).await;
+        assert_eq!(
+            rows(&detail),
+            [
+                row("v2.0.0", 0, "just now", false),
+                row("v1.1.0", 11, "just now", true),
+                row("v1.0.0", 10, "just now", true),
+            ]
+        );
+    }
+
+    /// #1172: the same for a scoped npm package's tarball stored by NORA 0.9.2 or earlier.
+    #[tokio::test]
+    async fn a_scoped_npm_tarball_stored_under_the_pre_534_key_encoding_shows_as_cached() {
+        let (storage, put_old) = object_store_with_old_keys();
+        storage
+            .put("npm/@scope/pkg/metadata.json", &npm_packument())
+            .await
+            .unwrap();
+        put_old("npm/@scope/pkg/tarballs/pkg-1.0.0.tgz", b"legacy").await;
+        put_old("npm/@scope/pkg/tarballs/pkg-1.1.0.tgz", &[b'o'; 99]).await;
+        storage
+            .put("npm/@scope/pkg/tarballs/pkg-1.1.0.tgz", &[b'x'; 11])
+            .await
+            .unwrap();
+
+        let detail = get_npm_detail(&storage, "@scope/pkg", true, true).await;
+        assert_eq!(
+            rows(&detail),
+            [
+                row("2.0.0", 77, "2026-03-04", false),
+                row("1.1.0", 11, "2026-01-02", true),
+                row("1.0.0", 6, "2026-01-02", true),
+            ]
+        );
+    }
+
+    /// A packument naming 1.0.0, 1.1.0 and 2.0.0.
+    fn npm_packument() -> Vec<u8> {
+        serde_json::to_vec(&json!({
+            "versions": {
+                "1.0.0": {"dist": {"unpackedSize": 5}},
+                "1.1.0": {"dist": {"unpackedSize": 5}},
+                "2.0.0": {"dist": {"unpackedSize": 77}},
+            },
+            "time": {
+                "1.0.0": "2026-01-02T03:04:05.000Z",
+                "1.1.0": "2026-01-02T03:04:05.000Z",
+                "2.0.0": "2026-03-04T05:06:07.000Z",
+            },
+        }))
+        .unwrap()
+    }
+
+    /// #1172: a store whose listing of a module's `@v/` fails while its reads answer shows
+    /// the module's versions as a stat per version did — cached, with sizes and times — not
+    /// as "not cached": a failed listing is not an empty one.
+    #[tokio::test]
+    async fn a_failed_listing_does_not_show_the_go_versions_as_not_cached() {
+        let (storage, outage) = crate::test_helpers::outage_storage();
+        storage
+            .put("go/example.com/m/@v/list", b"v1.0.0\nv1.1.0\nv2.0.0\n")
+            .await
+            .unwrap();
+        storage
+            .put("go/example.com/m/@v/v1.0.0.zip", &[b'x'; 10])
+            .await
+            .unwrap();
+        storage
+            .put("go/example.com/m/@v/v1.1.0.zip", &[b'x'; 11])
+            .await
+            .unwrap();
+        outage.fail_listings_of("go/example.com/m/@v/");
+
+        let detail = get_go_detail(&storage, "example.com/m", true, true).await;
+        assert_eq!(
+            rows(&detail),
+            [
+                row("v2.0.0", 0, "just now", false),
+                row("v1.1.0", 11, "just now", true),
+                row("v1.0.0", 10, "just now", true),
+            ]
+        );
+    }
+
+    /// #1172: the same for an npm package whose listing of `tarballs/` fails.
+    #[tokio::test]
+    async fn a_failed_listing_does_not_show_the_npm_versions_as_not_cached() {
+        let (storage, outage) = crate::test_helpers::outage_storage();
+        storage
+            .put("npm/pkg/metadata.json", &npm_packument())
+            .await
+            .unwrap();
+        storage
+            .put("npm/pkg/tarballs/pkg-1.0.0.tgz", &[b'x'; 10])
+            .await
+            .unwrap();
+        storage
+            .put("npm/pkg/tarballs/pkg-1.1.0.tgz", &[b'x'; 11])
+            .await
+            .unwrap();
+        outage.fail_listings_of("npm/pkg/tarballs/");
+
+        let detail = get_npm_detail(&storage, "pkg", true, true).await;
+        assert_eq!(
+            rows(&detail),
+            [
+                row("2.0.0", 77, "2026-03-04", false),
+                row("1.1.0", 11, "2026-01-02", true),
+                row("1.0.0", 10, "2026-01-02", true),
+            ]
+        );
+    }
+}
+
+#[cfg(test)]
 mod maven_pages_from_index {
     use crate::storage::{FileMeta, ObjectStorage, Storage, StorageBackend};
     use crate::test_helpers::{body_bytes, create_test_context_with_storage, send, TestContext};
@@ -2161,5 +2884,540 @@ mod maven_pages_from_index {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
         }
+    }
+}
+
+/// The dashboard's mount points: who sees which upstream addresses. A caller NORA does not know
+/// sees that a registry has upstreams, not where they are; a signed-in caller sees the addresses,
+/// never the credentials an address may carry.
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod mount_points {
+    use crate::config::{EnableSpec, RegistriesSection};
+    use crate::registry_type::RegistryType;
+    use crate::test_helpers::{
+        body_bytes, create_test_context_with_anonymous_read_and_config,
+        create_test_context_with_config, send, send_with_headers, TestContext,
+    };
+    use axum::http::{Method, StatusCode};
+
+    const SECRET_MIRROR: &str = "https://ci-bot:s3cr3t-token@pypi.mirror.example/simple";
+
+    fn configure(c: &mut crate::config::Config) {
+        c.npm.proxy = Some("https://registry.npmjs.org".into());
+        c.pypi.proxy = Some(SECRET_MIRROR.into());
+        // Not an address the client can read: shown to nobody.
+        c.cpan.enabled = true;
+        c.cpan.proxy = Some("ci-bot:s3cr3t-token@cpan.mirror.example".into());
+    }
+
+    async fn get(ctx: &TestContext, uri: &str, auth: Option<&str>) -> String {
+        let resp = match auth {
+            Some(value) => {
+                send_with_headers(
+                    &ctx.app,
+                    Method::GET,
+                    uri,
+                    vec![("authorization", value)],
+                    "",
+                )
+                .await
+            }
+            None => send(&ctx.app, Method::GET, uri, "").await,
+        };
+        assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+        String::from_utf8_lossy(&body_bytes(resp).await).into_owned()
+    }
+
+    fn mount<'a>(json: &'a serde_json::Value, registry: &str) -> &'a serde_json::Value {
+        json["mount_points"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["registry"].as_str() == Some(registry))
+            .unwrap_or_else(|| panic!("{registry} mount"))
+    }
+
+    async fn bearer(ctx: &TestContext, role: crate::tokens::Role) -> String {
+        let token = ctx
+            .state
+            .tokens
+            .as_ref()
+            .unwrap()
+            .create_token("admin", 30, None, role)
+            .await
+            .unwrap();
+        format!("Bearer {token}")
+    }
+
+    /// The table row of `registry` on the dashboard page.
+    fn row<'a>(html: &'a str, registry: &str) -> &'a str {
+        let cell = format!(r#"<td class="px-4 py-3 text-slate-300">{registry}</td>"#);
+        let start = html.find(&cell).unwrap_or_else(|| panic!("{registry} row"));
+        let rest = &html[start..];
+        &rest[..rest.find("</tr>").unwrap()]
+    }
+
+    /// An anonymous caller on an instance with sign-in: the registries with upstreams say the
+    /// addresses are hidden until sign-in, the ones without say nothing, and no address shows.
+    #[tokio::test]
+    async fn an_anonymous_caller_is_told_the_upstreams_are_hidden() {
+        let ctx =
+            create_test_context_with_anonymous_read_and_config(&[("admin", "secret")], configure);
+
+        let json: serde_json::Value =
+            serde_json::from_str(&get(&ctx, "/api/ui/dashboard", None).await).unwrap();
+        for registry in ["npm", "PyPI"] {
+            let m = mount(&json, registry);
+            assert_eq!(m["proxy_upstreams"], serde_json::json!([]), "{registry}");
+            assert_eq!(m["proxy_hidden"], true, "{registry} has hidden upstreams");
+        }
+        assert_eq!(mount(&json, "Raw")["proxy_hidden"], false, "raw has none");
+
+        let html = get(&ctx, "/ui/", None).await;
+        assert!(row(&html, "npm").contains("sign in"), "npm row says why");
+        assert!(row(&html, "PyPI").contains("sign in"), "PyPI row says why");
+        assert!(row(&html, "Raw").contains(">-<"), "raw row has no upstream");
+        assert!(!html.contains("registry.npmjs.org"), "no address");
+        assert!(!html.contains("pypi.mirror.example"), "no address");
+    }
+
+    /// Without sign-in on the instance nobody is known: the upstreams are hidden, and the page does
+    /// not send the reader to a sign-in that does not exist.
+    #[tokio::test]
+    async fn without_auth_the_upstreams_are_hidden_with_no_sign_in_to_offer() {
+        let ctx = create_test_context_with_config(configure);
+
+        let json: serde_json::Value =
+            serde_json::from_str(&get(&ctx, "/api/ui/dashboard", None).await).unwrap();
+        assert_eq!(mount(&json, "npm")["proxy_hidden"], true);
+        assert_eq!(
+            mount(&json, "npm")["proxy_upstreams"],
+            serde_json::json!([])
+        );
+
+        let html = get(&ctx, "/ui/", None).await;
+        let npm = row(&html, "npm");
+        assert!(
+            npm.contains("Hidden"),
+            "npm row says the upstreams are hidden"
+        );
+        assert!(!npm.contains("sign in"), "no sign-in to offer");
+        assert!(!html.contains("registry.npmjs.org"), "no address");
+    }
+
+    /// Point `reg`'s upstream at `url`; `false` for a format with no upstream. The match is
+    /// exhaustive, so a new format has to say here how it proxies.
+    fn give_upstream(c: &mut crate::config::Config, reg: RegistryType, url: &str) -> bool {
+        use crate::config::{DockerUpstream, MavenProxyEntry, RepoProxyEntry};
+        let url = url.to_string();
+        match reg {
+            RegistryType::Docker => {
+                c.docker.upstreams = vec![DockerUpstream {
+                    metadata_ttl: None,
+                    url,
+                    auth: None,
+                    namespace: None,
+                    prefix: None,
+                    namespaces: Vec::new(),
+                    auth_env: None,
+                    trust_upstream_dates: false,
+                    date_token_file: None,
+                    token_hosts: Vec::new(),
+                }]
+            }
+            RegistryType::Maven => c.maven.proxies = vec![MavenProxyEntry::Simple(url)],
+            RegistryType::Npm => c.npm.proxy = Some(url),
+            RegistryType::Cargo => c.cargo.proxy = Some(url),
+            RegistryType::PyPI => c.pypi.proxy = Some(url),
+            RegistryType::Go => c.go.proxy = Some(url),
+            RegistryType::Raw => return false,
+            RegistryType::Gems => c.gems.proxy = Some(url),
+            RegistryType::Terraform => c.terraform.proxy = Some(url),
+            RegistryType::Ansible => c.ansible.proxy = Some(url),
+            RegistryType::Nuget => c.nuget.proxy = Some(url),
+            RegistryType::PubDart => c.pub_dart.proxy = Some(url),
+            RegistryType::Conan => c.conan.proxy = Some(url),
+            RegistryType::Rpm => {
+                c.rpm
+                    .proxies
+                    .insert("fedora".into(), RepoProxyEntry::Simple(url));
+            }
+            RegistryType::Deb => {
+                c.deb
+                    .proxies
+                    .insert("debian".into(), RepoProxyEntry::Simple(url));
+            }
+            RegistryType::Cpan => c.cpan.proxy = Some(url),
+            RegistryType::Composer => c.composer.proxy = Some(url),
+            RegistryType::HuggingFace => c.hf.proxy = Some(url),
+            RegistryType::Helm => {
+                c.helm
+                    .proxies
+                    .insert("stable".into(), RepoProxyEntry::Simple(url));
+            }
+            RegistryType::Apk => {
+                c.apk
+                    .proxies
+                    .insert("main".into(), RepoProxyEntry::Simple(url));
+            }
+            RegistryType::Github => c.github.download_url = url,
+            RegistryType::Hashicorp => c.hashicorp.download_url = url,
+        }
+        true
+    }
+
+    /// Each format alone, with an upstream where it has one: without authentication the
+    /// dashboard says the upstream is hidden; signed in, the address shows, credentials cut.
+    #[tokio::test]
+    async fn every_format_with_an_upstream_reports_it() {
+        for reg in RegistryType::all().iter().copied() {
+            let url = format!("https://ci-bot:s3cr3t@up-{}.example/x", reg.as_str());
+            let mut proxies = false;
+            let only = vec![reg.as_str().to_string()];
+            let open = create_test_context_with_config(|c| {
+                c.registries = Some(RegistriesSection {
+                    enable: Some(EnableSpec::List(only.clone())),
+                });
+                proxies = give_upstream(c, reg, &url);
+            });
+            let json: serde_json::Value =
+                serde_json::from_str(&get(&open, "/api/ui/dashboard", None).await).unwrap();
+            let m = mount(&json, reg.display_name());
+            assert_eq!(
+                m["proxy_hidden"],
+                proxies,
+                "{}: hidden without auth",
+                reg.as_str()
+            );
+            assert_eq!(
+                m["proxy_upstreams"],
+                serde_json::json!([]),
+                "{}",
+                reg.as_str()
+            );
+
+            let signed =
+                create_test_context_with_anonymous_read_and_config(&[("admin", "secret")], |c| {
+                    c.registries = Some(RegistriesSection {
+                        enable: Some(EnableSpec::List(only.clone())),
+                    });
+                    give_upstream(c, reg, &url);
+                });
+            let auth = bearer(&signed, crate::tokens::Role::Read).await;
+            let body = get(&signed, "/api/ui/dashboard", Some(&auth)).await;
+            let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+            let m = mount(&json, reg.display_name());
+            assert_eq!(
+                m["proxy_hidden"],
+                false,
+                "{}: shown signed in",
+                reg.as_str()
+            );
+            let host = format!("up-{}.example", reg.as_str());
+            assert_eq!(
+                m["proxy_upstreams"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|u| u.as_str().unwrap().contains(&host)),
+                proxies,
+                "{}: the address shows",
+                reg.as_str()
+            );
+            assert!(!body.contains("s3cr3t"), "{}: {body}", reg.as_str());
+        }
+    }
+
+    /// A signed-in caller, a read-only one included, sees the addresses, and an address that
+    /// carries credentials shows without them.
+    #[tokio::test]
+    async fn a_signed_in_caller_sees_addresses_without_their_credentials() {
+        let ctx =
+            create_test_context_with_anonymous_read_and_config(&[("admin", "secret")], configure);
+
+        for role in [crate::tokens::Role::Read, crate::tokens::Role::Admin] {
+            let auth = bearer(&ctx, role).await;
+            let body = get(&ctx, "/api/ui/dashboard", Some(&auth)).await;
+            let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(
+                mount(&json, "npm")["proxy_upstreams"],
+                serde_json::json!(["https://registry.npmjs.org"]),
+                "an address without credentials shows as written"
+            );
+            assert_eq!(
+                mount(&json, "PyPI")["proxy_upstreams"],
+                serde_json::json!(["https://pypi.mirror.example/simple"]),
+                "the credentials are cut from the address"
+            );
+            assert_eq!(mount(&json, "npm")["proxy_hidden"], false);
+            assert!(
+                !body.contains("s3cr3t-token") && !body.contains("ci-bot"),
+                "{body}"
+            );
+
+            let cpan = mount(&json, "CPAN");
+            assert_eq!(
+                cpan["proxy_upstreams"],
+                serde_json::json!([]),
+                "unreadable: not shown"
+            );
+            assert_eq!(cpan["proxy_hidden"], true, "unreadable: said to be hidden");
+
+            let html = get(&ctx, "/ui/", Some(&auth)).await;
+            assert!(
+                html.contains("pypi.mirror.example/simple"),
+                "the address shows"
+            );
+            let cpan_row = row(&html, "CPAN");
+            assert!(cpan_row.contains("Hidden"), "CPAN row: hidden");
+            assert!(
+                !cpan_row.contains("sign in"),
+                "signing in again shows nothing more"
+            );
+            assert!(!html.contains("s3cr3t-token") && !html.contains("ci-bot"));
+        }
+    }
+}
+
+/// The dashboard links each registry card to `/ui/{name}`: every such page has to answer, and
+/// the cards are exactly the enabled registries. Hugging Face, the opt-in format, had a card
+/// whose link answered 404.
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod registry_pages {
+    use crate::config::{EnableSpec, RegistriesSection};
+    use crate::registry_type::RegistryType;
+    use crate::test_helpers::{body_bytes, create_test_context_with_config, send, TestContext};
+    use axum::http::{Method, StatusCode};
+    use std::collections::BTreeSet;
+
+    fn ctx_enabling(spec: &[&str]) -> TestContext {
+        let spec: Vec<String> = spec.iter().map(|s| s.to_string()).collect();
+        create_test_context_with_config(move |c| {
+            c.registries = Some(RegistriesSection {
+                enable: Some(EnableSpec::List(spec)),
+            });
+        })
+    }
+
+    async fn page(ctx: &TestContext, uri: &str) -> (StatusCode, String) {
+        let resp = send(&ctx.app, Method::GET, uri, "").await;
+        let status = resp.status();
+        let body = body_bytes(resp).await;
+        (status, String::from_utf8_lossy(&body).into_owned())
+    }
+
+    /// The registry pages the dashboard cards link to: `href="/ui/{name}"` with `{name}` a
+    /// registry, a link of one segment.
+    fn card_links(html: &str) -> BTreeSet<String> {
+        html.split("href=\"/ui/")
+            .skip(1)
+            .filter_map(|rest| rest.split_once('"').map(|(name, _)| name))
+            .filter(|name| RegistryType::from_str_opt(name).is_some())
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn names(regs: &[RegistryType]) -> BTreeSet<String> {
+        regs.iter().map(|r| r.as_str().to_string()).collect()
+    }
+
+    /// Everything on, the opt-in Hugging Face too: a card per registry, and each card's page
+    /// answers.
+    #[tokio::test]
+    async fn every_dashboard_card_links_to_a_page_that_answers() {
+        let ctx = ctx_enabling(&["all", "hf"]);
+        let (status, dashboard) = page(&ctx, "/ui/").await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (_, stats) = page(&ctx, "/api/ui/dashboard").await;
+        let stats: serde_json::Value = serde_json::from_str(&stats).unwrap();
+        let cards: BTreeSet<String> = stats["registry_stats"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["name"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(cards, names(RegistryType::all()), "a card per registry");
+
+        let linked = card_links(&dashboard);
+        assert!(cards.is_subset(&linked), "each card links its page");
+        for name in &linked {
+            let (status, _) = page(&ctx, &format!("/ui/{name}")).await;
+            assert_eq!(status, StatusCode::OK, "/ui/{name} answers");
+        }
+    }
+
+    /// A registry left off has no card and no link on the dashboard.
+    #[tokio::test]
+    async fn a_registry_left_off_has_no_card() {
+        let ctx = ctx_enabling(&["docker", "npm"]);
+        let (_, stats) = page(&ctx, "/api/ui/dashboard").await;
+        let stats: serde_json::Value = serde_json::from_str(&stats).unwrap();
+        let cards: BTreeSet<String> = stats["registry_stats"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["name"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(cards, names(&[RegistryType::Docker, RegistryType::Npm]));
+        let (_, dashboard) = page(&ctx, "/ui/").await;
+        // The sidebar of a test context lists every format (its filter is set at startup only),
+        // so the card is told by its title.
+        assert!(
+            !dashboard.contains("Hugging Face Hub"),
+            "no Hugging Face card"
+        );
+    }
+
+    /// A cached Hugging Face file lists its repository, and the repository's page names the
+    /// cached file, under the encoded link the list gives and the plain one alike.
+    #[tokio::test]
+    async fn a_cached_hugging_face_repository_is_listed_and_has_a_page() {
+        let ctx = ctx_enabling(&["hf"]);
+        let digest = "a".repeat(64);
+        ctx.state
+            .storage
+            .put(&format!("hf/models/org/model/blobs/{digest}"), b"weights")
+            .await
+            .unwrap();
+        // Not a cached file: a digest is one segment, nothing nests under `blobs/`.
+        ctx.state
+            .storage
+            .put("hf/models/org/model/blobs/nested/stray", b"x")
+            .await
+            .unwrap();
+
+        let (status, list) = page(&ctx, "/ui/hf").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(list.contains("Hugging Face"), "the list is titled");
+        assert!(
+            list.contains("/ui/hf/org%2Fmodel"),
+            "the list links the repository"
+        );
+
+        // A repository id is not a path: three segments, a segment that does not start with a
+        // letter or digit, or one holding `..`, have no page. Nor has an id NORA holds no file
+        // of, the owner of a cached one included: there is nothing to show or download.
+        for uri in [
+            "/ui/hf/org",
+            "/ui/hf/org/other",
+            "/ui/hf/gpt2",
+            "/ui/hf/org/model/blobs",
+            "/ui/hf/org/.model",
+            "/ui/hf/org/model..x",
+            "/ui/hf/..%2Fmodel",
+        ] {
+            let (status, _) = page(&ctx, uri).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
+        }
+
+        // The cache keeps ids in lower case; the page answers to the id as the Hub writes it.
+        for uri in ["/ui/hf/org%2Fmodel", "/ui/hf/org/model", "/ui/hf/Org/Model"] {
+            let (status, detail) = page(&ctx, uri).await;
+            assert_eq!(status, StatusCode::OK, "{uri}");
+            assert!(detail.contains(&digest), "{uri} names the cached file");
+            assert!(!detail.contains("stray"), "{uri} lists cached files only");
+            // The owner in the breadcrumbs is not a repository: no link leads there.
+            assert!(
+                !detail.contains("href=\"/ui/hf/org\""),
+                "{uri} links no owner page"
+            );
+            // The rows are cached files named by digest, not versions.
+            assert!(
+                detail.contains(">Digest</th>"),
+                "{uri} names the column by what it holds"
+            );
+            assert!(
+                !detail.contains(">Versions</th>") && !detail.contains(">Versions ("),
+                "{uri} does not call the files versions"
+            );
+            assert!(
+                detail.contains("HF_ENDPOINT="),
+                "{uri} shows how to download"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod docker_tag_filter {
+    use crate::test_helpers::{body_bytes, create_test_context_with_config, send, TestContext};
+    use axum::http::{Method, StatusCode};
+
+    async fn page(ctx: &TestContext, uri: &str) -> (StatusCode, String) {
+        let resp = send(&ctx.app, Method::GET, uri, "").await;
+        let status = resp.status();
+        let body = body_bytes(resp).await;
+        (status, String::from_utf8_lossy(&body).into_owned())
+    }
+
+    /// A repository `team/app` with one manifest per tag, as a push stores them.
+    async fn seeded(tags: &[&str]) -> TestContext {
+        let ctx = create_test_context_with_config(|_| {});
+        for tag in tags {
+            let key = format!("docker/team/app/manifests/{tag}.json");
+            ctx.state
+                .storage
+                .put(&key, br#"{"schemaVersion":2}"#)
+                .await
+                .unwrap();
+        }
+        ctx
+    }
+
+    /// #855: the filter form carries the page's language, so submitting it keeps the language the
+    /// page was asked in rather than switching to the default.
+    #[tokio::test]
+    async fn the_filter_form_keeps_the_language_of_the_page() {
+        let ctx = seeded(&["latest"]).await;
+        let (status, html) = page(&ctx, "/ui/docker/team%2Fapp?lang=ru").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            html.contains(r#"<input type="hidden" name="lang" value="ru">"#),
+            "the filter form does not carry the page's language"
+        );
+    }
+
+    /// #855: the tags page keeps the tags whose name holds the filter text, whatever the case,
+    /// and says how many match.
+    #[tokio::test]
+    async fn the_tags_page_filters_by_substring() {
+        let ctx = seeded(&["develop", "PR-12345", "v1.0", "main"]).await;
+
+        let (status, html) = page(&ctx, "/ui/docker/team%2Fapp?q=dev").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(html.contains(">develop<"), "develop matches dev");
+        assert!(!html.contains(">v1.0<"), "v1.0 does not match dev");
+        assert!(!html.contains(">main<"), "main does not match dev");
+        assert!(html.contains("Tags (1 of 4 total)"), "{html}");
+
+        let (_, html) = page(&ctx, "/ui/docker/team%2Fapp?q=pr-").await;
+        assert!(
+            html.contains(">PR-12345<"),
+            "the case of the filter does not matter"
+        );
+        assert!(!html.contains(">develop<"));
+    }
+
+    /// A filter nothing matches says so, and its text is shown back escaped, not as markup.
+    #[tokio::test]
+    async fn a_filter_nothing_matches_says_so_and_escapes_its_text() {
+        let ctx = seeded(&["v1.0"]).await;
+        let (_, html) = page(&ctx, "/ui/docker/team%2Fapp?q=%3Cb%3Ezzz").await;
+        assert!(html.contains("No tags match"), "{html}");
+        assert!(html.contains("&lt;b&gt;zzz"), "the filter is escaped");
+        assert!(!html.contains("<b>zzz"), "no markup from the filter");
+        assert!(!html.contains(">v1.0<"));
+    }
+
+    /// Without a filter the page lists every tag, as before.
+    #[tokio::test]
+    async fn an_unfiltered_tags_page_is_as_before() {
+        let ctx = seeded(&["develop", "v1.0"]).await;
+        let (_, html) = page(&ctx, "/ui/docker/team%2Fapp").await;
+        assert!(html.contains(">develop<") && html.contains(">v1.0<"));
+        assert!(html.contains("Tags (2 total)"), "{html}");
     }
 }

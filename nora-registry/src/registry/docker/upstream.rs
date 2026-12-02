@@ -542,6 +542,7 @@ fn spawn_blob_spool(
     let progress = Arc::new(progress);
     let on_panic = Arc::clone(&progress);
     let panic_key = key.clone();
+    let writes = state.cache_writes.clone();
     let task = async move {
         let outcome = spool_upstream_blob(
             blob,
@@ -605,7 +606,9 @@ fn spawn_blob_spool(
         // so a request arriving in between still joins instead of refetching.
         drop(lease);
     };
-    tokio::spawn(AssertUnwindSafe(task).catch_unwind().map(move |done| {
+    // Counted as a cache write: the blob reaches storage at the end of the spool, and a stop
+    // waits for it like for every other write after a response (#1181).
+    writes.spawn("docker", AssertUnwindSafe(task).catch_unwind().map(move |done| {
         if let Err(panic) = done {
             crate::metrics::CACHE_WRITE_ERRORS
                 .with_label_values(&["docker", "proxy_blob_spool_panic"])
@@ -1209,7 +1212,11 @@ pub async fn fetch_manifest_from_upstream(
         request = request.header("Authorization", basic_auth_header(credentials));
     }
     let response = request.send().await.map_err(|e| {
-        tracing::error!(error = %e, url = %url, "Failed to send request to upstream");
+        tracing::error!(
+            error = %e,
+            url = %crate::url_userinfo::masked(&url),
+            "Failed to send request to upstream"
+        );
         cb.record_failure(&cb_key, probe);
         ProxyError::Network(e.to_string())
     })?;

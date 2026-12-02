@@ -70,6 +70,7 @@ fn slow_upstream_ctx(upstream: String) -> TestContext {
             namespace: None,
             prefix: None,
             namespaces: Vec::new(),
+            metadata_ttl: None,
         }];
     })
 }
@@ -487,6 +488,7 @@ async fn test_docker_proxy_blob_new_digest_held_on_streaming_path() {
             namespace: None,
             prefix: None,
             namespaces: Vec::new(),
+            metadata_ttl: None,
         }];
         cfg.curation.quarantine = Some(QuarantineMode::Enforce);
         cfg.curation.quarantine_ttl = Some("1h".to_string());
@@ -599,6 +601,7 @@ fn budget_ctx(upstream: String, budget_mb: u64) -> TestContext {
             namespace: None,
             prefix: None,
             namespaces: Vec::new(),
+            metadata_ttl: None,
         }];
     })
 }

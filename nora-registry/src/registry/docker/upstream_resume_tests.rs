@@ -198,6 +198,7 @@ pub(super) fn ctx_for(upstream: &ScriptedUpstream, proxy_timeout: u64) -> TestCo
             namespace: None,
             prefix: None,
             namespaces: Vec::new(),
+            metadata_ttl: None,
         }];
     })
 }
@@ -487,6 +488,7 @@ async fn refused_resume_does_not_trip_breaker() {
             namespace: None,
             prefix: None,
             namespaces: Vec::new(),
+            metadata_ttl: None,
         }];
     });
 
@@ -706,6 +708,7 @@ async fn a_rate_limited_resume_ends_the_fill_and_opens_the_window() {
             namespace: None,
             prefix: None,
             namespaces: Vec::new(),
+            metadata_ttl: None,
         }];
     });
 

@@ -14,13 +14,6 @@ ignore = [
     # (sign_with_rng), over upstream content no client chooses, at most once
     # a minute per index, so no timing oracle is exposed.
     "RUSTSEC-2023-0071",
-    # quick-xml <0.41 DoS (quadratic-attr + NsReader memory-exhaustion).
-    # Transitive via object_store (S3 XML parsing); no upstream fix yet
-    # (object_store 0.14 still pins quick-xml <0.41). Low exposure: XML comes
-    # from the configured S3 backend, not attacker input. Remove when
-    # object_store ships quick-xml >=0.41. Tracking: #799
-    "RUSTSEC-2026-0194",
-    "RUSTSEC-2026-0195",
     # crypto-bigint <0.7.6 timing variability in operations meant to be
     # constant-time. Transitive via pgp (k256/p256/p384/p521/cx448) and
     # jsonwebtoken (p256/p384); both pin elliptic-curve 0.13 -> crypto-bigint
@@ -30,13 +23,13 @@ ignore = [
     # crypto-bigint never runs on a secret. Remove when pgp and jsonwebtoken
     # move to crypto-bigint >=0.7.6.
     "RUSTSEC-2026-0387",
-    # chrono and humantime unmaintained (no vulnerability; humantime is flagged
-    # because it wraps chrono). object_store needs both (0.14.2, the newest,
-    # still requires chrono ^0.4 and humantime ^2.1) and nora-registry uses
-    # chrono directly; no maintained drop-in exists for either today. Remove
-    # when object_store drops chrono (then move nora-registry to jiff).
-    "RUSTSEC-2026-0542",
+    # chrono and humantime are marked unmaintained (informational, no
+    # vulnerability, no patched version). chrono is a direct dependency and
+    # also comes in through object_store; humantime comes in only through
+    # object_store. NORA's own date code moves to a maintained crate in #1282;
+    # remove these when object_store no longer pulls them in.
     "RUSTSEC-2026-0543",
+    "RUSTSEC-2026-0542",
     # curve25519-dalek AVX-512 backend miscomputes a scalar multiplication. Not
     # applicable: 4.x compiles that backend only on a nightly rustc
     # (`cfg(all(curve25519_dalek_backend = "simd", nightly))` in its backend/mod.rs),

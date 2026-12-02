@@ -11,15 +11,15 @@ use object_store::gcp::GoogleCloudStorageBuilder;
 use object_store::path::Path;
 use object_store::CredentialProvider;
 use object_store::{
-    Attribute, AttributeValue, Attributes, GetOptions, ObjectStore, ObjectStoreExt, PutMode,
-    PutMultipartOptions, PutOptions, PutPayload, WriteMultipart,
+    Attribute, AttributeValue, Attributes, GetOptions, ObjectMeta, ObjectStore, ObjectStoreExt,
+    PutMode, PutMultipartOptions, PutOptions, PutPayload, WriteMultipart,
 };
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
-use super::{FileMeta, Result, StorageBackend, StorageError};
+use super::{FileMeta, ListedAsRead, Result, StorageBackend, StorageError};
 
 /// Downloads stream store -> server -> client under backpressure, so a slow
 /// download client paces the store read. object_store's request timeout covers
@@ -154,6 +154,123 @@ fn idle_bounded<T: Send + 'static>(
     .boxed()
 }
 
+/// Why the bundle `[tls] ca_cert` names cannot be trusted by the object store client.
+#[derive(Debug, thiserror::Error)]
+pub enum CaBundleError {
+    #[error("tls.ca_cert {path} is not readable: {source}")]
+    Unreadable {
+        path: String,
+        source: std::io::Error,
+    },
+    #[error("tls.ca_cert {path} is not a PEM certificate bundle: {source}")]
+    Pem {
+        path: String,
+        source: rustls::pki_types::pem::Error,
+    },
+    #[error("tls.ca_cert {path} holds a certificate that cannot be a trust anchor: {source}")]
+    Anchor { path: String, source: rustls::Error },
+    #[error("tls.ca_cert {path} holds a certificate the storage client cannot take: {source}")]
+    Client {
+        path: String,
+        source: object_store::Error,
+    },
+    #[error("tls.ca_cert {path} holds no certificate")]
+    Empty { path: String },
+}
+
+/// The certificates of the `[tls] ca_cert` bundle, for the S3 and GCS clients to trust next to
+/// the system trust store (#1186); none when the setting is unset. Each one is checked here, as
+/// a trust anchor, so a bundle the client could not take stops the start with its path instead
+/// of failing every request later with nothing about the certificate.
+pub fn root_certificates(
+    ca_cert: Option<&str>,
+) -> std::result::Result<Vec<object_store::Certificate>, CaBundleError> {
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::CertificateDer;
+
+    let Some(path) = ca_cert else {
+        return Ok(Vec::new());
+    };
+    let pem = std::fs::read(path).map_err(|source| CaBundleError::Unreadable {
+        path: path.to_string(),
+        source,
+    })?;
+    let at = || path.to_string();
+    let mut anchors = rustls::RootCertStore::empty();
+    let mut roots = Vec::new();
+    for der in CertificateDer::pem_slice_iter(&pem) {
+        let der = der.map_err(|source| CaBundleError::Pem { path: at(), source })?;
+        anchors
+            .add(der.clone())
+            .map_err(|source| CaBundleError::Anchor { path: at(), source })?;
+        roots.push(
+            object_store::Certificate::from_der(&der)
+                .map_err(|source| CaBundleError::Client { path: at(), source })?,
+        );
+    }
+    if roots.is_empty() {
+        return Err(CaBundleError::Empty {
+            path: path.to_string(),
+        });
+    }
+    Ok(roots)
+}
+
+/// `options` trusting `roots` as well. The system trust store stays: object_store verifies
+/// with it plus the roots added here, unless told `with_no_system_certificates`.
+fn trusting(
+    options: object_store::ClientOptions,
+    roots: &[object_store::Certificate],
+) -> object_store::ClientOptions {
+    roots
+        .iter()
+        .cloned()
+        .fold(options, |options, root| options.with_root_certificate(root))
+}
+
+/// The client options `GoogleCloudStorageBuilder::from_env` holds for `env`: the builder's own
+/// default (plain HTTP allowed, for the metadata server) and every `GOOGLE_*` client key, plus
+/// the streaming timeout unless `GOOGLE_TIMEOUT` sets one. Root certificates can only be added
+/// by replacing the builder's options, and this keeps what the environment put there.
+fn gcs_env_client_options(
+    env: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> object_store::ClientOptions {
+    use object_store::gcp::GoogleConfigKey;
+    let mut options = object_store::ClientOptions::new().with_allow_http(true);
+    let mut timeout_set = false;
+    for (key, value) in env {
+        let (Some(key), Some(value)) = (key.to_str(), value.to_str()) else {
+            continue;
+        };
+        if !key.starts_with("GOOGLE_") {
+            continue;
+        }
+        if let Ok(GoogleConfigKey::Client(client_key)) = key.to_ascii_lowercase().parse() {
+            timeout_set |= client_key == object_store::ClientConfigKey::Timeout;
+            options = options.with_config(client_key, value);
+        }
+    }
+    if timeout_set {
+        options
+    } else {
+        options.with_config(
+            object_store::ClientConfigKey::Timeout,
+            format!("{}s", STREAM_ATTEMPT_TIMEOUT.as_secs()),
+        )
+    }
+}
+
+/// object_store's reqwest 0.13 has no built-in TLS provider (`rustls-no-provider` keeps
+/// aws-lc-rs out), so install ring; an install Err means a concurrent caller installed it.
+/// Every object_store client must be built after this call: reqwest panics when it builds a
+/// client with no process default provider. Each constructor calls it, so a deployment that
+/// only uses one backend still installs it.
+fn install_ring_provider() {
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    }
+}
+
 fn streaming_retry_config() -> object_store::RetryConfig {
     object_store::RetryConfig {
         retry_timeout: STREAM_ATTEMPT_TIMEOUT.saturating_mul(2),
@@ -268,7 +385,9 @@ impl CredentialProvider for DirCredentialProvider {
 /// `object_store` crate. Everything past construction goes through the
 /// [`ObjectStore`] trait, so both providers share one implementation.
 pub struct ObjectStorage {
-    store: Box<dyn ObjectStore>,
+    /// Every call except the maintenance probes waits for the store's answer as long as
+    /// `[storage] answer_timeout_secs` allows (#1182).
+    store: super::answer::Answering,
     /// "s3" or "gcs" — surfaced in /health.
     name: &'static str,
     /// Cached total size in bytes, refreshed by background task.
@@ -328,6 +447,7 @@ impl ObjectStorage {
         access_key: Option<&str>,
         secret_key: Option<&str>,
         virtual_hosted: bool,
+        roots: &[object_store::Certificate],
     ) -> Self {
         Self::new_s3(
             s3_url,
@@ -337,6 +457,7 @@ impl ObjectStorage {
             secret_key,
             None,
             virtual_hosted,
+            roots,
         )
     }
 
@@ -351,7 +472,9 @@ impl ObjectStorage {
         secret_key: Option<&str>,
         credentials_dir: Option<&str>,
         virtual_hosted: bool,
+        roots: &[object_store::Certificate],
     ) -> Self {
+        install_ring_provider();
         let url = s3_url.trim_end_matches('/');
         let allow_http = url.starts_with("http://");
 
@@ -361,7 +484,10 @@ impl ObjectStorage {
             .with_region(region)
             // One combined ClientOptions: with_client_options REPLACES the
             // options with_allow_http would have accumulated.
-            .with_client_options(streaming_client_options().with_allow_http(allow_http))
+            .with_client_options(trusting(
+                streaming_client_options().with_allow_http(allow_http),
+                roots,
+            ))
             .with_virtual_hosted_style_request(virtual_hosted)
             .with_retry(streaming_retry_config());
         if let Some(mode) = copy_if_not_exists_for(url) {
@@ -385,7 +511,7 @@ impl ObjectStorage {
         let store = builder.build().expect("Failed to build S3 client");
 
         Self {
-            store: Box::new(store),
+            store: super::answer::Answering::new(Box::new(store)),
             name: "s3",
             cached_total_size: std::sync::atomic::AtomicU64::new(0),
             size_cache_initialized: std::sync::atomic::AtomicBool::new(false),
@@ -409,7 +535,9 @@ impl ObjectStorage {
         bucket: &str,
         service_account_path: Option<&str>,
         base_url: Option<&str>,
+        roots: &[object_store::Certificate],
     ) -> Self {
+        install_ring_provider();
         let mut builder = GoogleCloudStorageBuilder::from_env()
             .with_bucket_name(bucket)
             .with_retry(streaming_retry_config());
@@ -427,17 +555,21 @@ impl ObjectStorage {
         }
         if let Some(url) = base_url {
             let allow_http = url.starts_with("http://");
-            builder = builder
-                .with_base_url(url)
-                .with_client_options(streaming_client_options().with_allow_http(allow_http));
+            builder = builder.with_base_url(url).with_client_options(trusting(
+                streaming_client_options().with_allow_http(allow_http),
+                roots,
+            ));
             if allow_http {
                 builder = builder.with_skip_signature(true);
             }
+        } else if !roots.is_empty() {
+            builder = builder
+                .with_client_options(trusting(gcs_env_client_options(std::env::vars_os()), roots));
         }
         let store = builder.build().expect("Failed to build GCS client");
 
         Self {
-            store: Box::new(store),
+            store: super::answer::Answering::new(Box::new(store)),
             name: "gcs",
             cached_total_size: std::sync::atomic::AtomicU64::new(0),
             size_cache_initialized: std::sync::atomic::AtomicBool::new(false),
@@ -451,7 +583,7 @@ impl ObjectStorage {
     #[cfg(test)]
     pub(crate) fn in_memory() -> Self {
         Self {
-            store: Box::new(object_store::memory::InMemory::new()),
+            store: super::answer::Answering::new(Box::new(object_store::memory::InMemory::new())),
             name: "s3",
             cached_total_size: std::sync::atomic::AtomicU64::new(0),
             size_cache_initialized: std::sync::atomic::AtomicBool::new(false),
@@ -464,9 +596,15 @@ impl ObjectStorage {
     /// S3/GCS. Reachability is unknown until the first refresh, as on a real store.
     #[cfg(test)]
     pub(crate) fn over(store: Box<dyn ObjectStore>) -> Self {
+        Self::over_named(store, "s3")
+    }
+
+    /// [`over`](Self::over), as the backend `name` (`"s3"` or `"gcs"`) the store stands for.
+    #[cfg(test)]
+    pub(crate) fn over_named(store: Box<dyn ObjectStore>, name: &'static str) -> Self {
         Self {
-            store,
-            name: "s3",
+            store: super::answer::Answering::new(store),
+            name,
             cached_total_size: std::sync::atomic::AtomicU64::new(0),
             size_cache_initialized: std::sync::atomic::AtomicBool::new(false),
             cached_reachable: std::sync::atomic::AtomicBool::new(false),
@@ -474,11 +612,17 @@ impl ObjectStorage {
         }
     }
 
+    /// Test-only handle on the answer policy of the store (#1182).
+    #[cfg(test)]
+    pub(crate) fn answer_policy(&self) -> &super::answer::AnswerPolicy {
+        self.store.policy()
+    }
+
     /// Test-only handle on the raw store, for writing objects NORA itself would
     /// never write (e.g. one with no pin metadata).
     #[cfg(test)]
     pub(crate) fn store(&self) -> &dyn ObjectStore {
-        self.store.as_ref()
+        self.store.unbounded()
     }
 
     /// Serve `reachable` to the probes from now on.
@@ -542,6 +686,30 @@ fn decode_object_key(key: &str) -> String {
     percent_encoding::percent_decode_str(key)
         .decode_utf8_lossy()
         .replace("%40", "@")
+}
+
+/// `object_store` path parts, percent-decoded once: `Path::from` encodes `%`, `~`, `^`, `#`
+/// and the rest of its set in each part. `None` for a part that decodes to a `/` or to bytes
+/// that are not UTF-8 — no key a NORA write names.
+fn part_as_read(location: &str) -> Option<String> {
+    let parts: Option<Vec<String>> = location
+        .split('/')
+        .map(|part| {
+            let decoded = percent_encoding::percent_decode_str(part)
+                .decode_utf8()
+                .ok()?;
+            (!decoded.contains('/')).then(|| decoded.into_owned())
+        })
+        .collect();
+    Some(parts?.join("/"))
+}
+
+/// The key a read finds the object at `location` under: the inverse of
+/// `Path::from(encode_object_key(key))` — the parts decoded, then `%40` back to `@`.
+/// [`decode_object_key`] reverses only the `@`, so a listed key holding another encoded
+/// character (`~` as `%7E`) is not the key a `get` or `stat` of it reads (#1172).
+fn key_as_read(location: &str) -> Option<String> {
+    Some(part_as_read(location)?.replace("%40", "@"))
 }
 
 /// User-defined object metadata carrying the SHA-256 integrity pin — written
@@ -616,7 +784,10 @@ fn conditional_fallback(operation: &'static str, key: &str, why: &dyn std::fmt::
 fn map_err(e: object_store::Error) -> StorageError {
     match e {
         object_store::Error::NotFound { .. } => StorageError::NotFound,
-        other => StorageError::Network(other.to_string()),
+        other => match super::answer::unanswered_of(other) {
+            Ok(why) => StorageError::Unavailable(why),
+            Err(other) => StorageError::Network(other.to_string()),
+        },
     }
 }
 
@@ -824,7 +995,7 @@ impl StorageBackend for ObjectStorage {
         let objects: Vec<_> = idle_bounded(self.store.list(list_prefix), METADATA_OP_TIMEOUT)
             .try_collect()
             .await
-            .map_err(|e| StorageError::Network(e.to_string()))?;
+            .map_err(map_err)?;
 
         Ok(objects
             .into_iter()
@@ -847,7 +1018,7 @@ impl StorageBackend for ObjectStorage {
         let objects: Vec<_> = idle_bounded(self.store.list(list_prefix), METADATA_OP_TIMEOUT)
             .try_collect()
             .await
-            .map_err(|e| StorageError::Network(e.to_string()))?;
+            .map_err(map_err)?;
 
         // The LIST response already carries size/last_modified — reuse it
         // instead of issuing a HEAD per key (#738).
@@ -865,6 +1036,36 @@ impl StorageBackend for ObjectStorage {
             })
             .filter(|(key, _)| !super::is_reserved_signing_key(key))
             .collect())
+    }
+
+    async fn list_with_meta_as_read(&self, prefix: &str) -> Result<ListedAsRead> {
+        let modified =
+            |meta: &ObjectMeta| meta.last_modified.timestamp().try_into().unwrap_or(0u64);
+        let current_prefix = Path::from(encode_object_key(prefix));
+        let current = self
+            .store
+            .list((!prefix.is_empty()).then_some(&current_prefix))
+            .try_collect::<Vec<_>>()
+            .await
+            .map_err(map_err)?
+            .into_iter()
+            .filter_map(|meta| {
+                let name = key_as_read(meta.location.as_ref())?;
+                let file = FileMeta {
+                    size: meta.size,
+                    modified: modified(&meta),
+                };
+                Some((name, file))
+            })
+            .filter(|(key, _)| !super::is_reserved_signing_key(key))
+            .collect();
+
+        // R4-P11: a read never falls back to the pre-#534 `_at_` form, so no older form is
+        // listed as readable either.
+        Ok(ListedAsRead {
+            current,
+            older: None,
+        })
     }
 
     async fn stat(&self, key: &str) -> Option<FileMeta> {
@@ -914,10 +1115,11 @@ impl StorageBackend for ObjectStorage {
         // One request whatever the bucket holds: the first page of its listing (the listing
         // is fetched page by page, and only the first is asked for). An empty bucket answers
         // with an empty page, which is an answer. Maestra: bounded by HEALTH_PROBE_TIMEOUT
-        // too, so a hung connection un-readies the store within one tick.
+        // too, so a hung connection un-readies the store within one tick. Asked of the store
+        // itself, not with the answer timeout (#1182); an answer lets writes through again.
         let reachable = match tokio::time::timeout(
             HEALTH_PROBE_TIMEOUT,
-            self.store.list(None).next(),
+            self.store.unbounded().list(None).next(),
         )
         .await
         {
@@ -935,13 +1137,20 @@ impl StorageBackend for ObjectStorage {
             }
         };
         unanswered.0 = None;
+        if reachable {
+            self.store.policy().answered();
+        }
         self.record_reachability(reachable);
+    }
+
+    fn set_answer_timeout(&self, limit: Option<std::time::Duration>) {
+        self.store.policy().set_limit(limit);
     }
 
     async fn refresh_total_size(&self) {
         // The whole listing, as long as it takes (each page idle-bounded, summed as it
         // streams); readiness does not wait for it.
-        let total = idle_bounded(self.store.list(None), METADATA_OP_TIMEOUT)
+        let total = idle_bounded(self.store.unbounded().list(None), METADATA_OP_TIMEOUT)
             .try_fold(0u64, |acc, m| async move {
                 Ok::<_, object_store::Error>(acc + m.size)
             })
@@ -1203,6 +1412,98 @@ mod tests {
         assert_eq!(object.try_pin("raw/x.bin").await.unwrap(), Some(sha));
     }
 
+    /// #1172: the as-read listing names every object by the key a read finds it under — a
+    /// `stat` of the name returns that object — in the current form whatever characters
+    /// `object_store` encodes in the key, and in the old `_at_` form on S3 only; and leaves out
+    /// of the old form an object of the current form whose key starts the same way.
+    #[tokio::test]
+    async fn the_as_read_listing_names_each_object_as_a_read_finds_it() {
+        let sha = hex::encode(sha2::Sha256::digest(b"current"));
+        for (name, object) in [
+            ("s3", ObjectStorage::in_memory()),
+            (
+                "gcs",
+                ObjectStorage::over_named(Box::new(object_store::memory::InMemory::new()), "gcs"),
+            ),
+        ] {
+            let put_raw = |path: &str, data: &'static [u8]| {
+                let path = Path::from(path);
+                let store = object.store();
+                async move {
+                    store
+                        .put(&path, object_store::PutPayload::from_static(data))
+                        .await
+                        .unwrap();
+                }
+            };
+            // As 0.9.2 wrote `go/example.com/m/@v/...`, and a file of the current form under
+            // another key that starts with the same old-form prefix.
+            put_raw("go/example.com/m/_at_v/v1.0.0.zip", b"legacy").await;
+            put_raw("go/example.com/m/_at_v/list", b"v1.0.0\n").await;
+            put_raw("go/example.com/m/_at_v/v~1.zip", b"tilde").await;
+            object
+                .put("go/example.com/m/@v/v1.1.0.zip", b"current", &sha)
+                .await
+                .unwrap();
+            object
+                .put("go/example.com/m/_at_v/@v/v9.zip", b"current", &sha)
+                .await
+                .unwrap();
+            // The current form under every character `object_store` encodes in a key part.
+            let mut written = vec!["go/example.com/m/@v/v1.1.0.zip".to_string()];
+            for c in "\\{^}%`]\"><[~#|*?".chars() {
+                let key = format!("go/example.com/m/@v/v{c}x.zip");
+                object.put(&key, b"current", &sha).await.unwrap();
+                written.push(key);
+            }
+            written.sort_unstable();
+
+            let listed = object
+                .list_with_meta_as_read("go/example.com/m/@v/")
+                .await
+                .unwrap();
+            let mut current: Vec<_> = listed.current.iter().map(|(k, _)| k.clone()).collect();
+            current.sort_unstable();
+            assert_eq!(
+                current, written,
+                "{name}: current names are the keys written"
+            );
+            let older: Option<Vec<_>> = listed.older.as_ref().map(|older| {
+                let mut names: Vec<_> = older.iter().map(|(k, m)| (k.as_str(), m.size)).collect();
+                names.sort_unstable();
+                names
+            });
+            // Fork policy R4-P11: no read falls back to the `_at_` form, so none is listed.
+            let expected: Option<Vec<(&str, u64)>> = None;
+            assert_eq!(older, expected, "{name}: the old form");
+            for (key, meta) in listed.current.iter().chain(listed.older.iter().flatten()) {
+                let read = object
+                    .stat(key)
+                    .await
+                    .unwrap_or_else(|| panic!("{name}: a read finds {key}"));
+                assert_eq!(
+                    (read.size, read.modified),
+                    (meta.size, meta.modified),
+                    "{name}: {key}"
+                );
+            }
+            assert!(object
+                .list_with_meta_as_read("go/example.com/plain/")
+                .await
+                .unwrap()
+                .older
+                .is_none());
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let local = crate::storage::LocalStorage::new(dir.path().to_str().unwrap());
+        assert!(local
+            .list_with_meta_as_read("go/example.com/m/@v/")
+            .await
+            .unwrap()
+            .older
+            .is_none());
+    }
+
     #[test]
     fn test_backend_name() {
         let storage = ObjectStorage::new(
@@ -1212,6 +1513,7 @@ mod tests {
             Some("access"),
             Some("secret"),
             false,
+            &[],
         );
         assert_eq!(storage.backend_name(), "s3");
     }
@@ -1277,6 +1579,7 @@ mod tests {
             None,
             dir.path().to_str(),
             false,
+            &[],
         );
         assert_eq!(s.backend_name(), "s3");
     }
@@ -1286,7 +1589,7 @@ mod tests {
     /// The true-path is the background refresh loop against a live store.
     #[tokio::test]
     async fn test_health_check_cached_not_live() {
-        let storage = ObjectStorage::new("http://127.0.0.1:1", "b", "r", None, None, false);
+        let storage = ObjectStorage::new("http://127.0.0.1:1", "b", "r", None, None, false, &[]);
         assert!(!storage.health_check().await);
         storage.refresh_reachability().await;
         assert!(!storage.health_check().await);
@@ -1312,6 +1615,7 @@ mod tests {
             Some("access"),
             Some("secret"),
             false,
+            &[],
         );
         tokio::time::timeout(
             std::time::Duration::from_secs(10),
@@ -1345,6 +1649,7 @@ mod tests {
             Some("access"),
             Some("secret"),
             false,
+            &[],
         );
         storage.cached_reachable.store(true, Relaxed);
         storage
@@ -1368,7 +1673,7 @@ mod tests {
     #[tokio::test]
     async fn a_failed_size_count_leaves_reachability_alone() {
         use std::sync::atomic::Ordering::Relaxed;
-        let storage = ObjectStorage::new("http://127.0.0.1:1", "b", "r", None, None, false);
+        let storage = ObjectStorage::new("http://127.0.0.1:1", "b", "r", None, None, false, &[]);
         storage.cached_reachable.store(true, Relaxed);
         storage
             .last_refresh_unix
@@ -1383,7 +1688,7 @@ mod tests {
     #[tokio::test]
     async fn test_health_check_expires_when_refresh_stalls() {
         use std::sync::atomic::Ordering::Relaxed;
-        let storage = ObjectStorage::new("http://127.0.0.1:1", "b", "r", None, None, false);
+        let storage = ObjectStorage::new("http://127.0.0.1:1", "b", "r", None, None, false, &[]);
         let now = crate::cache_ttl::now_unix();
 
         // A since-dead refresh loop: reachable was true, but the last refresh is ancient.
@@ -1467,6 +1772,7 @@ mod tests {
             None,
             None,
             false,
+            &[],
         );
         assert_eq!(storage.backend_name(), "s3");
     }
@@ -1477,7 +1783,8 @@ mod tests {
     #[test]
     fn test_gcs_storage_creation_emulator() {
         let _lock = crate::test_env::env_lock();
-        let storage = ObjectStorage::new_gcs("test-bucket", None, Some("http://localhost:4443"));
+        let storage =
+            ObjectStorage::new_gcs("test-bucket", None, Some("http://localhost:4443"), &[]);
         assert_eq!(storage.backend_name(), "gcs");
     }
 
@@ -1486,7 +1793,7 @@ mod tests {
     #[test]
     fn test_gcs_storage_creation_default_endpoint() {
         let _lock = crate::test_env::env_lock();
-        let storage = ObjectStorage::new_gcs("test-bucket", None, None);
+        let storage = ObjectStorage::new_gcs("test-bucket", None, None, &[]);
         assert_eq!(storage.backend_name(), "gcs");
     }
 
@@ -1516,6 +1823,7 @@ mod tests {
             Some("access"),
             Some("secret"),
             virtual_hosted,
+            &[],
         );
         assert!(!storage.health_check().await);
         storage.refresh_reachability().await;
@@ -1548,6 +1856,7 @@ mod tests {
             Some("access"),
             Some("secret"),
             false,
+            &[],
         );
         assert!(!storage
             .size_cache_initialized
@@ -1645,7 +1954,7 @@ mod tests {
 
     fn over(store: impl ObjectStore) -> ObjectStorage {
         ObjectStorage {
-            store: Box::new(store),
+            store: crate::storage::answer::Answering::new(Box::new(store)),
             name: "s3",
             cached_total_size: std::sync::atomic::AtomicU64::new(0),
             size_cache_initialized: std::sync::atomic::AtomicBool::new(false),
@@ -1948,7 +2257,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(204))
             .mount(&server)
             .await;
-        let storage = ObjectStorage::new(&server.uri(), "b", "r", Some("a"), Some("s"), false);
+        let storage = ObjectStorage::new(&server.uri(), "b", "r", Some("a"), Some("s"), false, &[]);
         (server, storage)
     }
 
@@ -2328,6 +2637,288 @@ mod tests {
             .await
             .unwrap();
         assert!(body.is_empty());
+    }
+}
+
+/// `[tls] ca_cert` reaches the S3 and GCS clients (#1186), over a TLS store whose certificate a
+/// private CA signed.
+#[cfg(test)]
+mod ca_cert_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    // Test-only material (tests/fixtures/storage-ca): a private CA, the certificate it signed for
+    // 127.0.0.1 and localhost with its key, and a CA unrelated to both.
+    const STORE_CA: &str = include_str!("../../tests/fixtures/storage-ca/ca.pem");
+    const OTHER_CA: &str = include_str!("../../tests/fixtures/storage-ca/other-ca.pem");
+    const STORE_CERT: &str = include_str!("../../tests/fixtures/storage-ca/store.pem");
+    const STORE_KEY: &str = include_str!("../../tests/fixtures/storage-ca/store-key.pem");
+
+    /// What the store saw: HTTP requests read after a handshake, and handshakes refused.
+    #[derive(Default)]
+    struct Seen {
+        requests: AtomicUsize,
+        refused: AtomicUsize,
+    }
+
+    /// A store over TLS with [`STORE_CERT`] that answers every request 404 (`NoSuchKey`), as S3
+    /// and GCS answer a key they do not hold. Returns its `https://` address.
+    fn private_ca_store() -> (String, Arc<Seen>) {
+        use rustls::pki_types::pem::PemObject;
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from_pem_slice(STORE_CERT.as_bytes()).unwrap()],
+            PrivateKeyDer::from_pem_slice(STORE_KEY.as_bytes()).unwrap(),
+        )
+        .unwrap();
+        let config = Arc::new(config);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!(
+            "https://127.0.0.1:{}",
+            listener.local_addr().unwrap().port()
+        );
+        let seen = Arc::new(Seen::default());
+        let counts = seen.clone();
+        std::thread::spawn(move || {
+            for tcp in listener.incoming() {
+                let Ok(tcp) = tcp else { continue };
+                let (config, counts) = (config.clone(), counts.clone());
+                std::thread::spawn(move || {
+                    let connection = rustls::ServerConnection::new(config).unwrap();
+                    let mut tls = rustls::StreamOwned::new(connection, tcp);
+                    loop {
+                        let mut head = Vec::new();
+                        let mut byte = [0u8; 1];
+                        while !head.ends_with(b"\r\n\r\n") {
+                            match tls.read(&mut byte) {
+                                Ok(1) => head.push(byte[0]),
+                                Ok(_) => return,
+                                Err(_) => {
+                                    if tls.conn.is_handshaking() {
+                                        counts.refused.fetch_add(1, Ordering::SeqCst);
+                                    }
+                                    return;
+                                }
+                            }
+                        }
+                        counts.requests.fetch_add(1, Ordering::SeqCst);
+                        let body = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>NoSuchKey</Code><Message>none</Message></Error>";
+                        let answer = format!(
+                            "HTTP/1.1 404 Not Found\r\nContent-Type: application/xml\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        );
+                        if tls
+                            .write_all(answer.as_bytes())
+                            .and_then(|()| tls.flush())
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (address, seen)
+    }
+
+    fn bundle(pems: &[&str]) -> tempfile::NamedTempFile {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        for pem in pems {
+            writeln!(file, "{pem}").unwrap();
+        }
+        file
+    }
+
+    fn roots_of(pems: &[&str]) -> Vec<object_store::Certificate> {
+        let file = bundle(pems);
+        root_certificates(Some(file.path().to_str().unwrap())).unwrap()
+    }
+
+    /// A GCS key file for a store that takes no token (`disable_oauth`): the client asks for
+    /// one on every request, and the fields must be there though nothing reads them.
+    fn no_oauth_key() -> tempfile::NamedTempFile {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        write!(
+            file,
+            r#"{{"disable_oauth": true, "private_key": "unused", "private_key_id": "unused", "client_email": "nora@test"}}"#
+        )
+        .unwrap();
+        file
+    }
+
+    /// What a store said to a key it does not hold.
+    #[derive(Debug, PartialEq)]
+    enum Answer {
+        /// The store's own answer: not found.
+        NotFound,
+        /// Anything else, including no answer within a few seconds: a client that does not
+        /// trust the store retries the handshake for minutes.
+        Otherwise(String),
+    }
+
+    async fn ask(storage: &ObjectStorage) -> Answer {
+        // CANCEL-SAFETY: a read of a key; dropped at the deadline, it leaves nothing behind.
+        match tokio::time::timeout(std::time::Duration::from_secs(5), storage.get("absent")).await {
+            Ok(Err(StorageError::NotFound)) => Answer::NotFound,
+            Ok(other) => Answer::Otherwise(format!("{:?}", other.map(|_| ()))),
+            Err(_) => Answer::Otherwise("no answer".into()),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_s3_store_signed_by_a_private_ca_is_trusted_through_ca_cert() {
+        let (address, seen) = private_ca_store();
+        // The store's CA second in the bundle: every certificate of it is trusted, not the first.
+        let roots = roots_of(&[OTHER_CA, STORE_CA]);
+        assert_eq!(roots.len(), 2);
+        let storage = ObjectStorage::new(&address, "b", "r", None, None, false, &roots);
+        assert_eq!(ask(&storage).await, Answer::NotFound);
+        assert!(seen.requests.load(Ordering::SeqCst) >= 1);
+        assert_eq!(seen.refused.load(Ordering::SeqCst), 0);
+    }
+
+    /// The control: the same store without the CA is not trusted, and the store sees the
+    /// handshake refused, not a request.
+    #[tokio::test]
+    async fn an_s3_store_signed_by_a_private_ca_is_refused_without_it() {
+        let (address, seen) = private_ca_store();
+        for roots in [Vec::new(), roots_of(&[OTHER_CA])] {
+            let storage = ObjectStorage::new(&address, "b", "r", None, None, false, &roots);
+            assert_ne!(ask(&storage).await, Answer::NotFound);
+        }
+        assert_eq!(seen.requests.load(Ordering::SeqCst), 0);
+        assert!(seen.refused.load(Ordering::SeqCst) >= 1);
+    }
+
+    #[test]
+    fn a_gcs_store_signed_by_a_private_ca_is_trusted_through_ca_cert() {
+        // The GCS client reads the environment while it is built.
+        let _lock = crate::test_env::env_lock();
+        let (address, seen) = private_ca_store();
+        let key = no_oauth_key();
+        let key = key.path().to_str().unwrap();
+        let refused = ObjectStorage::new_gcs("b", Some(key), Some(&address), &[]);
+        let trusted =
+            ObjectStorage::new_gcs("b", Some(key), Some(&address), &roots_of(&[STORE_CA]));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            assert_ne!(ask(&refused).await, Answer::NotFound);
+            assert_eq!(seen.requests.load(Ordering::SeqCst), 0);
+            assert_eq!(ask(&trusted).await, Answer::NotFound);
+            assert!(seen.requests.load(Ordering::SeqCst) >= 1);
+        });
+    }
+
+    #[test]
+    fn a_bundle_that_cannot_be_trusted_is_refused_with_its_path() {
+        assert!(root_certificates(None).unwrap().is_empty());
+        let missing = root_certificates(Some("/nonexistent/ca.pem")).unwrap_err();
+        assert!(
+            matches!(missing, CaBundleError::Unreadable { .. }),
+            "{missing}"
+        );
+        assert!(
+            missing.to_string().contains("/nonexistent/ca.pem"),
+            "{missing}"
+        );
+
+        let text = bundle(&["not a certificate"]);
+        let empty = root_certificates(Some(text.path().to_str().unwrap())).unwrap_err();
+        assert!(matches!(empty, CaBundleError::Empty { .. }), "{empty}");
+
+        let broken = bundle(&[
+            STORE_CA,
+            "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----",
+        ]);
+        let invalid = root_certificates(Some(broken.path().to_str().unwrap())).unwrap_err();
+        assert!(matches!(invalid, CaBundleError::Anchor { .. }), "{invalid}");
+
+        // A key is not a certificate: a bundle of the key alone holds none.
+        let key = bundle(&[STORE_KEY]);
+        let keyonly = root_certificates(Some(key.path().to_str().unwrap())).unwrap_err();
+        assert!(matches!(keyonly, CaBundleError::Empty { .. }), "{keyonly}");
+    }
+
+    /// The roots are added to the system trust store, not put in its place.
+    #[test]
+    fn the_system_trust_store_stays() {
+        let options = trusting(streaming_client_options(), &roots_of(&[STORE_CA]));
+        assert_eq!(
+            options
+                .get_config_value(&object_store::ClientConfigKey::NoSystemCertificates)
+                .as_deref(),
+            Some("false")
+        );
+    }
+
+    /// Without a base URL the GCS client options come from the environment; adding the roots
+    /// replaces them, so they are rebuilt as `GoogleCloudStorageBuilder` reads them.
+    #[test]
+    fn gcs_options_rebuilt_from_the_environment_hold_what_the_builder_reads() {
+        use object_store::gcp::{GoogleCloudStorageBuilder, GoogleConfigKey};
+        use object_store::ClientConfigKey as K;
+        let keys = [
+            K::AllowHttp,
+            K::AllowInvalidCertificates,
+            K::ConnectTimeout,
+            K::ProxyUrl,
+            K::ProxyExcludes,
+            K::Timeout,
+            K::UserAgent,
+            K::PoolIdleTimeout,
+        ];
+        let os = |k: &str, v: &str| (std::ffi::OsString::from(k), std::ffi::OsString::from(v));
+        for env in [
+            vec![
+                os("GOOGLE_PROXY_URL", "http://proxy.example:3128"),
+                os("GOOGLE_PROXY_EXCLUDES", "metadata.google.internal"),
+                os("GOOGLE_CONNECT_TIMEOUT", "2s"),
+                os("GOOGLE_TIMEOUT", "7s"),
+                os("GOOGLE_BUCKET", "elsewhere"),
+                os("AWS_TIMEOUT", "1s"),
+                os("PATH", "/bin"),
+            ],
+            vec![os("GOOGLE_USER_AGENT", "nora-test")],
+        ] {
+            let ours = gcs_env_client_options(env.clone());
+            // What `new_gcs` holds without roots: `from_env` over this environment, plus the
+            // streaming timeout when the environment sets none.
+            let mut builder = GoogleCloudStorageBuilder::default();
+            for (key, value) in &env {
+                let key = key.to_str().unwrap();
+                if key.starts_with("GOOGLE_") {
+                    if let Ok(config_key) = key.to_ascii_lowercase().parse::<GoogleConfigKey>() {
+                        builder = builder.with_config(config_key, value.to_str().unwrap());
+                    }
+                }
+            }
+            if !env.iter().any(|(k, _)| k == "GOOGLE_TIMEOUT") {
+                builder = builder.with_config(
+                    GoogleConfigKey::Client(K::Timeout),
+                    format!("{}s", STREAM_ATTEMPT_TIMEOUT.as_secs()),
+                );
+            }
+            for key in &keys {
+                assert_eq!(
+                    ours.get_config_value(key).map(|v| v.replace(' ', "")),
+                    builder
+                        .get_config_value(&GoogleConfigKey::Client(*key))
+                        .map(|v| v.replace(' ', "")),
+                    "{key:?} for {env:?}"
+                );
+            }
+        }
     }
 }
 

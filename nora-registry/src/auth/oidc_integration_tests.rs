@@ -183,6 +183,8 @@ fn create_oidc_test_context_with(
         docker_date_walks: Default::default(),
         upstream_dates: Default::default(),
         repo_index: Arc::new(crate::repo_index::RepoIndex::new()),
+        manifest_misses: Arc::new(crate::registry::docker::MissCache::default()),
+        cache_writes: crate::cache_writes::CacheWrites::default(),
         http_client: reqwest::Client::new(),
         http_client_no_redirect: reqwest::Client::new(),
         http_client_same_origin: reqwest::Client::new(),

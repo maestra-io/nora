@@ -37,6 +37,7 @@ mod audit;
 mod auth;
 mod backup;
 mod cache_ttl;
+mod cache_writes;
 mod circuit_breaker;
 mod cleanup;
 mod config;
@@ -50,6 +51,7 @@ mod gc;
 mod hash_pin_store;
 mod health;
 mod import;
+mod log_file;
 mod log_redact;
 mod metadata_filter;
 mod metrics;
@@ -76,9 +78,11 @@ mod signing {
     pub enum RepoSigner {}
 }
 mod storage;
+mod store_answer;
 mod supervise;
 mod tokens;
 mod ui;
+mod url_userinfo;
 mod validation;
 
 #[cfg(test)]
@@ -537,6 +541,8 @@ pub struct AppState {
     pub(crate) packument_memo: Arc<packument_memo::PackumentMemo>,
     /// Upstream answers to Docker `tags/list` (R4-R09), in-memory.
     pub(crate) docker_upstream_tags: Arc<registry::docker::UpstreamTags>,
+    /// Docker tags no upstream has, for `[docker] miss_ttl` seconds (#1192).
+    pub(crate) manifest_misses: Arc<registry::docker::MissCache>,
     pub digest_store: Arc<digest_quarantine::DigestStore>,
     /// Break-glass exceptions to the docker quarantine, re-read from `[docker] quarantine_exceptions`.
     pub quarantine_exceptions: Arc<quarantine_exceptions::QuarantineExceptions>,
@@ -565,6 +571,18 @@ pub struct AppState {
     pub(crate) tasks: Arc<supervise::Supervisor>,
     /// The maintenance loop's heartbeat, which `tasks` reads.
     pub(crate) maintenance: Arc<supervise::Heartbeat>,
+    /// Cache writes running after their response; a graceful stop waits for them.
+    pub(crate) cache_writes: cache_writes::CacheWrites,
+}
+
+/// Whether a proxied answer is left uncached: the object store left the current request
+/// unanswered, and a write to it would wait behind it (#1182). One debug line per skipped key.
+fn skip_cache_write(key: &str) -> bool {
+    let skip = storage::answer::unanswered_in_this_request();
+    if skip {
+        tracing::debug!(key, "object store did not answer this request; not cached");
+    }
+    skip
 }
 
 impl AppState {
@@ -593,43 +611,71 @@ impl AppState {
     /// Guarantees that `repo_index.invalidate()` is called AFTER the write completes,
     /// avoiding the race condition where invalidation fires before the file lands on S3.
     pub fn spawn_cache(&self, registry: &'static str, key: String, data: Bytes) {
+        if skip_cache_write(&key) {
+            return;
+        }
         let storage = self.storage.clone();
         let repo_index = Arc::clone(&self.repo_index);
-        tokio::spawn(
-            std::panic::AssertUnwindSafe(async move {
-                match storage.put_bytes(&key, data).await {
-                    Ok(()) => repo_index.invalidate(registry),
-                    Err(e) => record_cache_write_error(registry, &key, &e),
-                }
-            })
-            .catch_unwind()
-            .map(|r| {
-                if let Err(e) = r {
-                    tracing::error!(panic = ?e, "background cache task panicked");
-                }
-            }),
-        );
+        self.cache_writes.spawn(registry, async move {
+            match storage.put_bytes(&key, data).await {
+                Ok(()) => repo_index.invalidate(registry),
+                Err(e) => record_cache_write_error(registry, &key, &e),
+            }
+        });
     }
 
     /// Like [`spawn_cache`], but never overwrites an existing key (immutable artifacts).
     pub fn spawn_cache_immutable(&self, registry: &'static str, key: String, data: Bytes) {
+        if skip_cache_write(&key) {
+            return;
+        }
         let storage = self.storage.clone();
         let repo_index = Arc::clone(&self.repo_index);
-        tokio::spawn(
-            std::panic::AssertUnwindSafe(async move {
-                // One create-only write: two fills of the same key cannot both land.
-                match storage.put_if_absent(&key, data).await {
-                    Ok(true) => repo_index.invalidate(registry),
-                    Ok(false) => {}
-                    Err(e) => record_cache_write_error(registry, &key, &e),
-                }
-            })
-            .catch_unwind()
-            .map(|r| {
-                if let Err(e) = r {
-                    tracing::error!(panic = ?e, "background cache task panicked");
-                }
-            }),
+        self.cache_writes.spawn(registry, async move {
+            // One create-only write: two fills of the same key cannot both land.
+            match storage.put_if_absent(&key, data).await {
+                Ok(true) => repo_index.invalidate(registry),
+                Ok(false) => {}
+                Err(e) => record_cache_write_error(registry, &key, &e),
+            }
+        });
+    }
+}
+
+/// Wait for the stopped schedulers and for the cache writes in flight, together, for at most
+/// `within`; warn of what is still running when it passes. A cache write left running is
+/// dropped with the process; storage writes are atomic, so it leaves no partial file.
+async fn finish_background_work(
+    schedulers: Vec<tokio::task::JoinHandle<()>>,
+    cache_writes: &cache_writes::CacheWrites,
+    within: std::time::Duration,
+) {
+    info!(
+        schedulers = schedulers.len(),
+        "Waiting for background schedulers and cache writes to finish ({}s timeout)...",
+        within.as_secs()
+    );
+    let schedulers_done = async {
+        // CANCEL-SAFETY: timeout wraps join_all of scheduler handles. On timeout, the
+        // JoinHandles are dropped which cancels the spawned tasks — this is intentional
+        // since we're shutting down and don't need their results.
+        tokio::time::timeout(within, futures::future::join_all(schedulers))
+            .await
+            .is_ok()
+    };
+    let (schedulers_done, writes_left) = tokio::join!(schedulers_done, cache_writes.finish(within));
+    if !schedulers_done {
+        warn!(
+            "Background schedulers did not finish within {}s, proceeding with shutdown",
+            within.as_secs()
+        );
+    }
+    if writes_left > 0 {
+        warn!(
+            cache_writes = writes_left,
+            "Cache writes still running after {}s are dropped; those artifacts are fetched \
+             from the upstream again",
+            within.as_secs()
         );
     }
 }
@@ -651,15 +697,7 @@ pub(crate) fn record_cache_write_error(registry: &str, key: &str, err: &dyn std:
 ///
 /// `http://user:pass@proxy:3128` → `http://***@proxy:3128`
 fn sanitize_proxy_url(url: &str) -> String {
-    // Try to find userinfo (anything before @ in authority)
-    if let Some(at_pos) = url.find('@') {
-        // Find the scheme separator
-        let scheme_end = url.find("://").map(|p| p + 3).unwrap_or(0);
-        if at_pos > scheme_end {
-            return format!("{}***@{}", &url[..scheme_end], &url[at_pos + 1..]);
-        }
-    }
-    url.to_string()
+    url_userinfo::masked(url).into_owned()
 }
 
 /// The outbound proxy variables reqwest reads, in the order it prefers them.
@@ -838,6 +876,28 @@ fn http_client_builder(
     }
 
     builder
+}
+
+/// The `[tls] ca_cert` certificates for the S3 or GCS client, read where a store is built so a
+/// deployment on local storage never reads them for it. A bundle that cannot be read or taken
+/// stops the start as a configuration error (#1186), through the exit that waits for the log file.
+fn storage_root_certificates(tls: &TlsConfig) -> Result<Vec<storage::RootCertificate>, Exit> {
+    match storage::root_certificates(tls.ca_cert.as_deref()) {
+        Ok(roots) => {
+            if !roots.is_empty() {
+                info!(
+                    count = roots.len(),
+                    "Object store trusts the tls.ca_cert certificates too"
+                );
+            }
+            Ok(roots)
+        }
+        Err(e) => {
+            error!(error = %e, "Cannot start with this configuration");
+            eprintln!("nora: {e}");
+            Err(Exit(config::EXIT_CONFIG))
+        }
+    }
 }
 
 /// The client that never follows a redirect, for a format whose answer depends on what each
@@ -1094,6 +1154,11 @@ pub(crate) fn request_layers(router: Router<AppState>, state: &AppState) -> Rout
             state.clone(),
             auth::auth_middleware,
         ))
+        // Outside auth, so a token or user looked up in a store that did not answer counts
+        // too; inside the panic guard, which answers its 500 as it is (#1182).
+        .layer(middleware::from_fn(
+            store_answer::unanswered_store_middleware,
+        ))
         // Outermost of these, so a panic in auth, a middleware or a handler answers 500
         // (counted by the metrics layer outside) and the panic message goes to the log only.
         .layer(tower_http::catch_panic::CatchPanicLayer::new())
@@ -1185,13 +1250,38 @@ async fn main() {
 
     // Initialize logging (JSON for server, plain for CLI commands)
     let is_server = matches!(cli.command, None | Some(Commands::Serve));
-    let _log_guard = init_logging(is_server);
+    let (log_file, log_known) = init_logging(is_server);
+    // Drains the log file when `main` returns, and when a panic unwinds it (a port already
+    // taken): every way out but an exit, which drains it itself.
+    let drained = log_file.drain_on_drop();
 
+    // The audit writer, a task the process cannot run without, ends the process from its own
+    // thread with this hook, the log file drained first, whatever the main task is doing.
+    match run(cli, is_server, log_known, log_file.exit_hook()).await {
+        Ok(()) => drop(drained),
+        Err(Exit(code)) => log_file.exit_after_logs(code),
+    }
+}
+
+/// A command that ends the process with this code (the healthcheck's 0 included). `main` ends
+/// it through [`log_file::LogFile::exit_after_logs`] instead of returning: a return waits for
+/// every blocking task of the runtime (tokio's `Runtime` drop waits for them without limit), the
+/// exit these commands always had does not.
+#[derive(Debug, PartialEq, Eq)]
+struct Exit(i32);
+
+/// The command `cli` names, up to its end: `Err` carries the code the process exits with.
+async fn run(
+    cli: Cli,
+    is_server: bool,
+    log_known: log_redact::KnownTexts,
+    exit_hook: supervise::ExitHook,
+) -> Result<(), Exit> {
     // Healthcheck is a client-side probe (Docker HEALTHCHECK) — handle it before
     // loading the full server config, which it does not need and which can abort
     // (e.g. NORA_PUBLIC_URL is required on a 0.0.0.0 bind).
     if let Some(Commands::Healthcheck { timeout_secs }) = &cli.command {
-        std::process::exit(run_healthcheck(*timeout_secs).await);
+        return Err(Exit(run_healthcheck(*timeout_secs).await));
     }
 
     let config = match Config::load() {
@@ -1200,10 +1290,15 @@ async fn main() {
             // A clean, non-retried stop: the units list EXIT_CONFIG in
             // RestartPreventExitStatus= (#1025).
             error!(error = %e, "Cannot start with this configuration");
-            eprintln!("nora: {e}");
-            std::process::exit(config::EXIT_CONFIG);
+            // stderr is not written through the log filter: the same filter, by hand.
+            eprintln!("nora: {}", log_known.redact_text(&e.to_string()));
+            return Err(Exit(config::EXIT_CONFIG));
         }
     };
+    // The userinfo of a configured upstream that the log filter cannot find by reading a URL
+    // (a password with a space, an address the parser cannot read) is masked wherever it
+    // appears from here on. SIGHUP reloads curation only, so the upstreams do not change.
+    log_known.mask_also(config.userinfo_the_filter_misses());
 
     // Initialize storage based on mode
     let storage = match config.storage.mode {
@@ -1233,6 +1328,7 @@ async fn main() {
                 expose_opt(&config.storage.s3_secret_key),
                 config.storage.s3_credentials_dir.as_deref(),
                 config.storage.s3_virtual_hosted,
+                &storage_root_certificates(&config.tls)?,
             )
         }
         StorageMode::Gcs => {
@@ -1248,20 +1344,22 @@ async fn main() {
                 &config.storage.bucket,
                 config.storage.gcs_service_account_path.as_deref(),
                 config.storage.gcs_base_url.as_deref(),
+                &storage_root_certificates(&config.tls)?,
             )
         }
     };
+    storage.set_answer_timeout(config.storage.answer_timeout());
 
     // Dispatch to command
     match cli.command {
         None | Some(Commands::Serve) => {
             // Boxed: the server's start future is past clippy's large-future bound.
-            Box::pin(run_server(config, storage)).await;
+            Box::pin(run_server(config, storage, exit_hook)).await?;
         }
         Some(Commands::Backup { output }) => {
             if let Err(e) = backup::create_backup(&storage, &output).await {
                 error!("Backup failed: {}", e);
-                std::process::exit(1);
+                return Err(Exit(1));
             }
         }
         Some(Commands::Restore {
@@ -1270,17 +1368,20 @@ async fn main() {
         }) => {
             if let Err(e) = backup::restore_backup(&storage, &input, include_tokens).await {
                 error!("Restore failed: {}", e);
-                std::process::exit(1);
+                return Err(Exit(1));
             }
         }
         Some(Commands::Gc { apply }) => {
             let dry_run = !apply;
             let cli_publish_locks: PublishLocks = Arc::new(parking_lot::Mutex::new(HashMap::new()));
             // Proxy-cache eviction must know the internal namespaces it never evicts.
-            let curation = build_curation_engine(&config).unwrap_or_else(|e| {
-                error!("GC: {}", e);
-                std::process::exit(1);
-            });
+            let curation = match build_curation_engine(&config) {
+                Ok(curation) => curation,
+                Err(e) => {
+                    error!("GC: {}", e);
+                    return Err(Exit(1));
+                }
+            };
             // Grace applies to manual GC too: `nora gc --apply` is often run while
             // traffic is live, when in-flight pushes are most likely (#584).
             let result = gc::run_gc(
@@ -1360,7 +1461,7 @@ async fn main() {
                 println!("\nNote: GC does not scan: {}", parts.join(", "));
             }
             if result.docker_mark_failed {
-                std::process::exit(1);
+                return Err(Exit(1));
             }
         }
         Some(Commands::RetentionPlan) => {
@@ -1429,7 +1530,7 @@ async fn main() {
                 // Real deletions rebuild rpm/deb indexes — sign them with the
                 // same key the server would, or clients start failing
                 // verification after a CLI retention pass.
-                let signer = build_signer(&config, &config.enabled_registries());
+                let signer = build_signer(&config, &config.enabled_registries())?;
                 let result = retention::run_retention(
                     &storage,
                     &cli_publish_locks,
@@ -1449,7 +1550,8 @@ async fn main() {
                 }
                 println!("  Bytes freed:        {}", result.bytes_freed);
                 if result.planned > 0 {
-                    let audit = AuditLog::new(&config.storage.path, config.audit.mode.clone());
+                    let audit =
+                        AuditLog::new(&config.storage.path, config.audit.mode.clone(), exit_hook);
                     audit.log(audit::AuditEntry::new(
                         "retention-apply",
                         "cli",
@@ -1482,7 +1584,7 @@ async fn main() {
             if let Err(e) = mirror::run_mirror(format, &registry, concurrency, json, &client).await
             {
                 error!("Mirror failed: {}", e);
-                std::process::exit(1);
+                return Err(Exit(1));
             }
         }
         Some(Commands::Migrate {
@@ -1501,15 +1603,17 @@ async fn main() {
                     expose_opt(&config.storage.s3_secret_key),
                     config.storage.s3_credentials_dir.as_deref(),
                     config.storage.s3_virtual_hosted,
+                    &storage_root_certificates(&config.tls)?,
                 ),
                 "gcs" => Storage::new_gcs(
                     &config.storage.bucket,
                     config.storage.gcs_service_account_path.as_deref(),
                     config.storage.gcs_base_url.as_deref(),
+                    &storage_root_certificates(&config.tls)?,
                 ),
                 _ => {
                     error!("Invalid source: '{}'. Use 'local', 's3', or 'gcs'", from);
-                    std::process::exit(1);
+                    return Err(Exit(1));
                 }
             };
 
@@ -1523,21 +1627,23 @@ async fn main() {
                     expose_opt(&config.storage.s3_secret_key),
                     config.storage.s3_credentials_dir.as_deref(),
                     config.storage.s3_virtual_hosted,
+                    &storage_root_certificates(&config.tls)?,
                 ),
                 "gcs" => Storage::new_gcs(
                     &config.storage.bucket,
                     config.storage.gcs_service_account_path.as_deref(),
                     config.storage.gcs_base_url.as_deref(),
+                    &storage_root_certificates(&config.tls)?,
                 ),
                 _ => {
                     error!("Invalid destination: '{}'. Use 'local', 's3', or 'gcs'", to);
-                    std::process::exit(1);
+                    return Err(Exit(1));
                 }
             };
 
             if from == to {
                 error!("Source and destination cannot be the same");
-                std::process::exit(1);
+                return Err(Exit(1));
             }
 
             let options = migrate::MigrateOptions {
@@ -1547,7 +1653,7 @@ async fn main() {
 
             if let Err(e) = migrate::migrate(&source, &dest, options).await {
                 error!("Migration failed: {}", e);
-                std::process::exit(1);
+                return Err(Exit(1));
             }
         }
         Some(Commands::Nuget {
@@ -1574,42 +1680,37 @@ async fn main() {
             }
             Err(e) => {
                 error!("nuget rebuild failed: {e}");
-                std::process::exit(1);
+                return Err(Exit(1));
             }
         },
         Some(Commands::Curation { action }) => match action {
             CurationCommand::Validate { file } => {
-                run_curation_validate(&file);
+                run_curation_validate(&file)?;
             }
             CurationCommand::Explain { package } => {
-                run_curation_explain(&config, &package);
+                run_curation_explain(&config, &package)?;
             }
         },
         Some(Commands::Import { action }) => {
             if let Err(e) = import::run(action, &storage, &config).await {
                 error!("Import failed: {}", e);
-                std::process::exit(1);
+                return Err(Exit(1));
             }
         }
         Some(Commands::MigrateDockerKeys { dry_run }) => {
-            let namespace = config
-                .docker
-                .upstreams
-                .first()
-                .map(|u| u.resolved_namespace())
-                .unwrap_or_else(|| "docker.io".to_string());
+            let namespaces = docker_key_migration::upstream_namespaces(&config.docker);
 
             if config.docker.upstreams.len() > 1 {
                 warn!(
-                    namespace = %namespace,
+                    namespaces = ?namespaces,
                     upstream_count = config.docker.upstreams.len(),
-                    "Multiple Docker upstreams configured; using first upstream namespace for migration"
+                    "Multiple Docker upstreams configured; legacy keys move under the first upstream's namespace, copies under every upstream's namespace are kept"
                 );
             }
 
             match docker_key_migration::migrate_docker_keys(
                 &storage,
-                &namespace,
+                &namespaces,
                 docker_key_migration::MigrateDockerKeysOptions { dry_run },
             )
             .await
@@ -1617,12 +1718,12 @@ async fn main() {
                 Ok(stats) => {
                     if stats.failed > 0 {
                         error!("{} keys failed to migrate", stats.failed);
-                        std::process::exit(1);
+                        return Err(Exit(1));
                     }
                 }
                 Err(e) => {
                     error!("Docker key migration failed: {}", e);
-                    std::process::exit(1);
+                    return Err(Exit(1));
                 }
             }
         }
@@ -1630,7 +1731,7 @@ async fn main() {
             let expected = expected.to_ascii_lowercase();
             if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
                 error!("--expected must be a 64-character hex SHA-256");
-                std::process::exit(2);
+                return Err(Exit(2));
             }
             match storage.repin(&key, &expected, yes).await {
                 Ok(storage::RepinOutcome::DiskMismatch { disk, expected }) => {
@@ -1640,7 +1741,7 @@ async fn main() {
                         expected = %expected,
                         "re-pin refused: on-disk bytes do not match --expected — the artifact is corrupt. Restore it from backup, then re-pin."
                     );
-                    std::process::exit(1);
+                    return Err(Exit(1));
                 }
                 Ok(storage::RepinOutcome::AlreadyPinned { hash }) => {
                     println!("Pin already matches {hash} — nothing to do.");
@@ -1666,14 +1767,15 @@ async fn main() {
                 }
                 Err(e) => {
                     error!(key = %key, "re-pin failed: {}", e);
-                    std::process::exit(1);
+                    return Err(Exit(1));
                 }
             }
         }
-        // Handled before storage init by the early dispatch above; the process
-        // has already exited by the time control would reach here.
+        // Handled before storage init by the early dispatch above; the command
+        // has already returned by the time control would reach here.
         Some(Commands::Healthcheck { .. }) => unreachable!(),
     }
+    Ok(())
 }
 
 /// Build the repository index signer (#128). `None` disables signing:
@@ -1686,13 +1788,13 @@ async fn main() {
 fn build_signer(
     config: &config::Config,
     enabled: &std::collections::HashSet<RegistryType>,
-) -> Option<Arc<signing::RepoSigner>> {
+) -> Result<Option<Arc<signing::RepoSigner>>, Exit> {
     if !enabled.contains(&RegistryType::Rpm) && !enabled.contains(&RegistryType::Deb) {
-        return None;
+        return Ok(None);
     }
     if !config.signing.enabled {
         info!("repository index signing disabled by config");
-        return None;
+        return Ok(None);
     }
     let path = if !config.signing.key_path.is_empty() {
         std::path::PathBuf::from(&config.signing.key_path)
@@ -1703,7 +1805,7 @@ fn build_signer(
             "repository index signing disabled: storage is not local and signing.key_path \
              is not set (NORA_SIGNING_KEY_PATH)"
         );
-        return None;
+        return Ok(None);
     };
     match signing::RepoSigner::load_or_generate(&path) {
         Ok(signer) => {
@@ -1721,7 +1823,7 @@ fn build_signer(
                      Provision one key and mount it read-only on every replica."
                 );
             }
-            Some(Arc::new(signer))
+            Ok(Some(Arc::new(signer)))
         }
         Err(e) => {
             eprintln!("Fatal: repository index signing key error: {e}");
@@ -1732,7 +1834,7 @@ fn build_signer(
                 signing::KeyLoadError::Refused(_) => config::EXIT_CONFIG,
                 signing::KeyLoadError::Io(_) => 1,
             };
-            std::process::exit(code);
+            Err(Exit(code))
         }
     }
 }
@@ -1745,12 +1847,12 @@ fn build_signer(
     None
 }
 
-fn run_curation_validate(file: &Path) {
+fn run_curation_validate(file: &Path) -> Result<(), Exit> {
     let content = match std::fs::read_to_string(file) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("ERROR: Cannot read '{}': {}", file.display(), e);
-            std::process::exit(1);
+            return Err(Exit(1));
         }
     };
 
@@ -1761,7 +1863,7 @@ fn run_curation_validate(file: &Path) {
                 "ERROR: Unsupported blocklist version {} (expected 1)",
                 parsed.version
             );
-            std::process::exit(1);
+            return Err(Exit(1));
         }
         println!("OK: Valid blocklist — {} rules", parsed.rules.len());
         for (i, rule) in parsed.rules.iter().enumerate() {
@@ -1774,7 +1876,7 @@ fn run_curation_validate(file: &Path) {
                 rule.reason
             );
         }
-        return;
+        return Ok(());
     }
 
     // Try as allowlist
@@ -1784,7 +1886,7 @@ fn run_curation_validate(file: &Path) {
                 "ERROR: Unsupported allowlist version {} (expected 1)",
                 parsed.version
             );
-            std::process::exit(1);
+            return Err(Exit(1));
         }
         let with_integrity = parsed
             .entries
@@ -1811,7 +1913,7 @@ fn run_curation_validate(file: &Path) {
                 integrity_flag
             );
         }
-        return;
+        return Ok(());
     }
 
     eprintln!(
@@ -1819,7 +1921,7 @@ fn run_curation_validate(file: &Path) {
         file.display()
     );
     eprintln!("  Expected {{ \"version\": 1, \"rules\": [...] }} or {{ \"version\": 1, \"entries\": [...] }}");
-    std::process::exit(1);
+    Err(Exit(1))
 }
 
 /// The parts of a `registry:name@version` curation-explain spec.
@@ -1863,7 +1965,7 @@ fn parse_explain_spec(spec: &str) -> ExplainSpec {
     }
 }
 
-fn run_curation_explain(config: &Config, package_spec: &str) {
+fn run_curation_explain(config: &Config, package_spec: &str) -> Result<(), Exit> {
     let (registry, name, version) = match parse_explain_spec(package_spec) {
         ExplainSpec::Parsed {
             registry,
@@ -1872,7 +1974,7 @@ fn run_curation_explain(config: &Config, package_spec: &str) {
         } => (registry, name, version),
         ExplainSpec::NoColon => {
             eprintln!("ERROR: Expected format 'registry:name@version' (e.g., 'cargo:serde@1.0.0')");
-            std::process::exit(1);
+            return Err(Exit(1));
         }
         ExplainSpec::UnknownRegistry(registry_str) => {
             eprintln!(
@@ -1884,7 +1986,7 @@ fn run_curation_explain(config: &Config, package_spec: &str) {
                     .collect::<Vec<_>>()
                     .join(", ")
             );
-            std::process::exit(1);
+            return Err(Exit(1));
         }
     };
 
@@ -1935,7 +2037,7 @@ fn run_curation_explain(config: &Config, package_spec: &str) {
         Err(e) => {
             println!("Mode: {}", config.curation.mode);
             println!("Decision: the server refuses this configuration and does not start: {e}");
-            std::process::exit(78);
+            return Err(Exit(78));
         }
     };
 
@@ -1978,6 +2080,7 @@ fn run_curation_explain(config: &Config, package_spec: &str) {
             None => println!("Min-release-age allow: no entry matches"),
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1987,52 +2090,42 @@ mod explain_spec_tests;
 /// Initialize tracing subscriber with stdout + optional file output.
 ///
 /// When `NORA_LOG_FILE` is set, logs are duplicated to the specified file path
-/// (non-blocking for the server, written in place for a command). The file layer uses the same format and level
-/// filter as stdout. Returns a guard that must be held for the process lifetime
-/// to ensure the non-blocking writer flushes on shutdown.
-fn init_logging(json_format: bool) -> Option<tracing_appender::non_blocking::WorkerGuard> {
+/// through a writing thread ([`log_file`]). The file layer uses the same format and level
+/// filter as stdout. The returned [`log_file::LogFile`] is how the process ends with its
+/// lines in the file: `main` drains it when it returns or unwinds, and every exit goes through it.
+/// It also returns the set of texts the log layers mask besides URLs ([`log_redact::KnownTexts`]),
+/// filled once the configuration is read.
+fn init_logging(json_format: bool) -> (log_file::LogFile, log_redact::KnownTexts) {
+    let known = log_redact::KnownTexts::default();
     let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
 
     // Optional file output via NORA_LOG_FILE
-    let file_writer = match std::env::var("NORA_LOG_FILE") {
-        Ok(path) if !path.is_empty() => open_log_file(&path),
-        _ => None,
+    let log_file = match std::env::var("NORA_LOG_FILE") {
+        Ok(path) if !path.is_empty() => open_log_file(&path).unwrap_or_default(),
+        _ => log_file::LogFile::default(),
     };
 
     // Every layer comes from `log_redact::layer`, the one that writes through the redaction:
     // stdout always, `NORA_LOG_FILE` when set, JSON for the server and text for the commands.
-    let file_filter =
-        || EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    let (file_layer, guard) = match file_writer {
-        // The server (JSON) writes the file from a worker thread, flushed when the guard drops.
-        Some(file) if json_format => {
-            let (non_blocking, guard) = tracing_appender::non_blocking(file);
-            (
-                Some(log_redact::layer(json_format, non_blocking).with_filter(file_filter())),
-                Some(guard),
-            )
-        }
-        // Maestra: a command writes each line as it logs it. Its failures end in
-        // `process::exit`, which drops no guard, so a worker thread could lose the last lines.
-        Some(file) => (
-            Some(
-                log_redact::layer(json_format, std::sync::Mutex::new(file))
-                    .with_filter(file_filter()),
-            ),
-            None,
-        ),
-        None => (None, None),
-    };
+    let file_layer = log_file.lines().map(|lines| {
+        let file_filter =
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+        log_redact::layer(json_format, lines, known.clone()).with_filter(file_filter)
+    });
     tracing_subscriber::registry()
         .with(env_filter)
-        .with(log_redact::layer(json_format, std::io::stdout))
+        .with(log_redact::layer(
+            json_format,
+            std::io::stdout,
+            known.clone(),
+        ))
         .with(file_layer)
         .init();
-    guard
+    (log_file, known)
 }
 
-/// Open a log file for appending. Creates parent directories as needed.
-fn open_log_file(path: &str) -> Option<std::fs::File> {
+/// Open a log file for writes through its thread. Creates parent directories as needed.
+fn open_log_file(path: &str) -> Option<log_file::LogFile> {
     let file_path = std::path::Path::new(path);
 
     // Create parent directories if needed
@@ -2064,7 +2157,7 @@ fn open_log_file(path: &str) -> Option<std::fs::File> {
     };
 
     eprintln!("Log file: {path}");
-    Some(file)
+    Some(log_file::LogFile::new(file))
 }
 
 /// Auth routes behind the auth and general limiters, registry routes behind the upload limiter,
@@ -2113,7 +2206,11 @@ fn rate_limited_routes<S: Clone + Send + Sync + 'static>(
 #[path = "main_tests/rate_limited_routes_tests.rs"]
 mod rate_limited_routes_tests;
 
-async fn run_server(mut config: Config, storage: Storage) {
+async fn run_server(
+    mut config: Config,
+    storage: Storage,
+    exit_hook: supervise::ExitHook,
+) -> Result<(), Exit> {
     let start_time = Instant::now();
 
     // Log rate limiting configuration
@@ -2201,7 +2298,7 @@ async fn run_server(mut config: Config, storage: Storage) {
                     "Cannot read or create the Docker token key in token storage — \
                      auth.docker_anon_pull needs it for authenticated push"
                 );
-                std::process::exit(1);
+                return Err(Exit(1));
             }
         }
     } else {
@@ -2251,7 +2348,7 @@ async fn run_server(mut config: Config, storage: Storage) {
         Err(e) => {
             error!(error = %e, "Cannot start in enforce mode");
             eprintln!("nora: cannot start in enforce mode: {e}");
-            std::process::exit(config::EXIT_CONFIG);
+            return Err(Exit(config::EXIT_CONFIG));
         }
     };
     if curation_engine.is_active() {
@@ -2382,7 +2479,7 @@ async fn run_server(mut config: Config, storage: Storage) {
             Ok(v) => Some(Arc::new(v)),
             Err(e) => {
                 error!("{}", e);
-                std::process::exit(config::EXIT_CONFIG);
+                return Err(Exit(config::EXIT_CONFIG));
             }
         }
     } else {
@@ -2403,7 +2500,7 @@ async fn run_server(mut config: Config, storage: Storage) {
     // Cancellation token for graceful shutdown of background tasks (#306). Created
     // before AppState so on-demand handlers (admin reindex warm-up) can observe it.
     let cancel_token = tokio_util::sync::CancellationToken::new();
-    let signer = build_signer(&config, &enabled_registries);
+    let signer = build_signer(&config, &enabled_registries)?;
 
     let (tasks, maintenance) = supervision(&config.server);
     let state = AppState {
@@ -2423,6 +2520,7 @@ async fn run_server(mut config: Config, storage: Storage) {
             &storage_path,
             audit_mode,
             audit_rotation,
+            exit_hook,
         )),
         docker_auth: Arc::new(docker_auth),
         docker_date_walks: Default::default(),
@@ -2445,6 +2543,7 @@ async fn run_server(mut config: Config, storage: Storage) {
         blob_flights: proxy_coalesce::InflightMap::new(),
         packument_memo: Arc::default(),
         docker_upstream_tags: Arc::default(),
+        manifest_misses: Arc::new(registry::docker::MissCache::default()),
         digest_store,
         quarantine_exceptions: Default::default(),
         signer,
@@ -2456,6 +2555,7 @@ async fn run_server(mut config: Config, storage: Storage) {
         pull_stats: Arc::new(registry::docker::PullStatsAccumulator::default()),
         tasks,
         maintenance,
+        cache_writes: cache_writes::CacheWrites::default(),
     };
 
     // Initialize circuit breaker gauge to 0 (Closed) for every breaker key (#441)
@@ -2690,23 +2790,19 @@ async fn run_server(mut config: Config, storage: Storage) {
         let _ = tokio::time::timeout(drain, teleport).await;
     }
 
-    // Signal background schedulers to stop and wait for them (#306)
+    // Signal background schedulers to stop, and wait for them and for the cache writes still
+    // running after their response, together and within the same 10 s the schedulers always
+    // had (#306): the documented stop budget (drain + 10 s) does not grow.
     cancel_token.cancel();
-    if !scheduler_handles.is_empty() {
-        info!("Waiting for background schedulers to finish (10s timeout)...");
-        let join_all = futures::future::join_all(scheduler_handles);
-        // CANCEL-SAFETY: timeout wraps join_all of scheduler handles. On timeout,
-        // the JoinHandles are dropped which cancels the spawned tasks — this is
-        // intentional since we're shutting down and don't need their results.
-        if tokio::time::timeout(std::time::Duration::from_secs(10), join_all)
-            .await
-            .is_err()
-        {
-            warn!("Background schedulers did not finish within 10s, proceeding with shutdown");
-        }
-    }
+    finish_background_work(
+        scheduler_handles,
+        &state.cache_writes,
+        std::time::Duration::from_secs(10),
+    )
+    .await;
 
-    // Drain audit log — AFTER schedulers finish so their final entries are captured (#543)
+    // Drain audit log — AFTER schedulers and cache writes finish so their final entries are
+    // captured (#543)
     state.audit.shutdown().await;
 
     // Flush token last_used timestamps to disk
@@ -2718,6 +2814,7 @@ async fn run_server(mut config: Config, storage: Storage) {
         uptime_seconds = state.start_time.elapsed().as_secs(),
         "Nora shutdown complete"
     );
+    Ok(())
 }
 
 /// The passes of the periodic cleanup cycle. Retention is pushed first: it deletes expired
@@ -3086,6 +3183,121 @@ async fn maintenance_tick(state: &AppState, tick_count: u64, work: &MaintenanceW
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod cache_write_stop_tests {
+    use crate::test_helpers::{
+        body_bytes, create_test_context_with_storage_and_config, send, slow_write_storage,
+    };
+    use axum::http::{Method, StatusCode};
+    use std::time::Duration;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    /// The first write takes this long, each later one this much longer: far longer than
+    /// answering, all of them together far shorter than the stop's ceiling.
+    const WRITE: Duration = Duration::from_millis(300);
+
+    /// The stop as `main` runs it after the connections drained: no schedulers here.
+    async fn stop(state: &crate::AppState) {
+        super::finish_background_work(Vec::new(), &state.cache_writes, Duration::from_secs(10))
+            .await;
+    }
+
+    /// An npm tarball answered right before a graceful stop is in storage after it: the stop
+    /// waits for the write that runs after the response, so a restart without the upstream
+    /// still serves it.
+    #[tokio::test]
+    async fn an_npm_tarball_answered_before_a_stop_is_kept() {
+        let upstream = MockServer::start().await;
+        let packument = serde_json::json!({
+            "name": "testpkg",
+            "versions": { "1.0.0": { "dist": {
+                "tarball": format!("{}/testpkg/-/testpkg-1.0.0.tgz", upstream.uri())
+            } } },
+            "time": { "1.0.0": "2020-01-15T10:30:00.000Z" }
+        });
+        Mock::given(method("GET"))
+            .and(path("/testpkg"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(packument.to_string()))
+            .mount(&upstream)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/testpkg/-/testpkg-1.0.0.tgz"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"TGZ-BYTES".to_vec()))
+            .mount(&upstream)
+            .await;
+        let uri = upstream.uri();
+        let ctx = create_test_context_with_storage_and_config(slow_write_storage(WRITE), |c| {
+            c.npm.proxy = Some(uri)
+        });
+
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            "/npm/testpkg/-/testpkg-1.0.0.tgz",
+            "",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(&body_bytes(resp).await[..], b"TGZ-BYTES");
+        stop(&ctx.state).await;
+
+        let kept = ctx
+            .state
+            .storage
+            .get("npm/testpkg/tarballs/testpkg-1.0.0.tgz")
+            .await;
+        assert_eq!(kept.unwrap().as_ref(), b"TGZ-BYTES");
+    }
+
+    /// Both ways a handler caches through the state are waited for: `spawn_cache` and its
+    /// immutable form, which most formats use for their artifacts.
+    #[tokio::test]
+    async fn both_cache_helpers_are_waited_for() {
+        let ctx = create_test_context_with_storage_and_config(slow_write_storage(WRITE), |_| {});
+        ctx.state
+            .spawn_cache("raw", "raw/a".into(), super::Bytes::from_static(b"a"));
+        ctx.state
+            .spawn_cache_immutable("raw", "raw/b".into(), super::Bytes::from_static(b"b"));
+        stop(&ctx.state).await;
+        assert_eq!(ctx.state.storage.get("raw/a").await.unwrap().as_ref(), b"a");
+        assert_eq!(ctx.state.storage.get("raw/b").await.unwrap().as_ref(), b"b");
+    }
+
+    /// The same for an artifact cached through `spawn_cache` (Maven).
+    #[tokio::test]
+    async fn a_maven_artifact_answered_before_a_stop_is_kept() {
+        let upstream = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/com/example/lib/1.0/lib-1.0.jar"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"JAR-BYTES".to_vec()))
+            .mount(&upstream)
+            .await;
+        let uri = upstream.uri();
+        let ctx = create_test_context_with_storage_and_config(slow_write_storage(WRITE), |c| {
+            c.maven.proxies = vec![crate::config::MavenProxyEntry::Simple(uri)]
+        });
+
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            "/maven2/com/example/lib/1.0/lib-1.0.jar",
+            "",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(&body_bytes(resp).await[..], b"JAR-BYTES");
+        stop(&ctx.state).await;
+
+        let kept = ctx
+            .state
+            .storage
+            .get("maven/com/example/lib/1.0/lib-1.0.jar")
+            .await;
+        assert_eq!(kept.unwrap().as_ref(), b"JAR-BYTES");
+    }
+}
+
 #[path = "main_tests/background_task_tests.rs"]
 mod background_task_tests;
 
@@ -3611,6 +3823,80 @@ async fn print_retention_coverage(storage: &Storage, rules: &[config::RetentionR
     }
 }
 
+/// A task the process cannot run without (the audit writer) ends it at once, with 70, and with
+/// its last line in `NORA_LOG_FILE`, even while the main task is stuck inside a poll: a
+/// synchronous call on a store that does not answer. The child process below is this test binary
+/// run again on one test, so the exit ends it and not the test runner.
+#[cfg(test)]
+mod audit_exit_tests {
+    use std::time::{Duration, Instant};
+
+    /// Set in the child process only.
+    const CHILD: &str = "NORA_TEST_AUDIT_EXIT_CHILD";
+    const LAST_LINE: &str = "a task the server cannot run without died, exiting";
+
+    /// The child: logging as `main` sets it up, the audit writer's exit hook as `main` hands it
+    /// out, a panic in the writer, and a main thread blocked in a synchronous call meanwhile.
+    #[test]
+    #[ignore = "the child process of audit_exit_is_immediate_while_main_is_blocked"]
+    fn audit_exit_child() {
+        let _lock = crate::test_env::env_lock();
+        if std::env::var_os(CHILD).is_none() {
+            return;
+        }
+        let (log_file, _) = crate::init_logging(false);
+        let exit = log_file.exit_hook();
+        std::thread::spawn(move || {
+            crate::supervise::blocking("audit", &exit, || panic!("a bug in the audit writer"));
+        });
+        std::thread::sleep(Duration::from_secs(60));
+        std::process::exit(3);
+    }
+
+    #[test]
+    fn audit_exit_is_immediate_while_main_is_blocked() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("nora-file.log");
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "audit_exit_tests::audit_exit_child",
+                "--include-ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD, "1")
+            .env("NORA_LOG_FILE", &log)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break Some(status);
+            }
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let file = std::fs::read_to_string(&log).unwrap_or_default();
+        assert_eq!(
+            status.and_then(|s| s.code()),
+            Some(crate::supervise::EXIT_TASK_PANICKED),
+            "the process did not end with 70 within 20 s of the audit writer's panic"
+        );
+        assert!(
+            file.contains(LAST_LINE),
+            "NORA_LOG_FILE has no {LAST_LINE:?}: {file:?}"
+        );
+    }
+}
+
 #[cfg(test)]
 #[path = "main_tests/log_file_tests.rs"]
 mod log_file_tests;
@@ -3642,3 +3928,50 @@ mod cleanup_pass_tests;
 #[cfg(test)]
 #[path = "main_tests/cargo_name_records_before_listening.rs"]
 mod cargo_name_records_before_listening;
+
+#[cfg(test)]
+mod unanswered_cache_write_tests {
+    use crate::test_helpers::*;
+    use axum::body::Bytes;
+
+    /// A proxied answer is not cached when the store left the request unanswered: no write
+    /// is spawned to wait behind it (#1182). The control: the same call caches when the
+    /// store answered.
+    #[tokio::test]
+    async fn a_request_the_store_left_unanswered_caches_nothing() {
+        let (storage, counts) = op_counting_storage();
+        let ctx = create_test_context_with_storage(storage);
+        let ((), _) = crate::storage::answer::scope(async {
+            crate::storage::answer::note_unanswered();
+            ctx.state.spawn_cache(
+                "maven",
+                "maven/a/1/a-1.jar".into(),
+                Bytes::from_static(b"A"),
+            );
+            ctx.state.spawn_cache_immutable(
+                "maven",
+                "maven/b/1/b-1.jar".into(),
+                Bytes::from_static(b"B"),
+            );
+        })
+        .await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(counts.snapshot().get("put").copied().unwrap_or(0), 0);
+
+        let ((), _) = crate::storage::answer::scope(async {
+            ctx.state.spawn_cache(
+                "maven",
+                "maven/c/1/c-1.jar".into(),
+                Bytes::from_static(b"C"),
+            );
+        })
+        .await;
+        for _ in 0..200 {
+            if counts.snapshot().get("put").copied().unwrap_or(0) > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(counts.snapshot().get("put").copied().unwrap_or(0), 1);
+    }
+}
