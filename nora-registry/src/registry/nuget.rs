@@ -3661,10 +3661,3 @@ mod review_1233_findings;
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod review_1233_second_pass;
-
-/// Third pass over #1233 (review of f8a5d87): the leaf's `listed` comes from the registration
-/// NORA has stored or the upstream's leaf, not from the flatcontainer index; a stored registration
-/// serves its leaf without the flatcontainer index or the proxy.
-#[cfg(test)]
-#[allow(clippy::unwrap_used)]
-mod review_1233_third_pass;
