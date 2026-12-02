@@ -5545,6 +5545,7 @@ mod upload_racing_retention {
         }
     }
 
+    #[cfg(feature = "rpm")]
     fn build_rpm(name: &str, version: &str) -> Vec<u8> {
         let pkg = rpm::PackageBuilder::new(name, version, "MIT", "x86_64", "t")
             .release("1")
@@ -5583,6 +5584,7 @@ mod upload_racing_retention {
     }
 
     /// The rpm repository's primary.xml, read the way a client reads it: repomd.xml first.
+    #[cfg(feature = "rpm")]
     async fn rpm_primary(ctx: &TestContext, repo: &str) -> String {
         let repomd = text(ctx, &format!("/rpm/{repo}/repodata/repomd.xml")).await;
         let start = repomd.find("primary").unwrap();
@@ -5610,6 +5612,7 @@ mod upload_racing_retention {
     /// reads, `get` and `stat` counted); then the write goes on. Without serialization the
     /// upload may also fail its index rebuild, the sidecars deleted under it — the same defect.
     /// Both must finish within the deadline.
+    #[cfg(any(feature = "rpm", feature = "deb"))]
     async fn reupload_racing_retention(
         ctx: &TestContext,
         outage: &StorageOutage,
@@ -5669,6 +5672,7 @@ mod upload_racing_retention {
         );
     }
 
+    #[cfg(feature = "rpm")]
     async fn rpm_reupload_keeps_its_package(ctx: TestContext, outage: StorageOutage) {
         let path = "pkg-1.0-1.x86_64.rpm";
         let uri = format!("/rpm/prod/{path}");
@@ -5723,18 +5727,21 @@ mod upload_racing_retention {
         );
     }
 
+    #[cfg(feature = "rpm")]
     #[tokio::test]
     async fn rpm_reupload_during_retention_keeps_its_package_local() {
         let (ctx, outage, _dir) = local();
         rpm_reupload_keeps_its_package(ctx, outage).await;
     }
 
+    #[cfg(feature = "rpm")]
     #[tokio::test]
     async fn rpm_reupload_during_retention_keeps_its_package_object_store() {
         let (ctx, outage, _dir) = in_memory();
         rpm_reupload_keeps_its_package(ctx, outage).await;
     }
 
+    #[cfg(feature = "deb")]
     async fn deb_reupload_keeps_its_package(ctx: TestContext, outage: StorageOutage) {
         let uri = "/deb/prod/pool/pkg_1.0.deb";
         let package = "deb/prod/pool/pkg_1.0.deb";
@@ -6202,12 +6209,14 @@ mod upload_racing_retention {
         maven_redeploy_keeps_its_file(ctx).await;
     }
 
+    #[cfg(feature = "deb")]
     #[tokio::test]
     async fn deb_reupload_during_retention_keeps_its_package_local() {
         let (ctx, outage, _dir) = local();
         deb_reupload_keeps_its_package(ctx, outage).await;
     }
 
+    #[cfg(feature = "deb")]
     #[tokio::test]
     async fn deb_reupload_during_retention_keeps_its_package_object_store() {
         let (ctx, outage, _dir) = in_memory();
@@ -6216,6 +6225,7 @@ mod upload_racing_retention {
 
     /// Retention still deletes what its rule selects, on both stores, and the index stops listing
     /// it: the repository's lock it now takes does not keep it from its work.
+    #[cfg(all(feature = "rpm", feature = "deb"))]
     async fn rpm_and_deb_retention_still_delete(ctx: TestContext) {
         for v in ["1.0", "2.0"] {
             let rpm = send(
@@ -6271,12 +6281,14 @@ mod upload_racing_retention {
         );
     }
 
+    #[cfg(all(feature = "rpm", feature = "deb"))]
     #[tokio::test]
     async fn rpm_and_deb_retention_still_delete_local() {
         let (ctx, _outage, _dir) = local();
         rpm_and_deb_retention_still_delete(ctx).await;
     }
 
+    #[cfg(all(feature = "rpm", feature = "deb"))]
     #[tokio::test]
     async fn rpm_and_deb_retention_still_delete_object_store() {
         let (ctx, _outage, _dir) = in_memory();
