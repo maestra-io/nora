@@ -2,7 +2,8 @@
 # requires-python = ">=3.11"
 # dependencies = ["requests", "twine"]
 # ///
-"""Push the artifacts listed by enumerate.py from artifactory.mindbox.ru into nora.
+"""Push the artifacts listed by enumerate.py from artifactory.mindbox.ru (or nuget.org / npmjs.org for
+the public-ID and npmjs-name manifests) into nora.
 
     ART_TOKEN=... NORA_TOKEN=nra_... uv run maestra/scripts/import/import.py \
         --manifest manifest.json --state state.jsonl [--dry-run] [--packages A,B] [--limit-packages 3]
@@ -172,7 +173,11 @@ def nuget_pkg(p, st, a):
 def npm_pkg(p, st, a):
     name = p["name"]
     q = urllib.parse.quote(name, safe="@")
-    r = call(art, art_lim, "GET", f"{ART}/api/npm/npm-local/{q}")
+    # An `enumerate.py --npmjs-names` entry names its npmjs.org packument; else Artifactory npm-local.
+    if p.get("packument"):
+        r = call(pub, Limiter(20), "GET", p["packument"])
+    else:
+        r = call(art, art_lim, "GET", f"{ART}/api/npm/npm-local/{q}")
     if r.status_code != 200:
         log("npm", name, "-", "failed", detail=f"packument HTTP {r.status_code}")
         return

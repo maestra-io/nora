@@ -1,0 +1,10 @@
+# npm packages of scope @mindbox (npmjs org `mindbox`) whose source moved to maestra-io and which
+# are published to nora from there (issues-maestra#1856). `@mindbox/*` is in
+# curation.internal_namespaces, so nora lists only the versions it hosts: their npmjs versions are
+# imported once, by hand, before the first release from maestra-io (enumerate.py --npmjs-names).
+# @mindbox/ui-kit and @mindbox/frontend have no source and are not published here: nora keeps
+# serving the npmjs packument and the tarballs it cached, nothing else.
+@mindbox/quokka
+@mindbox/redux-helpers
+@mindbox/services-responses-ts
+@mindbox/mock-promises
