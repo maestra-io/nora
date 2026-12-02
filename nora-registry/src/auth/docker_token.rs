@@ -175,9 +175,50 @@ impl DockerTokens {
         mac
     }
 
+    /// Maestra: the key kept on the registry storage beside the API tokens
+    /// ([`crate::tokens::STORAGE_PREFIX`]), as the token store keeps them, so every replica
+    /// reads the same one. Created on first use with a create-only write: two replicas
+    /// starting together end up with the one that landed first.
+    pub(crate) async fn load_or_create_in(
+        storage: &crate::storage::Storage,
+    ) -> std::io::Result<Self> {
+        let key = format!("{}{KEY_FILE}", crate::tokens::STORAGE_PREFIX);
+        // The second round reads what a racing replica stored.
+        for _ in 0..2 {
+            match storage.get(&key).await {
+                Ok(bytes) => {
+                    return <[u8; KEY_LEN]>::try_from(bytes.as_ref())
+                        .map(Self::from_key)
+                        .map_err(|_| {
+                            std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                format!("{key} holds {} bytes, not {KEY_LEN}", bytes.len()),
+                            )
+                        });
+                }
+                Err(crate::storage::StorageError::NotFound) => {}
+                Err(e) => return Err(std::io::Error::other(e.to_string())),
+            }
+            let mut fresh = [0u8; KEY_LEN];
+            rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut fresh);
+            let stored = storage
+                .put_if_absent(&key, axum::body::Bytes::copy_from_slice(&fresh))
+                .await
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            if stored {
+                return Ok(Self::from_key(fresh));
+            }
+        }
+        Err(std::io::Error::other(
+            "docker token key vanished after a race",
+        ))
+    }
+
     /// The key kept in `dir`, created on first use. Created under a temporary name and
     /// hard-linked into place, so a reader never sees a partial key and two replicas starting
-    /// together on one directory end up with the same one.
+    /// together on one directory end up with the same one. Maestra: upstream's loader, kept for
+    /// its tests; the server uses [`Self::load_or_create_in`].
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn load_or_create(dir: &Path) -> std::io::Result<Self> {
         let path = dir.join(KEY_FILE);
         if let Some(tokens) = Self::read(&path)? {
@@ -907,12 +948,13 @@ mod tests {
             .unwrap();
         let auth = basic("bob", &minted.token);
         let (_, token) = token(&ctx, vec![("authorization", &auth)]).await;
-        let file = ctx
-            ._tempdir
-            .path()
-            .join("tokens")
-            .join(format!("{}.json", crate::tokens::file_id(&minted.token)));
-        std::fs::write(&file, "{ torn").unwrap();
+        // Fork: the token store lives on the registry storage; its record is torn there.
+        let record = format!(
+            "{}{}.json",
+            crate::tokens::STORAGE_PREFIX,
+            crate::tokens::file_id(&minted.token)
+        );
+        ctx.state.storage.put(&record, b"{ torn").await.unwrap();
         assert_eq!(
             with_bearer(&ctx, Method::POST, UPLOAD, &token.unwrap())
                 .await

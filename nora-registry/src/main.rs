@@ -2189,16 +2189,14 @@ async fn run_server(mut config: Config, storage: Storage) {
     };
 
     // The Docker token service under anonymous pull (#1226): its key lives beside the API
-    // tokens, so replicas sharing token_storage share it. Fail fast like the token store: a
-    // key that cannot be read or created leaves authenticated push without a token.
+    // tokens (Maestra: on the storage backend), so every replica shares it. Fail fast like the
+    // token store: a key that cannot be read or created leaves authenticated push without a token.
     let docker_tokens = if config.auth.enabled && config.auth.docker_anon_pull {
-        match auth::docker_token::DockerTokens::load_or_create(Path::new(
-            &config.auth.token_storage,
-        )) {
+        match auth::docker_token::DockerTokens::load_or_create_in(&storage).await {
             Ok(tokens) => Some(Arc::new(tokens)),
             Err(e) => {
                 error!(
-                    path = %config.auth.token_storage,
+                    path = tokens::STORAGE_PREFIX,
                     error = %e,
                     "Cannot read or create the Docker token key in token storage — \
                      auth.docker_anon_pull needs it for authenticated push"
