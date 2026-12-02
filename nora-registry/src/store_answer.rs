@@ -216,8 +216,10 @@ mod tests {
             c.maven.proxies = vec![MavenProxyEntry::Simple(url)];
         });
         let resp = ask(&ctx.app, Method::GET, "/maven2/com/ex/lib/1.0/lib-1.0.jar").await;
-        assert_eq!(resp.status(), StatusCode::OK);
-        assert_eq!(&body_bytes(resp).await[..], b"JAR");
+        // Fork policy (#12): a proxy whose cache read fails answers a retryable 503, never
+        // the upstream's copy past a cache it could not read.
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(resp.headers()[header::RETRY_AFTER], "10");
         tokio::time::sleep(ANSWER).await;
         assert_eq!(writes_to(&store).await, 0, "a write went to the store");
 

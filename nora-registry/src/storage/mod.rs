@@ -1863,10 +1863,11 @@ mod tests {
             .list_with_meta_as_read("npm/@scope/pkg/tarballs/")
             .await
             .unwrap();
-        assert!(listed.older.is_some(), "an S3 store keeps the older form");
+        // Fork policy R4-P11: no read falls back to the `_at_` form, so it is never listed.
+        assert!(listed.older.is_none(), "no older form is listed");
         assert!(
-            count("list_with_meta", "ok") >= ok + 2,
-            "both listings counted"
+            count("list_with_meta", "ok") >= ok + 1,
+            "the listing is counted"
         );
 
         let listed = storage
@@ -1875,7 +1876,8 @@ mod tests {
             .unwrap();
         assert!(listed.older.is_none(), "no `@`: no older form, not asked");
 
-        outage.fail_older_listings_of("npm/@scope/pkg/tarballs/");
+        // Fork policy R4-P11: no older listing to refuse, so the listing itself is refused.
+        outage.fail_listings_of("npm/@scope/pkg/tarballs/");
         let error = count("list_with_meta", "error");
         assert!(storage
             .list_with_meta_as_read("npm/@scope/pkg/tarballs/")

@@ -57,8 +57,11 @@ where
     let mut n = 1;
     loop {
         match attempt().await {
+            // A store the answer timeout gave up on (#1182) is not asked again either.
             Err(e)
-                if n < GET_BODY_ATTEMPTS && !matches!(e, object_store::Error::NotFound { .. }) =>
+                if n < GET_BODY_ATTEMPTS
+                    && !matches!(e, object_store::Error::NotFound { .. })
+                    && !super::answer::is_unanswered(&e) =>
             {
                 tracing::warn!(error = %e, attempt = n, "object store get failed, retrying");
                 n += 1;

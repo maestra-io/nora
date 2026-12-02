@@ -86,6 +86,11 @@ impl From<Unanswered> for object_store::Error {
 /// The `store` name of the errors made here, to tell them from the store's own.
 const STORE: &str = "answer";
 
+/// Whether `error` was made here: the store was not waited for or not asked.
+pub(crate) fn is_unanswered(error: &object_store::Error) -> bool {
+    matches!(error, object_store::Error::Generic { store, .. } if *store == STORE)
+}
+
 /// Why the store was not waited for or not asked, when `error` was made here; otherwise
 /// `error` back, as the store gave it.
 pub fn unanswered_of(error: object_store::Error) -> Result<Unanswered, object_store::Error> {
@@ -493,9 +498,11 @@ mod tests {
             storage.put("raw/d.txt", b"x", ""),
         )
         .await;
+        // Fork policy: the fork's own bound (BODY_OP_TIMEOUT) ends the write the store never
+        // answers; it reached the store, so it is not refused here.
         assert!(
-            let_through.is_err(),
-            "the write was not let through to the store"
+            matches!(&let_through, Ok(Err(StorageError::Network(e))) if e.contains("request exceeded")),
+            "the write was not let through to the store: {let_through:?}"
         );
     }
 
@@ -509,7 +516,12 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(3600), storage.get("raw/a.txt")).await
         })
         .await;
-        assert!(waited.is_err());
+        // Fork policy: the fork's own bound (BODY_OP_TIMEOUT) still ends the read; the answer
+        // timeout adds nothing to it.
+        assert!(
+            matches!(&waited, Ok(Err(StorageError::Network(e))) if e.contains("request exceeded")),
+            "{waited:?}"
+        );
         assert!(!unanswered);
     }
 }
