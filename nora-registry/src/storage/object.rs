@@ -467,6 +467,8 @@ impl ObjectStorage {
     /// [`ObjectStorage::new`] plus `credentials_dir` (Maestra fork): when set, the
     /// S3 credentials are read from files in that directory and re-read as they
     /// rotate (see [`DirCredentialProvider`]), taking precedence over the static keys.
+    // The fork's credentials dir and upstream's CA roots (#1269) are both S3 options.
+    #[allow(clippy::too_many_arguments)]
     pub fn new_s3(
         s3_url: &str,
         bucket: &str,
