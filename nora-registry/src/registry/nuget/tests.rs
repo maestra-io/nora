@@ -306,8 +306,8 @@ fn every_resource_resolves_by_a_type_the_client_knows() {
     ] {
         assert_eq!(resolve(known), Some(id.as_str()), "{known:?}");
     }
-    // 3.5.0 promises the packageType filter, which the local search does not apply.
-    assert!(!resources.iter().any(|(t, _)| t.ends_with("/3.5.0")));
+    // Fork: the hosted search applies the packageType filter, so `/3.5.0` is listed too.
+    assert!(resources.iter().any(|(t, _)| t.ends_with("/3.5.0")));
 }
 
 /// The whole index, type by type: what a client is told is a reviewed artifact.

@@ -1647,10 +1647,6 @@ fn known_keys_are_not_listed() {
             proxy_auth = "u:p"  # secret
             github_token = "t"  # secret
             proxies = [{ url = "https://composer.example", auth = "u:p" }]  # secret
-            [composer]
-            proxy_auth = "u:p"  # secret
-            github_token = "t"  # secret
-            proxies = [{ url = "https://composer.example", auth = "u:p" }]  # secret
             [rpm.proxies]
             fedora = { url = "https://rpm.example", auth = "u:p" }  # secret
         "#;

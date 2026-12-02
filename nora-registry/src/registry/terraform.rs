@@ -4144,10 +4144,11 @@ mod integration_tests {
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 
-    /// A module with no stored source address is a 404; a store that cannot read the address
-    /// is a retryable 503, not "no such module".
+    /// A module with no stored source address asks the upstream's download endpoint again
+    /// (#1150; unreachable here: 502); a store that cannot read the address is a retryable 503,
+    /// not "no such module".
     #[tokio::test]
-    async fn an_unreadable_source_url_is_503_and_a_missing_one_404() {
+    async fn an_unreadable_source_url_is_503_and_a_missing_one_asks_the_upstream() {
         let (storage, outage) = crate::test_helpers::outage_storage();
         let ctx =
             crate::test_helpers::create_test_context_with_storage_and_config(storage, |cfg| {
@@ -4156,7 +4157,7 @@ mod integration_tests {
             });
         let path = "/terraform/v1/modules/download/acme/vpc/aws/1.0.0/source";
         let missing = send(&ctx.app, Method::GET, path, "").await;
-        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        assert_eq!(missing.status(), StatusCode::BAD_GATEWAY);
 
         ctx.state
             .storage

@@ -70,17 +70,18 @@ fn every_corpus_accepted_file_name_is_accepted() {
 /// A multipart upload form (`:action`, `name`, `version`, `content`) as `twine` posts it.
 fn upload_form(name: &str) -> (String, Vec<u8>) {
     let b = "NORA-URL-FOLD-BOUNDARY";
-    let form = format!(
+    let head = format!(
         "--{b}\r\nContent-Disposition: form-data; name=\":action\"\r\n\r\nfile_upload\r\n\
 --{b}\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\n{name}\r\n\
 --{b}\r\nContent-Disposition: form-data; name=\"version\"\r\n\r\n1.0.0\r\n\
 --{b}\r\nContent-Disposition: form-data; name=\"content\"; filename=\"evil-1.0.0.tar.gz\"\r\n\
-Content-Type: application/octet-stream\r\n\r\nx\r\n--{b}--\r\n"
+Content-Type: application/octet-stream\r\n\r\n"
     );
-    (
-        format!("multipart/form-data; boundary={b}"),
-        form.into_bytes(),
-    )
+    // Fork: an upload is checked to be the archive its name says.
+    let mut form = head.into_bytes();
+    form.extend(crate::test_helpers::pypi_dist("evil-1.0.0.tar.gz", b"x"));
+    form.extend(format!("\r\n--{b}--\r\n").into_bytes());
+    (format!("multipart/form-data; boundary={b}"), form)
 }
 
 /// An upload whose project name holds a byte the upstream URL drops or cuts at is refused
@@ -108,7 +109,10 @@ async fn upload_name_with_a_smuggled_byte_is_refused() {
 
 #[tokio::test]
 async fn upload_legitimate_name_is_accepted() {
-    let ctx = crate::test_helpers::create_test_context();
+    // Fork policy: PyPI hosts only names under `curation.internal_namespaces` (409 otherwise).
+    let ctx = crate::test_helpers::create_test_context_with_config(|cfg| {
+        cfg.curation.internal_namespaces = vec!["evil".to_string()];
+    });
     let (ctype, body) = upload_form("evil");
     let resp = crate::test_helpers::send_with_headers(
         &ctx.app,

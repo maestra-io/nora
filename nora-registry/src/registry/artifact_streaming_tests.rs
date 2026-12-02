@@ -86,7 +86,8 @@ const CASES: &[Case] = &[
         ranged: true,
     },
     Case {
-        upstream: "/big.zip",
+        // Named as requested: a provider file is fetched only under the name its metadata gives (#1248).
+        upstream: "/big/terraform-provider-big_1.0.0_linux_amd64.zip",
         request:
             "/terraform/v1/providers/download/acme/big/1.0.0/terraform-provider-big_1.0.0_linux_amd64.zip",
         key: "terraform/download/acme/big/1.0.0/terraform-provider-big_1.0.0_linux_amd64.zip",
@@ -96,7 +97,7 @@ const CASES: &[Case] = &[
         },
         seed: Some((
             "terraform/providers/acme/big/1.0.0/linux_amd64.json",
-            |uri| serde_json::json!({ "_nora_upstream_url": format!("{uri}/big.zip") }).to_string(),
+            |uri| serde_json::json!({ "_nora_upstream_url": format!("{uri}/big/terraform-provider-big_1.0.0_linux_amd64.zip") }).to_string(),
         )),
         ranged: true,
     },
@@ -499,7 +500,7 @@ async fn terraform_downloads_of_another_url_do_not_share_an_upstream_fetch() {
     let asked = std::sync::Arc::new(tokio::sync::Notify::new());
     let signal = std::sync::Arc::clone(&asked);
     Mock::given(method("GET"))
-        .and(path("/old.zip"))
+        .and(path("/old/terraform-provider-big_1.0.0_linux_amd64.zip"))
         .respond_with(move |_: &wiremock::Request| {
             signal.notify_one();
             ResponseTemplate::new(404).set_delay(std::time::Duration::from_secs(5))
@@ -507,7 +508,7 @@ async fn terraform_downloads_of_another_url_do_not_share_an_upstream_fetch() {
         .mount(&server)
         .await;
     Mock::given(method("GET"))
-        .and(path("/new.zip"))
+        .and(path("/new/terraform-provider-big_1.0.0_linux_amd64.zip"))
         .respond_with(ResponseTemplate::new(200).set_body_bytes(b"new".to_vec()))
         .mount(&server)
         .await;
@@ -526,7 +527,10 @@ async fn terraform_downloads_of_another_url_do_not_share_an_upstream_fetch() {
         "/terraform/v1/providers/download/acme/big/1.0.0/terraform-provider-big_1.0.0_linux_amd64.zip";
     ctx.state
         .storage
-        .put(meta, seed("old.zip").as_bytes())
+        .put(
+            meta,
+            seed("old/terraform-provider-big_1.0.0_linux_amd64.zip").as_bytes(),
+        )
         .await
         .unwrap();
     let app = ctx.app.clone();
@@ -536,7 +540,10 @@ async fn terraform_downloads_of_another_url_do_not_share_an_upstream_fetch() {
         .expect("the old URL's fetch reached the upstream");
     ctx.state
         .storage
-        .put(meta, seed("new.zip").as_bytes())
+        .put(
+            meta,
+            seed("new/terraform-provider-big_1.0.0_linux_amd64.zip").as_bytes(),
+        )
         .await
         .unwrap();
     let new = tokio::time::timeout(

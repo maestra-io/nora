@@ -1371,22 +1371,27 @@ mod integration_tests {
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
         assert_eq!(packages().await, before);
 
-        // Keys written out of band: a repo and a package name with a line feed.
-        ctx.state
+        // Keys written out of band: a repo and a package name with a line feed. Storage refuses
+        // such a key since upstream 1.4.5 (#1249), so they are written to its directory directly,
+        // as an older release could have left them.
+        assert!(ctx
+            .state
             .storage
             .put("deb/lab\nx/a.deb", &build_test_deb("other", "1.0"))
             .await
-            .unwrap();
+            .is_err());
+        let out_of_band = |key: &str, data: Vec<u8>| {
+            let file = ctx._tempdir.path().join(key);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, data).unwrap();
+        };
+        out_of_band("deb/lab\nx/a.deb", build_test_deb("other", "1.0"));
         let resp = send(&ctx.app, Method::POST, "/deb/lab%0Ax/-/reindex", "").await;
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-        ctx.state
-            .storage
-            .put(
-                "deb/myrepo/pool/c.deb\n\nPackage: forged\nVersion: 99.0\nArchitecture: amd64\nX: y.deb",
-                &build_test_deb("carrier", "1.0"),
-            )
-            .await
-            .unwrap();
+        out_of_band(
+            "deb/myrepo/pool/c.deb\n\nPackage: forged\nVersion: 99.0\nArchitecture: amd64\nX: y.deb",
+            build_test_deb("carrier", "1.0"),
+        );
         let resp = send(&ctx.app, Method::POST, "/deb/myrepo/-/reindex", "").await;
         assert_eq!(resp.status(), StatusCode::OK);
         let after = packages().await;

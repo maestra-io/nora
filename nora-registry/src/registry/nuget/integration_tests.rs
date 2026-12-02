@@ -2292,7 +2292,11 @@ async fn test_autocomplete_no_upstream_returns_empty() {
         "",
     )
     .await;
-    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_bytes(resp).await;
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["totalHits"].as_u64().unwrap(), 0);
+    assert!(json["data"].as_array().unwrap().is_empty());
 }
 
 /// Nothing local matches and the autocomplete host is unreachable: 503, not an empty
@@ -2313,11 +2317,7 @@ async fn test_autocomplete_unreachable_upstream_with_nothing_local_is_503() {
         "",
     )
     .await;
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = body_bytes(resp).await;
-    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(json["totalHits"].as_u64().unwrap(), 0);
-    assert!(json["data"].as_array().unwrap().is_empty());
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
 }
 
 #[tokio::test]

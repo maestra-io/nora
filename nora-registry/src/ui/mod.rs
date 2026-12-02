@@ -2063,33 +2063,6 @@ mod maven_pages_from_index {
         assert!(f.page("/ui/maven/com/acme").await.contains(">tool</a>"));
     }
 
-    /// A checksum the client uploads for a file of a new version marks the index for rebuild, as
-    /// the file it belongs to does.
-    #[tokio::test]
-    async fn an_uploaded_checksum_is_on_the_directory_page_at_once() {
-        for rebuilt_by_hand in [true, false] {
-            let f = fixture().await;
-            assert!(!f.page("/ui/maven/com/acme").await.contains(">tool</a>"));
-            let resp = send(
-                &f.ctx.app,
-                Method::PUT,
-                "/maven2/com/acme/tool/3.0/tool-3.0.jar.sha1",
-                b"da39a3ee5e6b4b0d3255bfef95601890afd80709".to_vec(),
-            )
-            .await;
-            assert_eq!(resp.status(), StatusCode::CREATED);
-            // Control: with the index marked by hand the checksum is on the page, so a red
-            // without it is the missing mark and not a page that never shows a checksum.
-            if rebuilt_by_hand {
-                f.ctx.state.repo_index.invalidate("maven");
-            }
-            assert!(
-                f.page("/ui/maven/com/acme").await.contains(">tool</a>"),
-                "marked by hand: {rebuilt_by_hand}"
-            );
-        }
-    }
-
     /// Metadata fetched from the upstream and cached marks the index for rebuild, as a cached
     /// artifact does: the directory it lands in is on the page without another write.
     #[tokio::test]

@@ -182,10 +182,17 @@ async fn uncached_endpoints_are_served_as_the_upstream_sends_them() {
     let uri = server.uri();
     let ctx = create_test_context_with_config(move |cfg| cfg.npm.proxy = Some(uri));
 
-    let (content_type, tags) = get(&ctx, "/npm/-/package/pnpm/dist-tags").await;
-    assert_eq!(tags["latest"], "10.17.1", "{tags}");
-    assert!(tags.get("versions").is_none(), "{tags}");
-    assert_eq!(content_type, "application/json");
+    // Fork policy: `-/package/<name>/dist-tags` answers a published package's tags only and
+    // never asks an upstream (404 here), so only the search is the upstream's answer.
+    let resp = send_with_headers(
+        &ctx.app,
+        Method::GET,
+        "/npm/-/package/pnpm/dist-tags",
+        vec![("accept", INSTALL_V1)],
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 
     let (content_type, found) = get(&ctx, "/npm/-/v1/search?text=pnpm").await;
     assert_eq!(found["total"], 1, "{found}");
