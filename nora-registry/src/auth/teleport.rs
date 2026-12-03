@@ -848,7 +848,8 @@ AJvDZc4Bbdm5PNsOvQZYEIacnJLnu7vP0RqnkhSbTJ0lRhSmCMjFDCjQ
         // JS path: JSON, never cached, a write token owned by alice.
         let resp = mint(&alice, "write", js.clone()).await;
         assert_eq!(resp.status(), StatusCode::OK);
-        assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-store");
+        // `shared_cache_policy` (GHSA-x5jx-6r5j-hjj9) adds `private` to an authenticated answer.
+        assert_eq!(resp.headers()[header::CACHE_CONTROL], "private, no-store");
         let v: serde_json::Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
         let token = v["token"].as_str().unwrap();
         let (owner, role) = ctx
@@ -871,7 +872,8 @@ AJvDZc4Bbdm5PNsOvQZYEIacnJLnu7vP0RqnkhSbTJ0lRhSmCMjFDCjQ
         // JS-free fallback: same-origin native post answers the filled page once.
         let resp = mint(&alice, "read", vec![("sec-fetch-site", "same-origin")]).await;
         assert_eq!(resp.status(), StatusCode::OK);
-        assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-store");
+        // `shared_cache_policy` (GHSA-x5jx-6r5j-hjj9) adds `private` to an authenticated answer.
+        assert_eq!(resp.headers()[header::CACHE_CONTROL], "private, no-store");
         let html = String::from_utf8(body_bytes(resp).await.to_vec()).unwrap();
         assert!(html.contains("data-token-slot data-filled>nra_"));
         // Cross-site or header-less native posts stay refused (CSRF).

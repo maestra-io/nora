@@ -17,6 +17,25 @@ async fn silent() -> MockServer {
     s
 }
 
+/// Fork (R2-27, `UpstreamIndex::Failed`): a proxied project's index answers from its stored
+/// upstream copy, never from the local files alone (a 5xx without one). A proxy fill stores the
+/// copy with the file; here it is past `metadata_ttl = 0`, so every request asks the upstream.
+async fn seed_index_copy(ctx: &crate::test_helpers::TestContext) {
+    let copy = vec![nora_registry::pypi_files::FileEntry {
+        filename: CACHED.to_string(),
+        url: Some(format!("https://files.invalid/{CACHED}")),
+        ..Default::default()
+    }];
+    ctx.state
+        .storage
+        .put(
+            &format!("pypi/six/{}", super::UPSTREAM_INDEX_FILE),
+            &serde_json::to_vec(&copy).unwrap(),
+        )
+        .await
+        .unwrap();
+}
+
 async fn cache_proxied(ctx: &crate::test_helpers::TestContext) {
     ctx.state
         .storage
@@ -32,8 +51,10 @@ async fn a_cached_index_answers_within_one_timeout_when_the_upstream_is_silent()
     let ctx = create_test_context_with_config(move |cfg| {
         cfg.pypi.proxy = Some(uri);
         cfg.pypi.proxy_timeout = 2;
+        cfg.pypi.metadata_ttl = 0;
     });
     cache_proxied(&ctx).await;
+    seed_index_copy(&ctx).await;
     for accept in ["text/html", "application/vnd.pypi.simple.v1+json"] {
         let start = Instant::now();
         let resp = send_with_headers(
@@ -65,8 +86,10 @@ async fn the_cached_wait_bounds_the_answer_below_proxy_timeout() {
         cfg.pypi.proxy = Some(uri);
         cfg.pypi.proxy_timeout = 30;
         cfg.pypi.cached_index_wait = 1;
+        cfg.pypi.metadata_ttl = 0;
     });
     cache_proxied(&ctx).await;
+    seed_index_copy(&ctx).await;
     let start = Instant::now();
     let resp = send_with_headers(
         &ctx.app,

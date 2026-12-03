@@ -1,6 +1,11 @@
 //! An upload makes the project NORA's own (variant A): from it on, the index, the dates and the
 //! downloads of the name come from the uploaded files only, and a proxy-cache write that was
 //! already on its way does not replace an uploaded file.
+//!
+//! Fork (A101): an upload of a name an upstream lists is a 409, so in these tests the upstream
+//! lists the name only after the upload, or no longer by the time of it (`metadata_ttl = 0` and
+//! the listing withdrawn once the download asked for the file); B11: an uploaded file is a real
+//! archive.
 use super::local_index_cost_tests::{upload_body, BOUNDARY};
 use crate::test_helpers::{body_bytes, create_test_context_with_config, send_with_headers};
 use axum::http::{Method, StatusCode};
@@ -11,9 +16,20 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 const OPERATOR_WHEEL: &str = "corp_lib-1.0.0-py3-none-any.whl";
 const UPSTREAM_WHEEL: &str = "corp_lib-2.0.0-py3-none-any.whl";
 
-async fn upload(app: &axum::Router, filename: &str, content: &[u8]) -> StatusCode {
+/// The operator's wheel: a real archive (B11), built once so every use is the same bytes.
+fn operator_wheel() -> &'static [u8] {
+    static WHEEL: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    WHEEL.get_or_init(|| {
+        super::integration_tests::wheel(
+            "corp_lib-1.0.0.dist-info",
+            "Metadata-Version: 2.1\nName: corp-lib\nVersion: 1.0.0\n",
+        )
+    })
+}
+
+async fn upload(app: &axum::Router, filename: &str) -> StatusCode {
     let content_type = format!("multipart/form-data; boundary={BOUNDARY}");
-    let body = upload_body("corp-lib", "1.0.0", filename, content);
+    let body = upload_body("corp-lib", "1.0.0", filename, operator_wheel());
     send_with_headers(
         app,
         Method::POST,
@@ -38,6 +54,16 @@ async fn file_asked(upstream: &MockServer, file: &str) {
     panic!("the download never asked the upstream for {file}");
 }
 
+/// Fork (A101): the upstream stops listing the name, so an upload may claim it.
+async fn withdraw_listing(upstream: &MockServer) {
+    Mock::given(method("GET"))
+        .and(path("/corp-lib/"))
+        .respond_with(ResponseTemplate::new(404))
+        .with_priority(1)
+        .mount(upstream)
+        .await;
+}
+
 async fn name_requests(upstream: &MockServer) -> usize {
     upstream
         .received_requests()
@@ -53,6 +79,11 @@ async fn name_requests(upstream: &MockServer) -> usize {
 #[tokio::test]
 async fn an_upload_makes_the_name_own_and_the_upstream_is_no_longer_asked() {
     let upstream = MockServer::start().await;
+    let uri = upstream.uri();
+    let ctx = create_test_context_with_config(move |cfg| cfg.pypi.proxy = Some(uri));
+
+    assert_eq!(upload(&ctx.app, OPERATOR_WHEEL).await, StatusCode::OK);
+    // Fork (A101): the upstream registers the name after the upload claimed it.
     Mock::given(method("GET"))
         .and(path("/corp-lib/"))
         .respond_with(ResponseTemplate::new(200).set_body_string(format!(
@@ -61,13 +92,6 @@ async fn an_upload_makes_the_name_own_and_the_upstream_is_no_longer_asked() {
         )))
         .mount(&upstream)
         .await;
-    let uri = upstream.uri();
-    let ctx = create_test_context_with_config(move |cfg| cfg.pypi.proxy = Some(uri));
-
-    assert_eq!(
-        upload(&ctx.app, OPERATOR_WHEEL, b"operator").await,
-        StatusCode::OK
-    );
     let before = name_requests(&upstream).await;
 
     for accept in ["text/html", "application/vnd.pypi.simple.v1+json"] {
@@ -121,7 +145,10 @@ async fn a_cache_write_in_flight_writes_nothing_into_a_project_an_upload_claimed
         .mount(&upstream)
         .await;
     let uri = upstream.uri();
-    let ctx = create_test_context_with_config(move |cfg| cfg.pypi.proxy = Some(uri));
+    let ctx = create_test_context_with_config(move |cfg| {
+        cfg.pypi.proxy = Some(uri);
+        cfg.pypi.metadata_ttl = 0;
+    });
 
     let app = ctx.app.clone();
     let get = tokio::spawn(async move {
@@ -136,10 +163,8 @@ async fn a_cache_write_in_flight_writes_nothing_into_a_project_an_upload_claimed
         .status()
     });
     file_asked(&upstream, other).await;
-    assert_eq!(
-        upload(&ctx.app, OPERATOR_WHEEL, b"operator").await,
-        StatusCode::OK
-    );
+    withdraw_listing(&upstream).await;
+    assert_eq!(upload(&ctx.app, OPERATOR_WHEEL).await, StatusCode::OK);
     let _ = get.await.unwrap();
     ctx.state.cache_writes.finish(Duration::from_secs(5)).await;
 
@@ -175,7 +200,10 @@ async fn a_cache_write_in_flight_does_not_replace_an_uploaded_file() {
         .mount(&upstream)
         .await;
     let uri = upstream.uri();
-    let ctx = create_test_context_with_config(move |cfg| cfg.pypi.proxy = Some(uri));
+    let ctx = create_test_context_with_config(move |cfg| {
+        cfg.pypi.proxy = Some(uri);
+        cfg.pypi.metadata_ttl = 0;
+    });
 
     let app = ctx.app.clone();
     let get = tokio::spawn(async move {
@@ -191,10 +219,8 @@ async fn a_cache_write_in_flight_does_not_replace_an_uploaded_file() {
     });
     // The download has decided the file is proxied and waits for the upstream's bytes.
     file_asked(&upstream, OPERATOR_WHEEL).await;
-    assert_eq!(
-        upload(&ctx.app, OPERATOR_WHEEL, b"operator").await,
-        StatusCode::OK
-    );
+    withdraw_listing(&upstream).await;
+    assert_eq!(upload(&ctx.app, OPERATOR_WHEEL).await, StatusCode::OK);
     let _ = get.await.unwrap();
     ctx.state.cache_writes.finish(Duration::from_secs(5)).await;
 
@@ -206,7 +232,7 @@ async fn a_cache_write_in_flight_does_not_replace_an_uploaded_file() {
         .unwrap();
     assert_eq!(
         &stored[..],
-        b"operator",
+        operator_wheel(),
         "the late proxy-cache write replaced the uploaded file"
     );
 }

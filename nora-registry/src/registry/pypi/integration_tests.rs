@@ -1347,7 +1347,7 @@ async fn upload_over_the_spool_budget_is_refused_and_leaves_no_spool() {
 }
 
 /// A wheel holding `{dist_info}/METADATA` and one module.
-fn wheel(dist_info: &str, metadata: &str) -> Vec<u8> {
+pub(super) fn wheel(dist_info: &str, metadata: &str) -> Vec<u8> {
     use std::io::Write;
     let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
     let opts = zip::write::SimpleFileOptions::default()

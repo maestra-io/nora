@@ -2174,7 +2174,8 @@ async fn token_route_replies_are_not_stored() {
     )
     .await;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
-    assert_eq!(response.headers()["cache-control"], "no-store");
+    // `shared_cache_policy` (GHSA-x5jx-6r5j-hjj9) adds `private` to an authenticated answer.
+    assert_eq!(response.headers()["cache-control"], "private, no-store");
 }
 
 /// B05: a token-route body is capped at 16 KiB before the handler reads it, not at
