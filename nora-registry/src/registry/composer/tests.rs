@@ -1737,6 +1737,57 @@ async fn advisories_are_asked_for_public_names_only() {
     assert!(upstream_paths(&up).await.is_empty());
 }
 
+/// Of two upstreams with an advisories API, the first one's answers only for the packages it
+/// serves: a package the second serves, or one never fetched here, gets no clean answer (502),
+/// and the first's own package is still checked there.
+#[tokio::test]
+async fn an_audit_does_not_answer_clean_for_another_upstreams_package() {
+    let first = MockServer::start().await;
+    Mock::given(wm_method("GET"))
+        .and(wm_path("/packages.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "packages": [],
+            "metadata-url": "/p2/%package%.json",
+            "security-advisories": {"metadata": true, "api-url": format!("{}/api/security-advisories/", first.uri())}
+        })))
+        .mount(&first)
+        .await;
+    Mock::given(wm_method("GET"))
+        .and(wm_path("/p2/vendor/a.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"packages": {"vendor/a": [
+            {"name": "vendor/a", "version": "1.0.0", "time": "2020-01-01T00:00:00+00:00",
+             "dist": {"type": "zip", "url": format!("{}/archives/a.zip", first.uri()), "reference": "aaaa", "shasum": ""}}
+        ]}})))
+        .mount(&first)
+        .await;
+    mount_advisories(&first).await;
+    let second = upstream().await;
+    let (a, b) = (first.uri(), second.uri());
+    let ctx = create_test_context_with_config(move |c| {
+        c.composer.enabled = true;
+        c.composer.proxies = vec![
+            crate::config::ComposerProxyEntry::Simple(a),
+            crate::config::ComposerProxyEntry::Simple(b),
+        ];
+    });
+    for doc in ["/composer/p2/vendor/a.json", "/composer/p2/acme/lib.json"] {
+        let resp = send(&ctx.app, Method::GET, doc, "").await;
+        assert_eq!(resp.status(), StatusCode::OK, "{doc}");
+    }
+    let audit = |name: &'static str| {
+        send_with_headers(
+            &ctx.app,
+            Method::POST,
+            "/composer/api/security-advisories/",
+            vec![("content-type", "application/x-www-form-urlencoded")],
+            format!("packages%5B0%5D={}", name.replace('/', "%2F")),
+        )
+    };
+    assert_eq!(audit("vendor/a").await.status(), StatusCode::OK);
+    assert_eq!(audit("acme/lib").await.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(audit("never/seen").await.status(), StatusCode::BAD_GATEWAY);
+}
+
 #[tokio::test]
 async fn composer_audit_is_a_read_under_anonymous_read() {
     let up = upstream().await;

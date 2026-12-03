@@ -2553,10 +2553,11 @@ async fn security_advisories(
     if asked.is_empty() {
         return advisories_empty();
     }
+    let upstreams = state.config.composer.upstreams();
     let mut target = None;
     let mut unread = false;
     let mut inline = false;
-    for up in state.config.composer.upstreams() {
+    for up in upstreams.clone() {
         let (root, known) = root_of(&state, &up).await;
         if let Some(url) = root.advisories_url {
             target = Some((up, url));
@@ -2585,6 +2586,36 @@ async fn security_advisories(
         // Every upstream answered, none offers advisories (or none is configured): there is no
         // advisory source to ask.
         return advisories_empty();
+    };
+    // Fork: of several upstreams the API answers for the packages its upstream serves, and no
+    // other. A name another upstream serves is left out when that upstream offers no
+    // advisories (there are none to check); any other name (served by an upstream whose
+    // advisories are not asked, or never fetched here) has no clean answer to give.
+    let asked = if upstreams.len() > 1 {
+        let mut own = Vec::new();
+        let mut unchecked = 0usize;
+        for name in asked {
+            match advisory_owner(&state, &upstreams, &up, &name).await {
+                Some(true) => own.push(name),
+                Some(false) => {}
+                None => unchecked += 1,
+            }
+        }
+        if unchecked > 0 {
+            return json_error(
+                StatusCode::BAD_GATEWAY,
+                &format!(
+                    "{unchecked} package(s) come from an upstream whose advisories NORA does not \
+                     ask, or were never fetched through NORA: their audit is incomplete"
+                ),
+            );
+        }
+        if own.is_empty() {
+            return advisories_empty();
+        }
+        own
+    } else {
+        asked
     };
     let mut out = reqwest::Url::parse("http://query/").expect("static URL parses");
     {
@@ -2619,6 +2650,31 @@ async fn security_advisories(
         }
         Err(e) => UpstreamMiss::of(&e).response(REGISTRY, "/composer/api/security-advisories/"),
     }
+}
+
+/// Whose advisories answer for `name`, by the upstream that served its metadata here (the
+/// stored origin of either document): `Some(true)` the advisories upstream `target`'s,
+/// `Some(false)` none (an upstream that offers no advisories), `None` not known.
+async fn advisory_owner(
+    state: &AppState,
+    upstreams: &[ComposerProxyEntry],
+    target: &ComposerProxyEntry,
+    name: &str,
+) -> Option<bool> {
+    let mut origin = None;
+    for dev in [false, true] {
+        if let Ok(o) = state.storage.get(&origin_key(&p2_key(name, dev))).await {
+            origin = Some(String::from_utf8_lossy(&o).into_owned());
+            break;
+        }
+    }
+    let origin = origin?;
+    if same_upstream(&origin, target.url()) {
+        return Some(true);
+    }
+    let owner = upstreams.iter().find(|u| same_upstream(&origin, u.url()))?;
+    let (root, known) = root_of(state, owner).await;
+    (known && root.advisories_url.is_none() && !root.advisories_inline).then_some(false)
 }
 
 // ============================================================================
