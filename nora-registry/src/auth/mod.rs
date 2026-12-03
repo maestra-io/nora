@@ -1021,6 +1021,9 @@ async fn authenticate(state: AppState, mut request: Request<Body>, next: Next) -
     let is_composer_audit = *request.method() == axum::http::Method::POST
         && (path == "/composer/api/security-advisories"
             || path == "/composer/api/security-advisories/");
+    // Either audit is a read for the write-method gates below: a read-only token or identity
+    // may audit what it may install.
+    let is_read_audit = is_npm_audit || is_composer_audit;
 
     // A request that presents credentials is always validated below (honest
     // `docker login`, correct audit attribution) — never short-circuited to
@@ -1170,7 +1173,7 @@ async fn authenticate(state: AppState, mut request: Request<Body>, next: Next) -
                         request,
                         next,
                         is_token_management,
-                        is_npm_audit,
+                        is_read_audit,
                         is_admin,
                     )
                     .await
@@ -1191,7 +1194,7 @@ async fn authenticate(state: AppState, mut request: Request<Body>, next: Next) -
         if let Some(ref token_store) = state.tokens {
             match token_store.verify_token(token).await {
                 Ok((user, role)) => {
-                    if is_write_method(request.method()) && !is_npm_audit && !role.can_write() {
+                    if is_write_method(request.method()) && !is_read_audit && !role.can_write() {
                         return (StatusCode::FORBIDDEN, "Read-only token").into_response();
                     }
                     if is_admin && !role.can_admin() {
@@ -1247,7 +1250,7 @@ async fn authenticate(state: AppState, mut request: Request<Body>, next: Next) -
                             request,
                             next,
                             is_token_management,
-                            is_npm_audit,
+                            is_read_audit,
                             is_admin,
                         )
                         .await;
@@ -1285,8 +1288,8 @@ async fn authenticate(state: AppState, mut request: Request<Body>, next: Next) -
         return AuthRejection::new("malformed").on(deny("Basic or Bearer authentication required"));
     }
 
-    // `npm audit` POSTs with a read token, so it is gated as a read (is_npm_audit).
-    let gate_method = if is_npm_audit {
+    // `npm audit` and `composer audit` POST with a read token, so they are gated as a read.
+    let gate_method = if is_read_audit {
         Method::GET
     } else {
         request.method().clone()
@@ -1759,7 +1762,7 @@ async fn admit_workload(
     mut request: Request<Body>,
     next: Next,
     is_token_management: bool,
-    is_npm_audit: bool,
+    is_read_audit: bool,
     is_admin: bool,
 ) -> Response {
     // Maestra (R2-01): a workload identity (short-lived, namespace-
@@ -1772,7 +1775,7 @@ async fn admit_workload(
         )
             .into_response();
     }
-    if is_write_method(request.method()) && !is_npm_audit && !identity.role.can_write() {
+    if is_write_method(request.method()) && !is_read_audit && !identity.role.can_write() {
         return (StatusCode::FORBIDDEN, "Read-only OIDC identity").into_response();
     }
     if is_admin && !identity.role.can_admin() {

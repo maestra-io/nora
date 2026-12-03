@@ -1571,6 +1571,52 @@ async fn test_read_token_may_post_npm_audit() {
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
 }
 
+/// `composer audit` POSTs its query with the read token it installs with, as npm does: the
+/// write-method gates let it through on Bearer and Basic, and an upload with that token is still
+/// refused.
+#[tokio::test]
+async fn test_read_token_may_post_composer_audit() {
+    let ctx = create_test_context_with_auth(&[("admin", "secret")]);
+    let token = ctx
+        .state
+        .tokens
+        .as_ref()
+        .unwrap()
+        .create_token("ci", 30, None, crate::tokens::Role::Read)
+        .await
+        .unwrap();
+    let bearer = format!("Bearer {token}");
+    let basic = format!("Basic {}", STANDARD.encode(format!("ci:{token}")));
+    for path in [
+        "/composer/api/security-advisories",
+        "/composer/api/security-advisories/",
+    ] {
+        for header_val in [&bearer, &basic] {
+            let response = send_with_headers(
+                &ctx.app,
+                Method::POST,
+                path,
+                vec![("authorization", header_val)],
+                b"packages[]=acme/lib".to_vec(),
+            )
+            .await;
+            assert_ne!(response.status(), StatusCode::FORBIDDEN, "{path}");
+            assert_ne!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
+        }
+    }
+    for header_val in [&bearer, &basic] {
+        let response = send_with_headers(
+            &ctx.app,
+            Method::POST,
+            "/composer/packages/upload/acme/lib/1.0.0",
+            vec![("authorization", header_val)],
+            b"{}".to_vec(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+}
+
 #[tokio::test]
 async fn test_auth_anonymous_read() {
     let ctx = create_test_context_with_anonymous_read(&[("admin", "secret")]);
