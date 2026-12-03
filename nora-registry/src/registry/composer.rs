@@ -2126,16 +2126,13 @@ async fn download_dist(
         }
         state.metrics.record_download(REGISTRY);
         state.metrics.record_cache_hit(REGISTRY);
-        if let Some(response) = crate::registry::range::range_response(
-            &state.storage,
-            &[&key],
+        // Cut from the bytes just checked, never from a second read of the store.
+        if let Some(response) = crate::registry::range::range_response_from_bytes(
+            &data,
             &headers,
-            data.len() as u64,
             "application/octet-stream",
             &[],
-        )
-        .await
-        {
+        ) {
             return response;
         }
         state.activity.push(ActivityEntry::new(
@@ -2423,15 +2420,9 @@ async fn hosted_dist(
         return response;
     }
     state.metrics.record_download(REGISTRY);
-    if let Some(response) = crate::registry::range::range_response(
-        &state.storage,
-        &[&key],
-        headers,
-        data.len() as u64,
-        "application/zip",
-        &[],
-    )
-    .await
+    // Cut from the bytes just checked, never from a second read of the store.
+    if let Some(response) =
+        crate::registry::range::range_response_from_bytes(&data, headers, "application/zip", &[])
     {
         return response;
     }

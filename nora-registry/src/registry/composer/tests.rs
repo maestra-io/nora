@@ -462,6 +462,115 @@ async fn a_package_installs_through_the_proxy_and_its_archive_is_cached() {
     assert_eq!(&body_bytes(resp).await[..], b"PK");
 }
 
+/// A store whose next read of a hosted archive, once armed, is followed by a replacement of
+/// that archive with other bytes of the same length: a write landing between the checked read
+/// and any later read of it.
+struct SwapAfterRead {
+    inner: crate::storage::LocalStorage,
+    swap: std::sync::Arc<std::sync::Mutex<Option<Vec<u8>>>>,
+}
+
+#[async_trait::async_trait]
+impl crate::storage::StorageBackend for SwapAfterRead {
+    async fn put(&self, key: &str, data: &[u8], sha256: &str) -> crate::storage::Result<()> {
+        self.inner.put(key, data, sha256).await
+    }
+    async fn get(&self, key: &str) -> crate::storage::Result<(Bytes, Option<String>)> {
+        let out = self.inner.get(key).await;
+        if key.starts_with("composer/hosted/") && key.ends_with(".zip") {
+            let other = self.swap.lock().unwrap().take();
+            if let Some(other) = other {
+                use sha2::Digest;
+                let sha = hex::encode(sha2::Sha256::digest(&other));
+                self.inner.put(key, &other, &sha).await.unwrap();
+            }
+        }
+        out
+    }
+    async fn pin(&self, key: &str) -> Option<String> {
+        self.inner.pin(key).await
+    }
+    async fn delete(&self, key: &str) -> crate::storage::Result<()> {
+        self.inner.delete(key).await
+    }
+    async fn list(&self, prefix: &str) -> crate::storage::Result<Vec<String>> {
+        self.inner.list(prefix).await
+    }
+    async fn stat(&self, key: &str) -> Option<crate::storage::FileMeta> {
+        self.inner.stat(key).await
+    }
+    async fn health_check(&self) -> bool {
+        true
+    }
+    async fn total_size(&self) -> u64 {
+        self.inner.total_size().await
+    }
+    async fn copy(&self, src: &str, dst: &str, sha256: Option<&str>) -> crate::storage::Result<()> {
+        self.inner.copy(src, dst, sha256).await
+    }
+    async fn put_from_path(
+        &self,
+        key: &str,
+        src: &std::path::Path,
+        sha256: Option<&str>,
+    ) -> crate::storage::Result<()> {
+        self.inner.put_from_path(key, src, sha256).await
+    }
+    async fn get_reader(
+        &self,
+        key: &str,
+    ) -> crate::storage::Result<(
+        u64,
+        Option<String>,
+        std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send + Unpin>>,
+    )> {
+        self.inner.get_reader(key).await
+    }
+    fn backend_name(&self) -> &'static str {
+        "swap-after-read"
+    }
+}
+
+/// A range of a hosted archive is cut from the bytes that passed its checks: an archive
+/// replaced right after that read does not reach the client.
+#[tokio::test]
+async fn a_range_of_a_hosted_archive_comes_from_the_checked_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let swap = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let storage = crate::storage::Storage::from_backend(std::sync::Arc::new(SwapAfterRead {
+        inner: crate::storage::LocalStorage::new(dir.path().to_str().unwrap()),
+        swap: swap.clone(),
+    }));
+    let ctx = crate::test_helpers::create_test_context_with_storage_and_config(storage, |c| {
+        c.composer.enabled = true
+    });
+    let zip = upload_zip("acme/lib", None);
+    let resp = send(
+        &ctx.app,
+        Method::PUT,
+        "/composer/packages/upload/acme/lib/1.0.0",
+        zip.clone(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let url = json_of(resp).await["dist"]["url"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let path = &url[url.find("/composer/").unwrap()..];
+    *swap.lock().unwrap() = Some(vec![b'X'; zip.len()]);
+    let resp = send_with_headers(
+        &ctx.app,
+        Method::GET,
+        path,
+        vec![("range", "bytes=0-1")],
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(&body_bytes(resp).await[..], b"PK");
+}
+
 /// Fork: an archive URL the upstream's metadata names on a loopback or private address is
 /// not fetched unless `server.allow_private_upstreams` (the upstream itself is the
 /// operator's and is asked).
