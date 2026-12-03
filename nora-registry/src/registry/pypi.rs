@@ -37,6 +37,7 @@ use sha2::Digest;
 use std::fmt::Write;
 use std::sync::Arc;
 use std::time::Duration;
+use std::time::Instant;
 
 /// PEP 691 JSON content type
 const PEP691_JSON: &str = "application/vnd.pypi.simple.v1+json";
@@ -162,7 +163,8 @@ async fn package_versions_filtered(
     if resp.extensions().get::<HostedProject>().is_some() {
         return resp;
     }
-    let dates = ensure_pypi_dates_cached(&state, &normalized, None).await;
+    let wait = Wait::of(resp.extensions().get::<IndexDeadline>().map(|d| d.0));
+    let dates = ensure_pypi_dates_cached(&state, &normalized, None, wait).await;
     crate::metadata_filter::rewrite_body(resp, |body| {
         crate::metadata_filter::pypi_index(engine, &normalized, body, &dates)
     })
@@ -172,6 +174,10 @@ async fn package_versions_filtered(
 /// Set on the index response of a hosted project, for [`package_versions_filtered`].
 #[derive(Clone)]
 struct HostedProject;
+
+/// Set on an index response bounded by `cached_wait` (#1356): its dates share the deadline.
+#[derive(Clone, Copy)]
+struct IndexDeadline(Instant);
 
 /// When proxy is configured, merges the upstream index with locally cached/uploaded
 /// files, so pip sees all available wheels (e.g. both cp310 and cp314) regardless of
@@ -336,6 +342,7 @@ async fn package_versions(
     // see the full upstream file list to find a compatible cp310 wheel.
     let mut files = local_files;
     let mut stale = false;
+    let mut budget = None;
     if !is_internal && !hosted && !state.config.pypi.upstreams().is_empty() {
         let cache_key = format!("{prefix}{UPSTREAM_INDEX_FILE}");
         let cached_at = keys
@@ -343,7 +350,11 @@ async fn package_versions(
             .find(|(key, _)| *key == cache_key)
             .map(|(_, meta)| meta.modified);
         let ttl = state.config.pypi.metadata_ttl;
-        let upstream = match upstream_index(&state, &normalized, cached_at, ttl).await {
+        // With files of its own or a stored copy to answer with, the index answers within
+        // `cached_wait` however the upstreams behave (#1356); the dates share the deadline.
+        budget = (!files.is_empty() || cached_at.is_some())
+            .then(|| Instant::now() + cached_wait(&state.config.pypi));
+        let upstream = match upstream_index(&state, &normalized, cached_at, ttl, budget).await {
             UpstreamIndex::Files(upstream) | UpstreamIndex::Partial(upstream) => upstream,
             UpstreamIndex::Stale(upstream) => {
                 stale = true;
@@ -363,7 +374,7 @@ async fn package_versions(
             let dates = if hosted {
                 serde_json::Map::new()
             } else {
-                ensure_pypi_dates_cached(&state, &normalized, None).await
+                ensure_pypi_dates_cached(&state, &normalized, None, Wait::of(budget)).await
             };
             let pep700 = pep700_meta(&files, &local_sizes, &dates);
             versions_json_response(&normalized, &files, &base_url, &pep700)
@@ -382,6 +393,9 @@ async fn package_versions(
         }
         if hosted {
             response.extensions_mut().insert(HostedProject);
+        }
+        if let Some(deadline) = budget {
+            response.extensions_mut().insert(IndexDeadline(deadline));
         }
         return response;
     }
@@ -433,21 +447,18 @@ struct UpstreamFetch {
 
 /// Fetch each configured upstream's index and merge them (#663). Precedence is the
 /// upstream order: the first upstream that lists a file wins.
-async fn fetch_upstream_index(state: &AppState, normalized: &str) -> UpstreamFetch {
+/// With a `budget` (#1356) the upstreams are asked at once, each once, until the deadline.
+async fn fetch_upstream_index(
+    state: &AppState,
+    normalized: &str,
+    budget: Option<Instant>,
+) -> UpstreamFetch {
     let mut out = UpstreamFetch::default();
-    for up in &state.config.pypi.upstreams() {
+    let upstreams = state.config.pypi.upstreams();
+    let texts = fetch_upstream_texts(state, normalized, "text/html", budget).await;
+    for (up, text) in upstreams.iter().zip(texts) {
         let url = format!("{}/{}/", up.url().trim_end_matches('/'), normalized);
-        match proxy_fetch_text(
-            &state.http_client,
-            &url,
-            Duration::from_secs(state.config.pypi.proxy_timeout),
-            up.auth().map(UpstreamAuth::Basic),
-            Some(("Accept", "text/html")),
-            &state.circuit_breaker,
-            BreakerScope::upstream(RegistryType::PyPI, up.url()),
-        )
-        .await
-        {
+        match text {
             Ok(html) => {
                 out.answered = true;
                 out.files
@@ -487,6 +498,7 @@ async fn upstream_index(
     normalized: &str,
     cached_at: Option<u64>,
     ttl: i64,
+    budget: Option<Instant>,
 ) -> UpstreamIndex {
     let cache_key = format!("pypi/{normalized}/{UPSTREAM_INDEX_FILE}");
     let cache_key = cache_key.as_str();
@@ -508,16 +520,21 @@ async fn upstream_index(
     let mut fetch = UpstreamFetch::default();
     let fetch_slot = &mut fetch;
     let refresh = move || async move {
-        *fetch_slot = fetch_upstream_index(state, normalized).await;
+        *fetch_slot = fetch_upstream_index(state, normalized, budget).await;
         if fetch_slot.circuit_open || fetch_slot.error.is_some() {
             return None;
         }
         if state.config.server.trust_upstream_dates {
             // A project no upstream lists has nothing to date: no second lookup.
+            // A map that missed an upstream within the budget is not stored, nor the index
+            // with it (one snapshot).
             let dates = if fetch_slot.files.is_empty() {
                 serde_json::Map::new()
             } else {
-                fetch_upstream_dates(state, normalized).await?
+                match fetch_upstream_dates(state, normalized, budget).await? {
+                    (dates, true) => dates,
+                    (_, false) => return None,
+                }
             };
             let key = format!("pypi/{normalized}/dates.json");
             if let Err(e) = state
@@ -536,11 +553,14 @@ async fn upstream_index(
         Some(axum::body::Bytes::from(bytes))
     };
     let shared = if state.config.server.proxy_coalesce {
-        let budget = crate::proxy_coalesce::follower_budget(state.config.pypi.proxy_timeout)
-            * state.config.pypi.upstreams().len().max(1) as u32;
         state
             .proxy_coalesce
-            .coalesced(&format!("index:{cache_key}"), "pypi", budget, refresh)
+            .coalesced(
+                &format!("index:{cache_key}"),
+                "pypi",
+                follower_wait(state, budget),
+                refresh,
+            )
             .await
     } else {
         refresh().await
@@ -602,7 +622,7 @@ async fn upstream_entries(
     };
     let ttl = state.config.pypi.metadata_ttl;
     let cached_at = state.storage.stat(&cache_key).await.map(|m| m.modified);
-    let (found, stale) = match upstream_index(state, normalized, cached_at, ttl).await {
+    let (found, stale) = match upstream_index(state, normalized, cached_at, ttl, None).await {
         UpstreamIndex::Files(files) | UpstreamIndex::Partial(files) => (listing(files), false),
         UpstreamIndex::Stale(files) => (listing(files), true),
         UpstreamIndex::Failed(response) => return Err(response),
@@ -615,7 +635,7 @@ async fn upstream_entries(
     if !found.is_empty() || stale || !refetch {
         return Ok(found);
     }
-    match upstream_index(state, normalized, cached_at, miss_ttl(state)).await {
+    match upstream_index(state, normalized, cached_at, miss_ttl(state), None).await {
         UpstreamIndex::Files(files)
         | UpstreamIndex::Partial(files)
         | UpstreamIndex::Stale(files) => Ok(listing(files)),
@@ -730,7 +750,7 @@ async fn download_file(
     let publish_date = if hosted {
         None
     } else if state.config.server.trust_upstream_dates {
-        ensure_pypi_dates_cached(&state, &normalized, Some(&filename))
+        ensure_pypi_dates_cached(&state, &normalized, Some(&filename), Wait::IfStored(&key))
             .await
             .get(&filename)
             .and_then(|v| v.as_str())
@@ -996,6 +1016,13 @@ async fn download_file(
                         // LOCK-SAFE: nothing else is taken under it.
                         let lock = cache_state.publish_lock(&key_clone);
                         let _guard = lock.lock().await;
+                        // Under that lock it reads again who owns the project: nothing goes into
+                        // one an upload or an import claimed meanwhile, nor when the records
+                        // cannot be read (GHSA-x5jx-6r5j-hjj9).
+                        match own_records(&storage, &project).await {
+                            Some(records) if !records.hosted() => {}
+                            _ => return,
+                        }
                         if let Ok(true) = data_clone.cache_locked(&storage, &key_clone, true).await
                         {
                             // Provenance: cached from upstream, so GC may evict it (C22).
@@ -1482,7 +1509,7 @@ async fn claim_uploaded_project(state: &AppState, normalized: &str) -> Result<()
         let cache_key = format!("{prefix}{UPSTREAM_INDEX_FILE}");
         let cached_at = state.storage.stat(&cache_key).await.map(|m| m.modified);
         let ttl = state.config.pypi.metadata_ttl;
-        match upstream_index(state, normalized, cached_at, ttl).await {
+        match upstream_index(state, normalized, cached_at, ttl, None).await {
             UpstreamIndex::Files(files)
             | UpstreamIndex::Partial(files)
             | UpstreamIndex::Stale(files)
@@ -2171,7 +2198,7 @@ async fn extract_pypi_publish_date(
             if crate::registry::release_date_read(state, RegistryType::PyPI)
                 && state.storage.stat(artifact_key).await.is_none() =>
         {
-            ensure_pypi_dates_cached(state, normalized, Some(filename)).await
+            ensure_pypi_dates_cached(state, normalized, Some(filename), Wait::Full).await
         }
         Err(_) => return None,
     };
@@ -2205,6 +2232,7 @@ async fn ensure_pypi_dates_cached(
     state: &AppState,
     normalized: &str,
     want: Option<&str>,
+    wait: Wait<'_>,
 ) -> serde_json::Map<String, serde_json::Value> {
     let key = format!("pypi/{}/dates.json", normalized);
     let read = || async {
@@ -2250,28 +2278,35 @@ async fn ensure_pypi_dates_cached(
     {
         return serde_json::Map::new();
     }
+    let budget = wait.deadline(state).await;
     if trusted {
         // R2-24: refetch the index, which refreshes the dates with it.
-        let _ = upstream_index(state, normalized, None, 0).await;
+        let _ = upstream_index(state, normalized, None, 0, budget).await;
         return read().await.or(cached).unwrap_or_default();
     }
     let refresh = || async {
-        let map = fetch_upstream_dates(state, normalized).await?;
+        let (map, complete) = fetch_upstream_dates(state, normalized, budget).await?;
         // An empty map is still worth persisting once an upstream has actually answered:
         // it marks "this index carries no upload-time" and spares every later request
-        // the full upstream JSON download (#969).
+        // the full upstream JSON download (#969). Within a budget only when every upstream
+        // it consulted answered: one that did not may hold the dates (#1356).
         let bytes = serde_json::to_vec(&map).ok()?;
-        if let Err(e) = state.storage.put(&key, &bytes).await {
-            tracing::warn!(key = %key, error = %e, "pypi: failed to cache dates");
+        if complete {
+            if let Err(e) = state.storage.put(&key, &bytes).await {
+                tracing::warn!(key = %key, error = %e, "pypi: failed to cache dates");
+            }
         }
         Some(axum::body::Bytes::from(bytes))
     };
     let fetched = if state.config.server.proxy_coalesce {
-        let budget = crate::proxy_coalesce::follower_budget(state.config.pypi.proxy_timeout)
-            * state.config.pypi.upstreams().len().max(1) as u32;
         state
             .proxy_coalesce
-            .coalesced(&format!("dates:{key}"), "pypi", budget, refresh)
+            .coalesced(
+                &format!("dates:{key}"),
+                "pypi",
+                follower_wait(state, budget),
+                refresh,
+            )
             .await
     } else {
         refresh().await
@@ -2284,26 +2319,21 @@ async fn ensure_pypi_dates_cached(
 
 /// The upload-time map of the first upstream whose PEP 691 JSON dates any file, an
 /// empty map when the upstreams answered without dates (or 404), `None` when none
-/// answered.
+/// answered. The flag: every upstream consulted answered (always without a `budget`; with
+/// one, #1356, a map missing an upstream that did not answer in time is not to be stored).
 async fn fetch_upstream_dates(
     state: &AppState,
     normalized: &str,
-) -> Option<serde_json::Map<String, serde_json::Value>> {
+    budget: Option<Instant>,
+) -> Option<(serde_json::Map<String, serde_json::Value>, bool)> {
     let mut map = serde_json::Map::new();
     let mut upstream_answered = false;
-    for up in &state.config.pypi.upstreams() {
+    let mut every_answered = true;
+    let upstreams = state.config.pypi.upstreams();
+    let texts = fetch_upstream_texts(state, normalized, PEP691_JSON, budget).await;
+    for (up, text) in upstreams.iter().zip(texts) {
         let url = format!("{}/{}/", up.url().trim_end_matches('/'), normalized);
-        let text = match proxy_fetch_text(
-            &state.http_client,
-            &url,
-            Duration::from_secs(state.config.pypi.proxy_timeout),
-            up.auth().map(UpstreamAuth::Basic),
-            Some(("Accept", PEP691_JSON)),
-            &state.circuit_breaker,
-            BreakerScope::upstream(RegistryType::PyPI, up.url()),
-        )
-        .await
-        {
+        let text = match text {
             Ok(text) => text,
             // A 404 is an answer: a project the upstream does not have (a private one)
             // has no dates there, and must not be asked again on every request.
@@ -2311,7 +2341,10 @@ async fn fetch_upstream_dates(
                 upstream_answered = true;
                 continue;
             }
-            Err(_) => continue,
+            Err(_) => {
+                every_answered = false;
+                continue;
+            }
         };
         upstream_answered = true;
         // Every listed file gets an entry — null when the upstream gives no `upload-time` —
@@ -2345,7 +2378,107 @@ async fn fetch_upstream_dates(
             break; // first upstream that listed dated files wins
         }
     }
-    upstream_answered.then_some(map)
+    upstream_answered.then_some((map, budget.is_none() || every_answered))
+}
+
+/// How long a request waits for the upstreams (#1356).
+#[derive(Clone, Copy)]
+enum Wait<'a> {
+    /// Nothing of its own to answer with: each upstream in turn, with its timeout and retry.
+    Full,
+    /// Files of its own to answer with: every upstream at once and once, until the deadline.
+    Until(Instant),
+    /// A download: `Until` now + `cached_wait` when the file at this key is stored, looked up
+    /// only when an upstream is about to be asked (a cache hit costs no extra read).
+    IfStored(&'a str),
+}
+
+impl Wait<'_> {
+    fn of(deadline: Option<Instant>) -> Self {
+        deadline.map_or(Wait::Full, Wait::Until)
+    }
+
+    async fn deadline(self, state: &AppState) -> Option<Instant> {
+        match self {
+            Wait::Full => None,
+            Wait::Until(deadline) => Some(deadline),
+            Wait::IfStored(key) => state
+                .storage
+                .stat(key)
+                .await
+                .is_some()
+                .then(|| Instant::now() + cached_wait(&state.config.pypi)),
+        }
+    }
+}
+
+/// How long a coalesced follower waits for the leader's fetch: what is left of its budget
+/// (#1356; past it, its own fetch finds no time left), else the full follower budget.
+fn follower_wait(state: &AppState, budget: Option<Instant>) -> Duration {
+    let full = crate::proxy_coalesce::follower_budget(state.config.pypi.proxy_timeout)
+        * state.config.pypi.upstreams().len().max(1) as u32;
+    budget.map_or(full, |deadline| {
+        deadline.saturating_duration_since(Instant::now()).min(full)
+    })
+}
+
+/// How long a request NORA can answer from its own files waits for the upstreams:
+/// `cached_index_wait`, never longer than `proxy_timeout` (#1356).
+fn cached_wait(pypi: &crate::config::PypiConfig) -> Duration {
+    Duration::from_secs(pypi.cached_index_wait.min(pypi.proxy_timeout))
+}
+
+/// The text each configured upstream answers for project `normalized`, in the order of the
+/// upstreams. Without a budget the upstreams are asked one after another, each with its timeout and
+/// its retry, as before. With one (the request has files of its own to answer with, #1356) they are
+/// asked at once, each once and no longer than what is left of the budget: a silent upstream costs
+/// the request at most the budget, and one that answers is not held back by it.
+async fn fetch_upstream_texts(
+    state: &AppState,
+    normalized: &str,
+    accept: &str,
+    budget: Option<Instant>,
+) -> Vec<Result<String, crate::registry::ProxyError>> {
+    let upstreams = state.config.pypi.upstreams();
+    let Some(deadline) = budget else {
+        let mut texts = Vec::with_capacity(upstreams.len());
+        for up in &upstreams {
+            let url = format!("{}/{}/", up.url().trim_end_matches('/'), normalized);
+            texts.push(
+                proxy_fetch_text(
+                    &state.http_client,
+                    &url,
+                    Duration::from_secs(state.config.pypi.proxy_timeout),
+                    up.auth().map(UpstreamAuth::Basic),
+                    Some(("Accept", accept)),
+                    &state.circuit_breaker,
+                    BreakerScope::upstream(RegistryType::PyPI, up.url()),
+                )
+                .await,
+            );
+        }
+        return texts;
+    };
+    futures::future::join_all(upstreams.iter().map(|up| async move {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(crate::registry::ProxyError::Network(
+                "no time left of the request's budget".to_string(),
+            ));
+        }
+        let url = format!("{}/{}/", up.url().trim_end_matches('/'), normalized);
+        crate::registry::proxy_fetch_text_with_retry(
+            &state.http_client,
+            &url,
+            (left, crate::registry::Retry::Never),
+            up.auth().map(UpstreamAuth::Basic),
+            Some(("Accept", accept)),
+            &state.circuit_breaker,
+            BreakerScope::upstream(RegistryType::PyPI, up.url()),
+        )
+        .await
+    }))
+    .await
 }
 
 /// Normalize package name according to PEP 503 — the one normalization curation also uses
@@ -2793,3 +2926,11 @@ mod index_named_hosts;
 
 #[cfg(test)]
 mod url_fold;
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod cached_index_wait_tests;
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod uploaded_project_owned_tests;

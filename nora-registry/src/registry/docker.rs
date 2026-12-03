@@ -1745,9 +1745,10 @@ async fn docker_v2_route(
 
 /// The gate of a write (push, delete) on the repository it lands in — the canonical name the
 /// handlers store under, not the name in the URL, which routing may rewrite (R4-R11):
-/// - the OIDC `namespace_scope` is checked on the canonical name, so a scope that matches a
-///   prefix or registry host routing strips does not reach the repository behind it
-///   (`harbor.corp/payments/api` is stored as `payments/api`);
+/// - the OIDC `namespace_scope` is checked on the name as written, the canonical name and the
+///   repository of the local name, so a scope that matches a prefix or registry host routing
+///   strips does not reach the repository behind it (`harbor.corp/payments/api` is stored as
+///   `payments/api`);
 /// - a name under an upstream's storage namespace is refused: its keys are that upstream's
 ///   proxy cache (`docker/<namespace>/…`), which a push would overwrite;
 /// - a name behind a registry host no upstream serves is refused: routing drops the host, so
@@ -1764,13 +1765,13 @@ fn write_gate(
     raw_name: &str,
 ) -> Option<Response> {
     let c = canonicalize(raw_name, &state.config.docker);
-    if enforce_namespace_scope(
-        authority,
-        crate::registry_type::RegistryType::Docker,
-        &c.name,
-    )
-    .is_err()
-    {
+    // The scope must admit the name as written, its canonical name and the repository the
+    // write lands in (`repository_of_local`): a name and its alias are one repository, so a
+    // scope is not widened by spelling the name another way (GHSA-x5jx-6r5j-hjj9).
+    let admits = |name: &str| {
+        enforce_namespace_scope(authority, crate::registry_type::RegistryType::Docker, name).is_ok()
+    };
+    if !(admits(raw_name) && admits(&c.name) && admits(repository_of_local(&c.local))) {
         return Some(StatusCode::FORBIDDEN.into_response());
     }
     let refused = |message: &str| {
@@ -2893,19 +2894,32 @@ async fn upload_blob(
             .into_response();
     }
 
-    // Remove session from map under brief lock, then do file I/O outside
+    // Take the session out only for its own repository, under the one lock, as a cancel does: a
+    // completion under another repository leaves the session and its temp file as they were
+    // (GHSA-x5jx-6r5j-hjj9). `map` yields owned values so no borrow of `sessions` outlives the match.
     let session_opt = {
         let mut sessions = state.upload_sessions.write();
-        // A final chunk that names its range starts where the upload stands, or is refused
-        // with the upload kept (OCI: 416).
-        if let Some(session) = sessions.get(&uuid) {
-            if session.name == name
-                && chunk_start(headers).is_some_and(|start| start != session.size)
-            {
-                return chunk_out_of_order(&name, &uuid, session.size);
+        match sessions.get(&uuid).map(|s| (s.name == local, s.size)) {
+            None => None,
+            Some((false, _)) => {
+                tracing::warn!(
+                    request_name = %local,
+                    uuid = %uuid,
+                    "SECURITY: upload completion name mismatch — possible session fixation"
+                );
+                return (
+                    StatusCode::BAD_REQUEST,
+                    "Session does not belong to this repository",
+                )
+                    .into_response();
             }
+            // A final chunk that names its range starts where the upload stands, or is refused
+            // with the upload kept (OCI: 416).
+            Some((true, size)) if chunk_start(headers).is_some_and(|start| start != size) => {
+                return chunk_out_of_order(&name, &uuid, size);
+            }
+            Some((true, _)) => sessions.remove(&uuid),
         }
-        sessions.remove(&uuid)
     }; // lock released before file I/O
 
     // A PUT closes an upload: without one (never opened, expired, or lost in a restart) the
@@ -2922,20 +2936,7 @@ async fn upload_blob(
     // `guard` reclaims a partial temp on ANY early return below (cap exceeded,
     // client disconnect, digest mismatch, storage failure, cancellation) — #580.
     let (temp_path, mut guard) = if let Some(session) = session_opt {
-        // Verify session belongs to this repository
-        if session.name != local {
-            tracing::warn!(
-                session_name = %session.name,
-                request_name = %local,
-                "SECURITY: upload finalization name mismatch"
-            );
-            let _ = tokio::fs::remove_file(&session.temp_path).await;
-            return (
-                StatusCode::BAD_REQUEST,
-                "Session does not belong to this repository",
-            )
-                .into_response();
-        }
+        // The session is this repository's (checked as it was taken out above).
         // create(true) covers the "no PATCH was sent, data all in the PUT body"
         // case; the session was already removed from the map, so we own this
         // temp exclusively.

@@ -587,7 +587,9 @@ async fn anonymous_read_passthrough(mut request: Request<Body>, next: Next) -> R
     request
         .extensions_mut()
         .insert(AuthenticatedRole(crate::tokens::Role::Read));
-    next.run(request).await
+    let mut response = next.run(request).await;
+    response.extensions_mut().insert(AnonymousRead);
+    response
 }
 
 /// Why `authenticate` refused a presented credential. Put on the response at the
@@ -691,6 +693,12 @@ fn unverified_ci_claims(token: &str) -> Option<(String, String)> {
     Some((cut(ci.sub), cut(ci.repository)))
 }
 
+/// Marks a response the auth middleware served to a reader without credentials (anonymous read,
+/// anonymous Docker pull, anonymous browse of an open path): the only responses of an
+/// authenticated deployment a shared cache may keep (`shared_cache::shared_cache_policy`).
+#[derive(Clone, Copy, Debug)]
+pub struct AnonymousRead;
+
 /// Auth middleware - supports Basic auth, Bearer tokens, OIDC JWT and (Maestra
 /// fork) Teleport app-access JWT on the web UI.
 pub async fn auth_middleware(
@@ -706,20 +714,12 @@ pub async fn auth_middleware(
     let drop_challenge = state.teleport.as_ref().is_some_and(|t| t.require_for_ui())
         && teleport::is_browser(request.headers());
     let presented = presented_credential(&request);
-    // An answer that may depend on a credential is never `public`: a shared
-    // cache must not hand it to a caller without one. Anonymous reads under
-    // `anonymous_read` keep `public`. A bypass token is honoured with auth off too, so
-    // an answer to one is private in every auth mode.
-    let privatize = request.headers().contains_key("x-nora-bypass-token")
-        || (state.config.auth.enabled
-            && (!state.config.auth.anonymous_read || presented.is_some()));
+    // An answer that may depend on a credential is made `private` by the outermost
+    // `shared_cache::shared_cache_policy` (A084 and GHSA-x5jx-6r5j-hjj9: one implementation).
     let client_ip = extract_client_ip(&request, &state.config.auth.trusted_proxies);
     let method = request.method().clone();
     let path = request.uri().path().to_string();
     let mut response = authenticate(state, request, next).await;
-    if privatize {
-        privatize_cache_control(response.headers_mut());
-    }
     if let Some(rej) = response.extensions_mut().remove::<AuthRejection>() {
         if let Some((kind, username)) = presented {
             log_rejection(&rej, kind, username.as_deref(), client_ip, &method, &path);
@@ -741,34 +741,6 @@ fn is_cross_site_write(request: &Request<Body>) -> bool {
         .headers()
         .get("sec-fetch-site")
         .is_some_and(|v| v == "cross-site" || v == "same-site")
-}
-
-/// Rewrites the `public` Cache-Control directive to `private` (RFC 9111 §5.2.2.7),
-/// keeping every other directive (max-age, immutable, must-revalidate).
-fn privatize_cache_control(headers: &mut HeaderMap) {
-    let is_public = |d: &str| d.trim().eq_ignore_ascii_case("public");
-    let old: Vec<header::HeaderValue> = headers
-        .get_all(header::CACHE_CONTROL)
-        .iter()
-        .cloned()
-        .collect();
-    if !old
-        .iter()
-        .any(|v| v.to_str().is_ok_and(|v| v.split(',').any(is_public)))
-    {
-        return;
-    }
-    headers.remove(header::CACHE_CONTROL);
-    for v in old {
-        let rewritten = v.to_str().ok().and_then(|s| {
-            let s: Vec<&str> = s
-                .split(',')
-                .map(|d| if is_public(d) { " private" } else { d })
-                .collect();
-            header::HeaderValue::from_str(s.join(",").trim()).ok()
-        });
-        headers.append(header::CACHE_CONTROL, rewritten.unwrap_or(v));
-    }
 }
 
 fn log_rejection(
@@ -979,7 +951,9 @@ async fn authenticate(state: AppState, mut request: Request<Body>, next: Next) -
             request
                 .extensions_mut()
                 .insert(AuthenticatedUser("anonymous".to_string()));
-            return next.run(request).await;
+            let mut response = next.run(request).await;
+            response.extensions_mut().insert(AnonymousRead);
+            return response;
         }
         // A gated web-surface request without credentials gets a Basic
         // challenge so browsers prompt instead of rendering a bare 401.

@@ -291,6 +291,7 @@ fn build_context_full(
             metadata_ttl: 300,
             // The wiremock fixtures serve the files their index names from 127.0.0.1.
             allow_private_file_hosts: true,
+            cached_index_wait: 10,
         },
         go: GoConfig {
             enabled: true,

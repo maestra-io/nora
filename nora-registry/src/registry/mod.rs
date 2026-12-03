@@ -1335,17 +1335,17 @@ pub(crate) async fn proxy_fetch_on_429(
     .await
 }
 
-/// [`proxy_fetch_text`] with the retry the caller chooses, and no extra header: a caller that
+/// [`proxy_fetch_text`] with the retry the caller chooses: a caller that
 /// answers from a stored copy when the upstream fails asks it once ([`Retry::Never`]), so the copy
 /// comes within one timeout (#1230).
 pub(crate) async fn proxy_fetch_text_with_retry(
     client: &reqwest::Client,
     url: &str,
-    timeout: Duration,
+    (timeout, retry): (Duration, Retry),
     auth: Option<UpstreamAuth<'_>>,
+    extra_headers: Option<(&str, &str)>,
     cb: &CircuitBreakerRegistry,
     scope: impl Into<BreakerScope<'_>>,
-    retry: Retry,
 ) -> Result<String, ProxyError> {
     proxy_fetch_core_with(
         client,
@@ -1353,7 +1353,7 @@ pub(crate) async fn proxy_fetch_text_with_retry(
         (timeout, retry, On429::NotFound),
         false,
         auth,
-        None,
+        extra_headers,
         (
             // As `proxy_fetch_text`: a UTF-8 body, capped.
             |r: reqwest::Response| async {
@@ -8876,11 +8876,11 @@ mod retry_choice {
                     proxy_fetch_text_with_retry(
                         &client,
                         &url,
-                        timeout,
+                        (timeout, retry),
+                        None,
                         None,
                         &cb,
                         RegistryType::Maven,
-                        retry,
                     )
                     .await
                 }

@@ -2111,32 +2111,27 @@ async fn web_surface_challenge_is_typed_text() {
     }
 }
 
-/// A084: `public` becomes `private`; every other directive and header stays.
+/// A084: `public` becomes `private`; every other directive a private cache uses stays.
+/// (The fork's `privatize_cache_control` gave way to upstream's `shared_cache` rewrite, which
+/// also drops `s-maxage` and folds several fields into one.)
 #[test]
 fn privatize_cache_control_swaps_only_public() {
-    use axum::http::{header, HeaderMap, HeaderValue};
     let run = |values: &[&str]| {
-        let mut h = HeaderMap::new();
-        for v in values {
-            h.append(header::CACHE_CONTROL, HeaderValue::from_str(v).unwrap());
-        }
-        super::privatize_cache_control(&mut h);
-        h.get_all(header::CACHE_CONTROL)
-            .iter()
-            .map(|v| v.to_str().unwrap().to_string())
-            .collect::<Vec<_>>()
+        let (fallback, built) =
+            crate::shared_cache::private_cache_control(values.iter().map(|s| Some(*s)));
+        built.unwrap_or_else(|| fallback.to_string())
     };
     assert_eq!(
         run(&["public, max-age=60, must-revalidate"]),
-        ["private, max-age=60, must-revalidate"]
+        "private, max-age=60, must-revalidate"
     );
     assert_eq!(
         run(&["max-age=31536000,PUBLIC, immutable"]),
-        ["max-age=31536000, private, immutable"]
+        "private, max-age=31536000, immutable"
     );
-    assert_eq!(run(&["no-cache"]), ["no-cache"]);
-    assert_eq!(run(&["public", "max-age=5"]), ["private", "max-age=5"]);
-    assert!(run(&[]).is_empty());
+    assert_eq!(run(&["no-cache"]), "private, no-cache");
+    assert_eq!(run(&["public", "max-age=5"]), "private, max-age=5");
+    assert_eq!(run(&[]), "private");
 }
 
 /// B30: every token-route reply carries credentials or their listing and is never

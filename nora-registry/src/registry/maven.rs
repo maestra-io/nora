@@ -905,6 +905,12 @@ async fn download(
     } else {
         (None, None)
     };
+    // A stored copy whose bytes fail their pin is not a cache miss: it is answered fail-closed, no
+    // upstream is asked and the copy is not replaced by upstream bytes (GHSA-x5jx-6r5j-hjj9). The
+    // immutable read above fails closed the same way (no Maven copy carries proxy provenance).
+    if let Some(e @ crate::storage::StorageError::IntegrityViolation) = &read_failure {
+        return crate::registry::local_copy_unreadable("maven", &key, e);
+    }
 
     // maven-metadata.xml and SNAPSHOT artifacts are MUTABLE (rewritten as versions deploy); a
     // proxied mutable path must be revalidated against upstream unless within a positive
@@ -2438,3 +2444,7 @@ mod maven_version_metadata_identity;
 
 #[cfg(test)]
 mod url_fold;
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod stored_copy_fails_pin_tests;
