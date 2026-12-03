@@ -109,7 +109,7 @@ use axum::response::{IntoResponse, Response};
 use futures::StreamExt;
 use std::time::{Duration, Instant};
 
-/// The body of a publish handler that needs it whole in memory (npm, Maven, Cargo,
+/// The body of a publish handler that needs it whole in memory (npm, Maven, Cargo, Composer,
 /// deb, rpm), capped at `server.publish_body_limit_mb` instead of the global
 /// `body_limit_mb` that streamed Docker uploads need. A bigger body is a 413 as soon
 /// as the cap is crossed, before it is buffered whole. All of them together hold at most
@@ -4371,6 +4371,7 @@ mod tests {
             c.server.publish_body_limit_mb = 1;
             c.deb.enabled = true;
             c.rpm.enabled = true;
+            c.composer.enabled = true;
         });
         let over = vec![b'x'; 1024 * 1024 + 1];
         #[allow(unused_mut)]
@@ -4378,6 +4379,8 @@ mod tests {
             "/npm/pkg",
             "/maven2/com/acme/lib/1.0/lib-1.0.jar",
             "/cargo/api/v1/crates/new",
+            // Fork: Composer uploads too.
+            "/composer/packages/upload/acme/lib/1.0.0",
         ];
         // Not mounted on a --no-default-features (release) build.
         #[cfg(feature = "deb")]
@@ -4419,7 +4422,10 @@ mod tests {
         use crate::test_helpers::{create_test_context_with_config, send};
         use axum::http::Method;
         use std::sync::atomic::{AtomicUsize, Ordering};
-        let ctx = create_test_context_with_config(|c| c.server.publish_inflight_mb = 2);
+        let ctx = create_test_context_with_config(|c| {
+            c.server.publish_inflight_mb = 2;
+            c.composer.enabled = true;
+        });
         let pulled = std::sync::Arc::new(AtomicUsize::new(0));
         let (close, open) = tokio::sync::oneshot::channel();
         let app = ctx.app.clone();
@@ -4437,9 +4443,11 @@ mod tests {
         while pulled.load(Ordering::SeqCst) < 2 * MIB as usize {
             tokio::task::yield_now().await;
         }
-        let resp = send(&ctx.app, Method::PUT, "/npm/pkg", vec![b'x'; 16]).await;
-        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(resp.headers()[header::RETRY_AFTER], "10");
+        for uri in ["/npm/pkg", "/composer/packages/upload/acme/lib/1.0.0"] {
+            let resp = send(&ctx.app, Method::PUT, uri, vec![b'x'; 16]).await;
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{uri}");
+            assert_eq!(resp.headers()[header::RETRY_AFTER], "10");
+        }
 
         drop(close);
         assert_eq!(first.await.unwrap(), StatusCode::CREATED);

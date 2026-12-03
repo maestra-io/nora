@@ -37,7 +37,7 @@ use crate::registry_type::RegistryType;
 use crate::AppState;
 use axum::{
     body::{Body, Bytes},
-    extract::{Path, RawQuery, State},
+    extract::{DefaultBodyLimit, Path, RawQuery, State},
     http::{header, HeaderMap, HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, put},
@@ -90,13 +90,17 @@ pub fn routes() -> Router<AppState> {
             "/composer/api/security-advisories",
             get(security_advisories)
                 .post(security_advisories)
-                .fallback(|| async { method_not_allowed("GET, POST") }),
+                .fallback(|| async { method_not_allowed("GET, POST") })
+                // Fork: the cap the handler checks, enforced while the body is read.
+                .layer(DefaultBodyLimit::max(MAX_ADVISORY_QUERY)),
         )
         .route(
             "/composer/api/security-advisories/",
             get(security_advisories)
                 .post(security_advisories)
-                .fallback(|| async { method_not_allowed("GET, POST") }),
+                .fallback(|| async { method_not_allowed("GET, POST") })
+                // Fork: the cap the handler checks, enforced while the body is read.
+                .layer(DefaultBodyLimit::max(MAX_ADVISORY_QUERY)),
         )
         .route(
             "/composer/packages/upload/{vendor}/{package}/{version}",
@@ -2725,7 +2729,7 @@ async fn upload(
     Path((vendor, package, version)): Path<(String, String, String)>,
     Extension(authority): Extension<NamespaceAuthority>,
     user: Option<Extension<AuthenticatedUser>>,
-    body: Bytes,
+    body: Body,
 ) -> Response {
     if !is_valid_package_name(&vendor, &package) {
         return json_error(
@@ -2746,6 +2750,12 @@ async fn upload(
             "branch (dev) versions cannot be uploaded: upload a tagged release",
         );
     }
+    // Fork (A072): the body is read only for a caller the URL lets in, under the publish cap
+    // and the in-flight budget the other buffered publishes share.
+    let body = match crate::registry::PublishBody::read(&state, REGISTRY, body).await {
+        Ok(body) => body.0,
+        Err(response) => return response,
+    };
 
     let manifest = match zip::composer_json(&body) {
         Ok(manifest) => manifest,

@@ -1755,6 +1755,36 @@ async fn an_advisories_query_over_the_name_cap_is_refused_unforwarded() {
         .await
         .contains(&"/api/security-advisories/".to_string()));
 
+    // Fork: a body over the byte cap is refused as it passes the cap: what follows is never
+    // read (the global body limit is far above it).
+    for path in [
+        "/composer/api/security-advisories",
+        "/composer/api/security-advisories/",
+    ] {
+        let read_past = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = read_past.clone();
+        let first = futures::stream::once(async {
+            Ok::<_, std::io::Error>(Bytes::from(vec![b'x'; MAX_ADVISORY_QUERY + 1]))
+        });
+        let rest = futures::stream::once(async move {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok::<_, std::io::Error>(Bytes::from_static(b"x"))
+        });
+        let resp = send_with_headers(
+            &ctx.app,
+            Method::POST,
+            path,
+            vec![("content-type", "application/x-www-form-urlencoded")],
+            Body::from_stream(futures::StreamExt::chain(first, rest)),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE, "{path}");
+        assert!(
+            !read_past.load(std::sync::atomic::Ordering::SeqCst),
+            "{path}: the body was read past the cap"
+        );
+    }
+
     // At the cap, a query is answered: Composer itself asks 500 names at a time.
     let resp = send_with_headers(
         &ctx.app,
