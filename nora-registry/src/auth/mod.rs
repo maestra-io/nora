@@ -856,8 +856,12 @@ async fn authenticate(state: AppState, mut request: Request<Body>, next: Next) -
     // production shape, auth.htpasswd_allowed_peers): with htpasswd, the Basic path
     // checks htpasswd first and the token store second (#1094 order), so a
     // password that merely looks like a token cannot borrow a token's identity.
+    // Not on the Docker token service: it reads the Basic credential itself, and a Bearer
+    // there is no credential (an API token's `docker login` got an anonymous token).
     let nra_shortcut = htpasswd.is_none() && state.tokens.is_some();
-    if let Some(bearer) = basic_token_as_bearer(request.headers(), nra_shortcut) {
+    let rewrite = request.uri().path() != docker_token::TOKEN_PATH;
+    if let Some(bearer) = basic_token_as_bearer(request.headers(), nra_shortcut).filter(|_| rewrite)
+    {
         request.headers_mut().insert(header::AUTHORIZATION, bearer);
     }
 

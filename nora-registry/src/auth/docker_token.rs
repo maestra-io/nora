@@ -1524,4 +1524,44 @@ mod tests {
         let (status, _) = token(&ctx, vec![("authorization", &auth)]).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
     }
+
+    /// Maestra's shape: htpasswd answers only its allowed peers, so elsewhere a Basic password
+    /// can only be an API token. `docker login -p nra_…` gets a token that pushes, and a wrong
+    /// API token is refused, not handed an anonymous token.
+    #[tokio::test]
+    async fn an_api_token_gets_a_token_that_pushes_where_htpasswd_does_not_apply() {
+        let ctx = crate::test_helpers::create_test_context_with_auth_and_config(
+            &[("alice", "secret")],
+            |cfg| {
+                cfg.auth.docker_anon_pull = true;
+                cfg.auth.htpasswd_allowed_peers =
+                    Some(crate::config::TrustedProxies::parse("10.255.255.1"));
+            },
+        );
+        let minted = ctx
+            .state
+            .tokens
+            .as_ref()
+            .unwrap()
+            .mint_token(
+                "bob",
+                crate::tokens::MintLifetime::days(1, None),
+                None,
+                crate::tokens::Role::Write,
+            )
+            .await
+            .unwrap();
+        let (status, docker) =
+            token(&ctx, vec![("authorization", &basic("bob", &minted.token))]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            with_bearer(&ctx, Method::POST, UPLOAD, &docker.unwrap())
+                .await
+                .status(),
+            StatusCode::ACCEPTED
+        );
+        let wrong = basic("bob", "nra_00000000000000000000000000000000");
+        let (status, _) = token(&ctx, vec![("authorization", &wrong)]).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
 }
