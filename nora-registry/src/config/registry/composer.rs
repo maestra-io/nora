@@ -13,7 +13,10 @@ pub struct ComposerConfig {
     pub enabled: bool,
     /// Single upstream Composer repository (its root, where `packages.json` lives).
     /// Used only when `proxies` is empty; see [`ComposerConfig::upstreams`].
-    #[serde(default = "default_composer_proxy")]
+    #[serde(
+        default = "default_composer_proxy",
+        deserialize_with = "super::super::deserialize_upstream"
+    )]
     pub proxy: Option<String>,
     #[serde(default, skip_serializing)]
     pub proxy_auth: Option<ProtectedString>,
@@ -224,6 +227,14 @@ mod tests {
 
         let mut c = ComposerConfig::default();
         c.proxy = None;
+        assert!(c.upstreams().is_empty());
+    }
+
+    /// `proxy = ""` in the file is hosted only, as `NORA_COMPOSER_PROXY=""` is: no upstream
+    /// with an empty address.
+    #[test]
+    fn an_empty_proxy_in_the_file_is_hosted_only() {
+        let c: ComposerConfig = toml::from_str("enabled = true\nproxy = \"\"\n").unwrap();
         assert!(c.upstreams().is_empty());
     }
 
