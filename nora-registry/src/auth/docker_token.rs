@@ -183,7 +183,7 @@ impl DockerTokens {
     pub(crate) async fn load_or_create_in(
         storage: &crate::storage::Storage,
     ) -> std::io::Result<Self> {
-        let key = format!("{}{KEY_FILE}", crate::tokens::STORAGE_PREFIX);
+        let key = storage_key();
         // The second round reads what a racing replica stored.
         for _ in 0..2 {
             match storage.get(&key).await {
@@ -283,7 +283,18 @@ impl DockerTokens {
     }
 
     /// What a token presented at `now` speaks for; `None` when NORA did not sign it, it is
-    /// not a Docker token or it has expired.
+    /// not a Docker token, it has expired, or its claims are none [`Self::mint`] makes.
+    ///
+    /// Fork: a signature is not taken for more than the service mints. Accepted, each with
+    /// `iss`/`aud` as minted and `exp` = `iat` + [`TTL_SECS`]:
+    /// - no `role`, no `tok`, empty `sub`: anonymous (pull only);
+    /// - `role` read or write, no `tok`, a `sub`: an htpasswd user (htpasswd never yields
+    ///   admin);
+    /// - any `role`, a non-empty `tok`, a `sub`: an API token's user, the role then re-read
+    ///   from the token store at every use.
+    ///
+    /// Anything else (admin without `tok`, a `tok` or `sub` without a `role`, a `role`
+    /// without a `sub`, another lifetime) is refused.
     pub(crate) fn verify(&self, token: &str, now: u64) -> Option<Grant> {
         let (claims, mac) = token.strip_prefix(PREFIX)?.split_once('.')?;
         // `verify_slice` compares in constant time; the claims are read only once it passes.
@@ -291,18 +302,39 @@ impl DockerTokens {
             .verify_slice(&URL_SAFE_NO_PAD.decode(mac).ok()?)
             .ok()?;
         let claims: Claims = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(claims).ok()?).ok()?;
-        if claims.iss != ISSUER || claims.aud != AUDIENCE || now >= claims.exp {
+        if claims.iss != ISSUER
+            || claims.aud != AUDIENCE
+            || now >= claims.exp
+            || claims.exp.checked_sub(claims.iat) != Some(TTL_SECS)
+        {
             return None;
         }
-        Some(match claims.role {
-            None => Grant::Anonymous,
-            Some(role) => Grant::User {
-                user: claims.sub,
-                role,
-                api_token: claims.tok,
-            },
-        })
+        match (claims.role, claims.tok) {
+            (None, None) if claims.sub.is_empty() => Some(Grant::Anonymous),
+            (Some(role @ (Role::Read | Role::Write)), None) if !claims.sub.is_empty() => {
+                Some(Grant::User {
+                    user: claims.sub,
+                    role,
+                    api_token: None,
+                })
+            }
+            (Some(role), Some(tok)) if !claims.sub.is_empty() && !tok.is_empty() => {
+                Some(Grant::User {
+                    user: claims.sub,
+                    role,
+                    api_token: Some(tok),
+                })
+            }
+            _ => None,
+        }
     }
+}
+
+/// Fork: the storage key of the signing key. A backup leaves it out (a restore needs none: a
+/// missing key is made on first use, and tokens signed with the old one stop verifying, so
+/// clients ask the token service again); `migrate` copies it, as it copies the API tokens.
+pub(crate) fn storage_key() -> String {
+    format!("{}{KEY_FILE}", crate::tokens::STORAGE_PREFIX)
 }
 
 fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -1262,6 +1294,108 @@ mod tests {
             tokens.verify(&anonymous, 1_000),
             Some(super::Grant::Anonymous)
         );
+    }
+
+    /// Fork: a token signed with the right key is still refused when its claims are none
+    /// the service mints: an admin role with no API token behind it above all.
+    #[test]
+    fn a_signed_token_outside_what_the_service_mints_is_refused() {
+        use crate::tokens::Role;
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let tokens = super::DockerTokens::load_or_create(dir.path()).unwrap();
+        let sign = |claims: serde_json::Value| {
+            let claims = super::URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap());
+            let mac = super::URL_SAFE_NO_PAD
+                .encode(hmac::Mac::finalize(tokens.mac(&claims)).into_bytes());
+            format!("{}{claims}.{mac}", super::PREFIX)
+        };
+        let claims = |sub: &str, role: Option<Role>, tok: Option<&str>, iat: u64, exp: u64| {
+            let mut c = json!({"iss": super::ISSUER, "aud": super::AUDIENCE, "sub": sub,
+                               "iat": iat, "exp": exp});
+            if let Some(role) = role {
+                c["role"] = serde_json::to_value(role).unwrap();
+            }
+            if let Some(tok) = tok {
+                c["tok"] = json!(tok);
+            }
+            c
+        };
+        let ttl = super::TTL_SECS;
+        let now = 1_000;
+        // What mint makes, signed by hand: accepted.
+        for (sub, role, tok) in [
+            ("", None, None),
+            ("alice", Some(Role::Read), None),
+            ("alice", Some(Role::Write), None),
+            ("bob", Some(Role::Admin), Some("0123456789abcdef")),
+        ] {
+            let token = sign(claims(sub, role.clone(), tok, now, now + ttl));
+            assert!(
+                tokens.verify(&token, now).is_some(),
+                "{sub} {role:?} {tok:?}"
+            );
+        }
+        // What it never makes: refused.
+        for (what, c) in [
+            (
+                "admin without an API token",
+                claims("root", Some(Role::Admin), None, now, now + ttl),
+            ),
+            (
+                "anonymous naming a user",
+                claims("root", None, None, now, now + ttl),
+            ),
+            (
+                "anonymous bound to a token",
+                claims("", None, Some("0123456789abcdef"), now, now + ttl),
+            ),
+            (
+                "a role without a user",
+                claims("", Some(Role::Write), None, now, now + ttl),
+            ),
+            (
+                "an empty API token",
+                claims("bob", Some(Role::Admin), Some(""), now, now + ttl),
+            ),
+            ("a longer life", claims("", None, None, now, now + 10 * ttl)),
+            ("a shorter life", claims("", None, None, now, now + 1)),
+        ] {
+            assert_eq!(tokens.verify(&sign(c), now), None, "{what}");
+        }
+    }
+
+    /// Fork: the key the server uses, on local storage, is owner-only like the other key
+    /// files, and so are the API token records beside it.
+    #[tokio::test]
+    async fn the_key_on_local_storage_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let storage = crate::storage::Storage::new_local(dir.path().to_str().unwrap());
+        super::DockerTokens::load_or_create_in(&storage)
+            .await
+            .unwrap();
+        let minted = crate::tokens::TokenStore::new(storage.clone())
+            .mint_token(
+                "bob",
+                crate::tokens::MintLifetime::days(1, None),
+                None,
+                crate::tokens::Role::Read,
+            )
+            .await
+            .unwrap();
+        let record = format!(
+            "{}{}.json",
+            crate::tokens::STORAGE_PREFIX,
+            crate::tokens::file_id(&minted.token)
+        );
+        for key in [super::storage_key(), record] {
+            let mode = std::fs::metadata(dir.path().join(&key))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "{key}");
+        }
     }
 
     /// The key is made once and kept: a restart, or a second replica on the same directory,

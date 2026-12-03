@@ -806,6 +806,13 @@ impl LocalStorage {
     /// caller renames it into place.
     async fn write_tmp(&self, dest: &Path, data: &[u8], place: TmpPlace) -> Result<TmpFileGuard> {
         let (tmp, mut file) = self.create_tmp_in(dest, place).await?;
+        // Fork: what is kept under the token prefix (API token hashes, the Docker token
+        // signing key) is owner-only, made so before a byte of it is written.
+        if dest.starts_with(self.base_path.join(crate::tokens::STORAGE_PREFIX)) {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .await?;
+        }
         file.write_all(data).await?;
         file.flush().await?;
         file.sync_all().await?;

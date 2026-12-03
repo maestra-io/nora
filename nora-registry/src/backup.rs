@@ -10,7 +10,9 @@
 //! artifacts. An archive from before they moved to storage carries them under
 //! [`LOCAL_PREFIX`] (`tokens/<16hex>.json`, `quarantine.jsonl`), which a restore
 //! writes into storage. The repository signing key is deliberately left out
-//! (`test_backup_omits_signing_key`): keep it in a secret store.
+//! (`test_backup_omits_signing_key`): keep it in a secret store. So is the Docker token
+//! signing key beside the API tokens: a restore makes a new one on first use
+//! (`test_backup_omits_the_docker_token_key`).
 
 use crate::datetime::UtcTime;
 use crate::digest_quarantine::{self, LEDGER_FILE};
@@ -173,6 +175,9 @@ pub async fn create_backup(storage: &Storage, output: &Path) -> Result<BackupSta
     // With local storage the legacy ledger file sits at the storage root; its entries
     // are in storage since the first start that imported it.
     keys.retain(|k| k != LEDGER_FILE);
+    // Fork: the Docker token signing key is a secret, not state: a restore makes a new one.
+    let docker_key = crate::auth::docker_token::storage_key();
+    keys.retain(|k| *k != docker_key);
 
     if keys.is_empty() {
         println!("No artifacts found in storage. Creating empty backup.");
@@ -1043,6 +1048,56 @@ mod tests {
             names.iter().any(|n| n.contains("test.jar")),
             "backup tar must contain the real artifact: {names:?}"
         );
+    }
+
+    /// Fork: the Docker token signing key, kept beside the API tokens, is never in a backup.
+    /// A restore does not need it: the first start after it makes a new key, and a token the
+    /// old key signed simply stops verifying (the client asks the token service again).
+    #[tokio::test]
+    async fn test_backup_omits_the_docker_token_key() {
+        use crate::auth::docker_token::{storage_key, DockerTokens, Grant};
+        let src = tempfile::tempdir().unwrap();
+        let storage = Storage::new_local(src.path().join("data").to_str().unwrap());
+        storage.put("raw/a/1.bin", b"artifact").await.unwrap();
+        let old = DockerTokens::load_or_create_in(&storage).await.unwrap();
+        let signed = old.mint(&Grant::Anonymous, 1_000);
+        assert!(storage.get(&storage_key()).await.is_ok());
+
+        let backup_file = src.path().join("backup.tar.gz");
+        let stats = create_backup(&storage, &backup_file).await.unwrap();
+        assert_eq!(stats.artifact_count, 1, "the artifact alone");
+        let names: Vec<String> = tar::Archive::new(flate2::read::GzDecoder::new(
+            fs::File::open(&backup_file).unwrap(),
+        ))
+        .entries()
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter_map(|e| e.path().ok().map(|p| p.to_string_lossy().into_owned()))
+        .collect();
+        assert!(
+            !names.iter().any(|n| n.contains("docker-token")),
+            "the backup carries the Docker token key: {names:?}"
+        );
+
+        let dst = tempfile::tempdir().unwrap();
+        let restored = Storage::new_local(dst.path().join("data").to_str().unwrap());
+        restore_backup(&restored, &backup_file, false)
+            .await
+            .unwrap();
+        assert!(restored.get("raw/a/1.bin").await.is_ok());
+        assert!(matches!(
+            restored.get(&storage_key()).await,
+            Err(crate::storage::StorageError::NotFound)
+        ));
+        let new = DockerTokens::load_or_create_in(&restored).await.unwrap();
+        assert_eq!(
+            new.verify(&signed, 1_000),
+            None,
+            "an old token still verifies"
+        );
+        let fresh = new.mint(&Grant::Anonymous, 1_000);
+        assert_eq!(new.verify(&fresh, 1_000), Some(Grant::Anonymous));
+        assert!(restored.get(&storage_key()).await.is_ok());
     }
 
     /// Tokens and the quarantine ledger are internal keys `list()` hides; a backup
