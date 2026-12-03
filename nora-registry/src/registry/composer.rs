@@ -2860,9 +2860,25 @@ async fn upload(
         Err(crate::storage::StorageError::NotFound) => {}
         Err(e) => return crate::registry::local_copy_unreadable(REGISTRY, &version_key, &e),
     }
-    if let Err(e) = state.storage.put(&dist_key, &body).await {
-        tracing::error!(registry = REGISTRY, key = dist_key, error = %e, "failed to store archive");
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    // Fork (A033): create-only, as the lock above is this process's alone: a replica that
+    // stored other bytes for the version first wins, and this upload is a 409. The same bytes
+    // (a retry, or the same upload racing) go on to the version record.
+    match state.storage.put_if_absent(&dist_key, body.clone()).await {
+        Ok(true) => {}
+        Ok(false) => match state.storage.get(&dist_key).await {
+            Ok(stored) if stored == body => {}
+            Ok(_) => {
+                return json_error(
+                    StatusCode::CONFLICT,
+                    &format!("{name} {version} already has another archive: another upload of it is in progress or did not finish"),
+                )
+            }
+            Err(e) => return crate::registry::local_copy_unreadable(REGISTRY, &dist_key, &e),
+        },
+        Err(e) => {
+            tracing::error!(registry = REGISTRY, key = dist_key, error = %e, "failed to store archive");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
     }
     if let Err(e) = state
         .storage
@@ -2871,9 +2887,23 @@ async fn upload(
     {
         tracing::warn!(registry = REGISTRY, key = dist_key, error = %e, "failed to store archive digest");
     }
-    if let Err(e) = state.storage.put(&version_key, &version_doc).await {
-        tracing::error!(registry = REGISTRY, key = version_key, error = %e, "failed to store version");
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    // Create-only too: of two replicas uploading the version, one answers 201.
+    match state
+        .storage
+        .put_if_absent(&version_key, Bytes::from(version_doc))
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            return json_error(
+                StatusCode::CONFLICT,
+                &format!("{name} {version} already exists"),
+            )
+        }
+        Err(e) => {
+            tracing::error!(registry = REGISTRY, key = version_key, error = %e, "failed to store version");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
     }
     // A 201 means the version is listed in what is served: the document holding it is stored.
     // A version the stored document does not hold is taken back, so a retry publishes it

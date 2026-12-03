@@ -1531,6 +1531,70 @@ async fn a_hosted_package_is_never_merged_with_an_upstream() {
     );
 }
 
+/// Fork (A033): two replicas over one store upload the same version: one answers 201, and
+/// what is served is the archive the listed version names. The publish lock is each
+/// process's own, so the store's create-only writes decide.
+#[tokio::test]
+async fn two_replicas_never_both_publish_one_version() {
+    let (storage, ops) = crate::test_helpers::op_counting_storage();
+    let replica = || {
+        crate::test_helpers::create_test_context_with_storage_and_config(storage.clone(), |c| {
+            c.composer.enabled = true
+        })
+    };
+    let (a, b) = (replica(), replica());
+    let path = "/composer/packages/upload/acme/greeter/1.0.0";
+    for (held, same_bytes) in [
+        ("composer/hosted/acme/greeter/dists/1.0.0.0.zip", false),
+        ("composer/hosted/acme/greeter/versions/1.0.0.0.json", true),
+    ] {
+        for key in storage.list("composer/").await.unwrap() {
+            storage.delete(&key).await.unwrap();
+        }
+        let first = upload_zip("acme/greeter", None);
+        let second = if same_bytes {
+            first.clone()
+        } else {
+            upload_zip("acme/greeter", Some("1.0.0"))
+        };
+        // A has checked that the version is new and parks before it writes `held`.
+        ops.hold_next_put(held);
+        let app = a.app.clone();
+        let body = first.clone();
+        let racing =
+            tokio::spawn(async move { send(&app, Method::PUT, path, body).await.status() });
+        ops.put_parked().await;
+        let b_status = send(&b.app, Method::PUT, path, second.clone())
+            .await
+            .status();
+        ops.release_put();
+        let a_status = racing.await.unwrap();
+        let statuses = [a_status, b_status];
+        assert_eq!(
+            statuses
+                .iter()
+                .filter(|s| **s == StatusCode::CREATED)
+                .count(),
+            1,
+            "{held}: {statuses:?}"
+        );
+        assert!(
+            statuses.contains(&StatusCode::CONFLICT),
+            "{held}: {statuses:?}"
+        );
+        let listed = versions_of(
+            &json_of(send(&b.app, Method::GET, "/composer/p2/acme/greeter.json", "").await).await,
+            "acme/greeter",
+        );
+        assert_eq!(listed.len(), 1, "{held}");
+        let stored = storage
+            .get("composer/hosted/acme/greeter/dists/1.0.0.0.zip")
+            .await
+            .unwrap();
+        assert_eq!(listed[0]["dist"]["shasum"], sha1_hex(&stored), "{held}");
+    }
+}
+
 #[tokio::test]
 async fn a_hosted_only_root_names_its_packages() {
     let ctx = hosted_ctx();
