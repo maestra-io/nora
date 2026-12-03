@@ -890,11 +890,24 @@ mod tests {
             token(&ctx, vec![("authorization", &basic("bob", &minted.token))]).await;
         assert_eq!(status, StatusCode::OK);
         let token = token.unwrap();
-        let record = format!(
-            "{}{}.json",
-            crate::tokens::STORAGE_PREFIX,
-            crate::tokens::file_id(&minted.token)
+        // Fork: the precondition upstream's helper checked before its sleep, deterministic: the
+        // Docker token speaks for the live API token. (A write here would put the record in the
+        // store's verify cache, which then holds the rewritten expiry below off for its TTL;
+        // the bound token writing while live is docker_token_for_api_token's check.)
+        let file_id = crate::tokens::file_id(&minted.token);
+        assert_eq!(
+            ctx.state
+                .docker_tokens
+                .as_ref()
+                .unwrap()
+                .verify(&token, super::now_secs()),
+            Some(super::Grant::User {
+                user: "bob".into(),
+                role: crate::tokens::Role::Write,
+                api_token: Some(file_id.clone()),
+            })
         );
+        let record = format!("{}{file_id}.json", crate::tokens::STORAGE_PREFIX);
         let mut info: crate::tokens::TokenInfo =
             serde_json::from_slice(&ctx.state.storage.get(&record).await.unwrap()).unwrap();
         info.expires_at = info.created_at.saturating_sub(1);
