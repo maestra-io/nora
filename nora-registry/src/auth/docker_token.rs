@@ -497,6 +497,9 @@ async fn issue(
             if !form && tokens.is_retry_of_refused_grant(client_ip, encoded).await {
                 return wrong_credentials("Invalid username or password");
             }
+            if let Some(answer) = workload_token(&state, encoded).await {
+                return answer;
+            }
             // Decided as a read: the token carries the role, and a read-only credential is
             // refused when it writes, as on the Basic path.
             // Maestra: htpasswd passwords only from auth.htpasswd_allowed_peers (TCP peer).
@@ -568,6 +571,60 @@ async fn issue(
         }),
     )
         .into_response()
+}
+
+/// Maestra: a workload credential (an OIDC JWT or session, `docker login -p "$JWT"`) gets itself
+/// back as the token once it verifies. The registry then checks it on every request as a Bearer
+/// workload credential, with its role, namespace scope and lifetime; a NORA Docker token would
+/// carry none of the scope. `None`: not a workload credential, or no OIDC to check it.
+async fn workload_token(state: &AppState, encoded: &str) -> Option<Response> {
+    let (_, password) = super::basic_credentials(encoded).ok()?;
+    let is_session = super::oidc_session::is_session_token(&password);
+    let is_jwt = password.starts_with("eyJ") && password.split('.').count() == 3;
+    let oidc = state.oidc.as_deref().filter(|_| is_session || is_jwt)?;
+    let verdict = if is_session {
+        oidc.verify_session(&state.storage, &password)
+            .await
+            .map_err(|e| match e {
+                super::oidc_session::SessionError::Storage(e) => Some(e),
+                super::oidc_session::SessionError::Invalid => None,
+            })
+    } else if oidc.is_active() {
+        oidc.validate_token(&password).await.map_err(|_| None)
+    } else {
+        return None;
+    };
+    let identity = match verdict {
+        Ok(identity) => identity,
+        Err(Some(e)) => {
+            tracing::error!(error = %e, "session store read failed during docker token request");
+            return Some(
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Token verification unavailable",
+                )
+                    .into_response(),
+            );
+        }
+        Err(None) => return Some(wrong_credentials("Invalid or expired token")),
+    };
+    let now = now_secs();
+    let expires_in = identity.expires_at.saturating_sub(now).clamp(1, TTL_SECS);
+    let issued_at = UtcTime::from_unix(now as i64, 0)
+        .unwrap_or(UtcTime::EPOCH)
+        .rfc3339_secs();
+    Some(
+        (
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(TokenResponse {
+                access_token: password.clone(),
+                token: password,
+                expires_in,
+                issued_at,
+            }),
+        )
+            .into_response(),
+    )
 }
 
 /// The answer to credentials that do not pass.
@@ -1562,6 +1619,88 @@ mod tests {
         );
         let wrong = basic("bob", "nra_00000000000000000000000000000000");
         let (status, _) = token(&ctx, vec![("authorization", &wrong)]).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    fn workload_jwt(issuer: &str, subject: &str) -> String {
+        use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
+        let mut header = Header::new(Algorithm::RS256);
+        header.kid = Some("test-key-1".to_string());
+        let now = super::now_secs();
+        let claims = serde_json::json!({
+            "iss": issuer, "sub": subject, "aud": "nora", "iat": now, "exp": now + 600,
+        });
+        let key = EncodingKey::from_rsa_pem(
+            crate::auth::oidc_integration_tests::TEST_RSA_PRIVATE_KEY.as_bytes(),
+        )
+        .unwrap();
+        encode(&header, &claims, &key).unwrap()
+    }
+
+    /// `docker login -p "$JWT"` (a CI workload), as Basic and as containerd's password grant:
+    /// the token pushes within the identity's namespace scope and nowhere else, and a JWT that
+    /// does not verify is refused. Before, the grant was refused (401) or, behind the Basic to
+    /// Bearer rewrite, answered with an anonymous token.
+    #[tokio::test]
+    async fn a_workload_jwt_pushes_within_its_scope_through_the_token_service() {
+        use crate::config::{OidcConfig, OidcProvider, OidcRoleRule, ScopeEnforcement};
+        let jwks = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::path("/.well-known/jwks.json"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_raw(
+                crate::auth::oidc_integration_tests::TEST_JWKS_JSON,
+                "application/json",
+            ))
+            .mount(&jwks)
+            .await;
+        let issuer = jwks.uri();
+        let ctx = crate::test_helpers::create_test_context_with_auth_and_config(&[], |cfg| {
+            cfg.auth.docker_anon_pull = true;
+            cfg.auth.oidc = OidcConfig {
+                enabled: true,
+                providers: vec![OidcProvider {
+                    name: "ci".into(),
+                    issuer: issuer.clone(),
+                    jwks_uri: None,
+                    audience: "nora".into(),
+                    any_audience: false,
+                    algorithms: vec!["RS256".into()],
+                    max_token_lifetime_secs: 900,
+                    session_lifetime_secs: 0,
+                    namespace_scope: vec!["team/*".into()],
+                    namespace_scope_enforcement: ScopeEnforcement::Enforce,
+                    enabled: true,
+                    role_rules: vec![OidcRoleRule {
+                        pattern: "repo:myorg/*".into(),
+                        role: "write".into(),
+                        namespace_scope: None,
+                    }],
+                }],
+                ..Default::default()
+            };
+        });
+        let jwt = workload_jwt(&issuer, "repo:myorg/app:ref:refs/heads/main");
+        let (status, by_basic) = token(&ctx, vec![("authorization", &basic("ci", &jwt))]).await;
+        assert_eq!(status, StatusCode::OK);
+        let form = format!("grant_type=password&username=ci&password={jwt}&service=nora");
+        let resp = send_with_headers(
+            &ctx.app,
+            Method::POST,
+            "/api/docker/token",
+            vec![("content-type", "application/x-www-form-urlencoded")],
+            form,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+        let by_form = body["access_token"].as_str().unwrap().to_string();
+        for issued in [by_basic.unwrap(), by_form] {
+            let in_scope = with_bearer(&ctx, Method::POST, "/v2/team/app/blobs/uploads/", &issued);
+            assert_eq!(in_scope.await.status(), StatusCode::ACCEPTED);
+            let out_of_scope = with_bearer(&ctx, Method::POST, UPLOAD, &issued).await;
+            assert_eq!(out_of_scope.status(), StatusCode::FORBIDDEN);
+        }
+        let forged = format!("{}x", &jwt[..jwt.len() - 1]);
+        let (status, _) = token(&ctx, vec![("authorization", &basic("ci", &forged))]).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
 }
