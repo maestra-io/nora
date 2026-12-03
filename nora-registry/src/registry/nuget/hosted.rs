@@ -170,6 +170,20 @@ fn meta_key(id_lower: &str) -> String {
     format!("{META_PREFIX}{id_lower}.json")
 }
 
+/// Fork: whether `id_lower` has a state document (it was pushed here). Once it has, only the
+/// versions the document names are served, so `nora import` refuses a version of it rather
+/// than store one that no route answers.
+pub(crate) async fn has_state_document(
+    storage: &Storage,
+    id_lower: &str,
+) -> Result<bool, StorageError> {
+    match storage.get(&meta_key(id_lower)).await {
+        Ok(_) => Ok(true),
+        Err(StorageError::NotFound) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 #[derive(Debug, PartialEq)]
 enum LoadError {
     /// Storage did not answer: transient, retry.
@@ -4340,6 +4354,76 @@ Jd74nq6dNCjpWG4drIsyhqX+
         // An adopted version stays immutable, its identical re-push idempotent.
         assert_eq!(push(&ctx.app, &other, &h).await, StatusCode::CONFLICT);
         assert_eq!(push(&ctx.app, &imp[1], &h).await, StatusCode::OK);
+    }
+
+    /// Fork (review gap): an ID with both a state document (a push) and `nora import` records
+    /// of a version imported after it: restore, the flat container, the registration and search
+    /// answer the same set of versions, the document's.
+    #[tokio::test]
+    async fn an_id_pushed_then_imported_answers_one_set_of_versions() {
+        use super::test_support::nupkg_with_payload;
+        let ctx = create_test_context_with_anonymous_read_and_config(&[("ci", "secret")], |cfg| {
+            cfg.nuget.enabled = true;
+            cfg.nuget.proxy = Some("http://127.0.0.1:1".to_string());
+            cfg.nuget.proxy_timeout = 1;
+            cfg.nuget.metadata_proxy_timeout = 1;
+            cfg.nuget.hosted_ids = vec!["Imp.Lib".to_string()];
+        });
+        let st = &ctx.state.storage;
+        let write = ctx
+            .state
+            .tokens
+            .as_ref()
+            .unwrap()
+            .create_token("ci", 1, None, crate::tokens::Role::Write)
+            .await
+            .unwrap();
+        let pushed = nupkg_with_payload("Imp.Lib", "1.0.0", "", "pushed-A");
+        assert_eq!(
+            push(&ctx.app, &pushed, &[("X-NuGet-ApiKey", write.as_str())]).await,
+            StatusCode::CREATED
+        );
+        assert!(st.stat("nuget/hosted-meta/imp.lib.json").await.is_some());
+        // Then `nora import` brings 2.0.0 (import/transfer.rs writes, in its order).
+        let imported = nupkg_with_payload("Imp.Lib", "2.0.0", "", "imp-B");
+        let key = crate::registry::nuget::package_key("Imp.Lib", "2.0.0").unwrap();
+        let pkg =
+            crate::registry::nuget::imported_package(&key, std::io::Cursor::new(imported.clone()))
+                .unwrap();
+        st.put(&pkg.marker_key, b"").await.unwrap();
+        st.put(&key, &imported).await.unwrap();
+        st.put(&pkg.nuspec_key, &pkg.nuspec).await.unwrap();
+        st.put(&pkg.record_key, &pkg.record).await.unwrap();
+        crate::registry::nuget::hosted::refresh(&ctx.state).await;
+
+        let url = |v: &str| format!("/nuget/v3/flatcontainer/imp.lib/{v}/imp.lib.{v}.nupkg");
+        let one = serde_json::json!(["1.0.0"]);
+        // The state document decides: 2.0.0 is in no answer (`nora import` now refuses to
+        // store it: transfer::tests::an_import_into_a_pushed_nuget_id_is_refused).
+        let (s, idx) = get_json(&ctx.app, "/nuget/v3/flatcontainer/imp.lib/index.json").await;
+        assert_eq!((s, &idx["versions"]), (StatusCode::OK, &one));
+        assert_eq!(
+            get_bytes(&ctx.app, &url("1.0.0")).await,
+            (StatusCode::OK, pushed)
+        );
+        assert_eq!(
+            get_bytes(&ctx.app, &url("2.0.0")).await.0,
+            StatusCode::NOT_FOUND
+        );
+        let (s, reg) = get_json(&ctx.app, "/nuget/v3/registration/imp.lib/index.json").await;
+        assert_eq!(s, StatusCode::OK);
+        let listed: Vec<&str> = reg["items"][0]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| l["catalogEntry"]["version"].as_str().unwrap())
+            .collect();
+        assert_eq!(listed, ["1.0.0"]);
+        let (s, found) = get_json(&ctx.app, "/nuget/v3/query?q=imp.lib").await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(found["totalHits"], 1);
+        assert_eq!(found["data"][0]["version"], "1.0.0");
+        assert_eq!(found["data"][0]["versions"].as_array().unwrap().len(), 1);
     }
 
     /// A version brought in by `nora import` alone (records, no state document) can be

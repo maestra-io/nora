@@ -246,6 +246,30 @@ pub async fn transfer_artifact(
     } else {
         None
     };
+    // 4c'. Fork: an ID pushed here has a state document, and only the versions it names are
+    // served: an imported version of it would be stored and never answered.
+    if let Some(id) = nuget_package
+        .as_ref()
+        .and(key.strip_prefix("nuget/flatcontainer/"))
+        .and_then(|rest| rest.split('/').next())
+    {
+        match crate::registry::nuget::hosted::has_state_document(storage, id).await {
+            Ok(false) => {}
+            Ok(true) => {
+                return Outcome::Failed {
+                    reason: format!(
+                        "{}: {id} was pushed to this NORA and serves the versions its pushes name: push this version instead of importing it",
+                        artifact.path
+                    ),
+                }
+            }
+            Err(e) => {
+                return Outcome::Failed {
+                    reason: format!("{}: reading the hosted state of {id}: {e}", artifact.path),
+                }
+            }
+        }
+    }
     // 4d. A PyPI file's project, from the key the layout built (`pypi/<project>/<file>`).
     let pypi_file = if rt == RegistryType::PyPI {
         match key
@@ -731,6 +755,59 @@ mod tests {
             dry_run: false,
             allow_sha1: false,
             public_base: "http://nora.test",
+        }
+    }
+
+    /// Fork: a NuGet version of an ID pushed here (it has a state document) is not imported:
+    /// nothing of it is stored. Without a document the same package is imported.
+    #[tokio::test]
+    async fn an_import_into_a_pushed_nuget_id_is_refused() {
+        let bytes = crate::registry::nuget::hosted::test_support::nupkg_with_payload(
+            "Imp.Lib", "2.0.0", "", "imp-B",
+        );
+        let key = crate::registry::nuget::package_key("Imp.Lib", "2.0.0").unwrap();
+        let art = ArtifactRef {
+            repo: "r".into(),
+            path: "Imp.Lib/2.0.0/imp.lib.2.0.0.nupkg".into(),
+            name: "imp.lib.2.0.0.nupkg".into(),
+            size: None,
+            sha256: Some(hex::encode(sha2::Sha256::digest(&bytes))),
+            sha1: None,
+        };
+        for pushed in [true, false] {
+            let (storage, curation, tmp) = harness().await;
+            if pushed {
+                storage
+                    .put("nuget/hosted-meta/imp.lib.json", b"{}")
+                    .await
+                    .unwrap();
+            }
+            let src = MockSource {
+                body: bytes.clone(),
+                fail_download: false,
+            };
+            let out = transfer_artifact(
+                &src,
+                &art,
+                &key,
+                RegistryType::Nuget,
+                "imp.lib",
+                "src-host",
+                &storage,
+                &Default::default(),
+                &curation,
+                &tmp.path().join("t"),
+                commit_opts(),
+            )
+            .await;
+            let stored = storage.list("nuget/").await.unwrap();
+            if pushed {
+                assert!(matches!(out, Outcome::Failed { .. }), "{out:?}");
+                assert!(!stored.iter().any(|k| k.contains("2.0.0")), "{stored:?}");
+            } else {
+                assert!(matches!(out, Outcome::Imported { .. }), "{out:?}");
+                assert!(stored.contains(&key), "{stored:?}");
+            }
         }
     }
 
