@@ -76,12 +76,14 @@ pub struct StorageConfig {
     /// `Retry-After`, and writes are refused until the store answers again (#1182). `0` waits
     /// as long as the store client retries, as NORA 1.4.5 and earlier did: for a slow store
     /// that is recovering. Env: `NORA_STORAGE_ANSWER_TIMEOUT_SECS`.
+    /// Fork default 30 (upstream: 10): the fork's former metadata bound; an object store whose
+    /// p99 is several seconds would otherwise mark itself lost on one slow read.
     #[serde(default = "default_answer_timeout_secs")]
     pub answer_timeout_secs: u64,
 }
 
 pub(super) fn default_answer_timeout_secs() -> u64 {
-    10
+    30
 }
 
 pub(super) fn default_s3_region() -> String {

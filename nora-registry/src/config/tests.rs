@@ -638,6 +638,18 @@ fn test_audit_rotation_defaults_toml_and_env() {
     assert!(typo.unwrap_err().contains("NORA_AUDIT_MAX_SIZE_MB"));
 }
 
+/// Fork defaults where upstream's differ (both from the file and from `Default`):
+/// `[storage] answer_timeout_secs` 30 (upstream 10), `docker.head_tag_rate_limited_as_404`
+/// false (upstream true).
+#[test]
+fn fork_defaults_for_answer_timeout_and_head_tag_404() {
+    let config: Config = toml::from_str("[storage]\nmode = \"local\"").unwrap();
+    for config in [config, Config::default()] {
+        assert_eq!(config.storage.answer_timeout_secs, 30);
+        assert!(!config.docker.head_tag_rate_limited_as_404);
+    }
+}
+
 #[test]
 fn test_docker_anon_pull_defaults_false() {
     // Fail-closed: absent from config => off, and independent of anonymous_read.

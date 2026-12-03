@@ -50,7 +50,9 @@ pub struct DockerConfig {
     /// `X-Nora-Rate-Limited: true`) instead of `429` (#1332). BuildKit and kaniko check a tag
     /// with `HEAD` before they push it and fail on a `429`; a `GET` and a `HEAD` by digest keep
     /// the retryable `429`. `false` answers `429` as 1.4.8 did.
-    #[serde(default = "super::super::default_true")]
+    /// Fork default `false` (upstream: `true`): the fork refuses pushes to upstream-routed
+    /// names, so the `404` only hides a `429` from pulls.
+    #[serde(default)]
     pub head_tag_rate_limited_as_404: bool,
     /// What to do with a name that no `prefix`, `namespaces` or registry host routes.
     /// `allow` (default) = the fallback chain (upstreams without `namespaces`, in order), or no
@@ -370,7 +372,7 @@ impl Default for DockerConfig {
             metadata_ttl: -1,
             miss_ttl: default_docker_miss_ttl(),
             serve_stale: true,
-            head_tag_rate_limited_as_404: true,
+            head_tag_rate_limited_as_404: false,
             default_action: DefaultAction::default(),
             upstreams: default_docker_upstreams(),
             quarantine_exceptions: None,
