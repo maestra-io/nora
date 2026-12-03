@@ -2268,6 +2268,11 @@ fn dist_auth<'a>(
 /// Download an archive, following its redirects one at a time: the credential goes only while
 /// the chain stays on the origin of the URL asked (GitHub's API host hands the archive to
 /// `codeload.github.com`, which gets none), and the chain shares one `proxy_timeout`.
+/// Fork: the URL is the upstream's metadata's, not the operator's: unless
+/// `server.allow_private_upstreams`, no hop (the first included) goes to a loopback, private,
+/// link-local or metadata address or the outbound proxy's host, as for Helm, PyPI and
+/// Terraform file URLs ([`crate::registry::content_url_client`]); a name that resolves to one
+/// is refused by the shared client's resolver.
 async fn fetch_dist(
     state: &AppState,
     up: &ComposerProxyEntry,
@@ -2280,8 +2285,22 @@ async fn fetch_dist(
     let mut url = asked.to_string();
     let mut left_origin = false;
     let mut hop = 0;
+    let proxy_hosts = crate::outbound_proxy_hosts();
     loop {
         hop += 1;
+        if !state.config.server.allow_private_upstreams
+            && crate::registry::refused_content_host(&url, &proxy_hosts)
+        {
+            tracing::warn!(
+                registry = REGISTRY,
+                hop,
+                url = %crate::import::http::redact_url(&url),
+                "archive URL on a loopback/private address or the outbound proxy's host, refusing it"
+            );
+            return Err(ProxyError::Network(
+                "archive URL on a private address or the outbound proxy's host".into(),
+            ));
+        }
         let next = match proxy_fetch_hop(
             &state.http_client_no_redirect,
             &url,

@@ -462,6 +462,30 @@ async fn a_package_installs_through_the_proxy_and_its_archive_is_cached() {
     assert_eq!(&body_bytes(resp).await[..], b"PK");
 }
 
+/// Fork: an archive URL the upstream's metadata names on a loopback or private address is
+/// not fetched unless `server.allow_private_upstreams` (the upstream itself is the
+/// operator's and is asked).
+#[tokio::test]
+async fn an_archive_on_a_private_address_is_not_fetched() {
+    let up = upstream().await;
+    let ctx = proxy_ctx(&up.uri(), |c| c.server.allow_private_upstreams = false);
+    let resp = send(&ctx.app, Method::GET, "/composer/p2/acme/lib.json", "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = send(
+        &ctx.app,
+        Method::GET,
+        "/composer/dists/acme/lib/1.0.0/aaaa.zip",
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+    let asked = upstream_paths(&up).await;
+    assert!(
+        !asked.iter().any(|p| p.starts_with("/archives/")),
+        "{asked:?}"
+    );
+}
+
 #[tokio::test]
 async fn an_archive_the_metadata_does_not_list_is_never_asked_for() {
     let up = upstream().await;

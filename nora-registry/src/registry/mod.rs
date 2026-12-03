@@ -2548,7 +2548,7 @@ pub(crate) fn content_url_client(
 
 /// A file URL [`content_url_client`] refuses: an IP literal never reaches the guard's
 /// resolver, and the resolver lets the outbound proxies' names through.
-fn refused_content_host(url: &str, proxy_hosts: &[String]) -> bool {
+pub(crate) fn refused_content_host(url: &str, proxy_hosts: &[String]) -> bool {
     let host = reqwest::Url::parse(url)
         .ok()
         .and_then(|u| u.host_str().map(str::to_string));
