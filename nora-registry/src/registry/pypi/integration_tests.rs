@@ -1201,27 +1201,13 @@ async fn test_large_file_spooled_then_streamed_from_cache() {
     assert_eq!(resp.status(), StatusCode::OK);
     assert!(body_bytes(resp).await[..] == file[..]);
     let key = "pypi/bigpy/bigpy-1.0.tar.gz";
-    let mut cached = false;
-    for _ in 0..100 {
-        if ctx.state.storage.pin(key).await.as_deref() == Some(sha.as_str()) {
-            cached = true;
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    assert!(cached, "the spooled file is cached pinned");
-    for _ in 0..100 {
-        if ctx
-            .state
-            .storage
-            .get(&super::proxied_marker_key(key))
-            .await
-            .is_ok()
-        {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
+    // The cache write runs after the answer: wait for it, not for a deadline.
+    ctx.state.cache_writes.settled().await;
+    assert_eq!(
+        ctx.state.storage.pin(key).await.as_deref(),
+        Some(sha.as_str()),
+        "the spooled file is cached pinned"
+    );
     assert!(
         ctx.state
             .storage
@@ -1541,12 +1527,7 @@ async fn proxied_core_metadata_follows_the_upstream_advertisement() {
     .await;
     assert_eq!(resp.status(), StatusCode::OK);
     let sidecar = "pypi/uppkg/uppkg-1.0-py3-none-any.whl.metadata";
-    for _ in 0..100 {
-        if ctx.state.storage.stat(sidecar).await.is_some() {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
+    ctx.state.cache_writes.settled().await;
     assert_eq!(
         &ctx.state.storage.get(sidecar).await.unwrap()[..],
         meta.as_bytes()
