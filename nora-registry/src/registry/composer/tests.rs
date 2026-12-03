@@ -3466,6 +3466,22 @@ async fn a_failed_upstream_is_not_skipped_for_a_later_one() {
         ("forbidden", StatusCode::BAD_GATEWAY, || {
             vec![answers("/p2/acme/lib.json", ResponseTemplate::new(403))]
         }),
+        ("bad request", StatusCode::BAD_GATEWAY, || {
+            vec![answers("/p2/acme/lib.json", ResponseTemplate::new(400))]
+        }),
+        ("gone", StatusCode::BAD_GATEWAY, || {
+            vec![answers("/p2/acme/lib.json", ResponseTemplate::new(410))]
+        }),
+        (
+            "other document bad request",
+            StatusCode::BAD_GATEWAY,
+            || {
+                vec![
+                    answers("/p2/acme/lib.json", ResponseTemplate::new(404)),
+                    answers("/p2/acme/lib~dev.json", ResponseTemplate::new(400)),
+                ]
+            },
+        ),
         ("rate-limited", StatusCode::TOO_MANY_REQUESTS, || {
             vec![answers(
                 "/p2/acme/lib.json",

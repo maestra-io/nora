@@ -4220,7 +4220,15 @@ async fn conditional_fetch(
                                     .rate_limits()
                                     .limited(&cb_key, retry_after.map(|v| v.as_bytes())));
                             }
-                            _ => {}
+                            404 => {}
+                            // Any other 4xx is no "not found" either: Composer accepts only a
+                            // 404 as one and stops at a repository answering anything else.
+                            _ => {
+                                cb.record_alive(&cb_key, probe);
+                                return Err(ProxyError::Network(format!(
+                                    "upstream answered {code}"
+                                )));
+                            }
                         }
                     }
                     let mut err = upstream_4xx(code, response.headers());
