@@ -6033,3 +6033,38 @@ mod reload_userinfo_tests {
         }
     }
 }
+
+/// Fork: the config.toml the chart renders from ci/maestra-values.yaml (the mirror of the live
+/// values; CI checks the copy against `helm template`, see maestra/scripts/maestra-config.sh)
+/// loads through the real loader with unknown keys refused and passes validation: a key the
+/// chart writes that no setting reads, or a value this build refuses, fails here before deploy.
+#[test]
+fn the_chart_renders_a_config_the_loader_accepts() {
+    let _lock = env_lock();
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../maestra/charts/nora/ci/maestra-config.toml"
+    );
+    // The deployment fills every `auth_env` the file names from a secret.
+    let text = std::fs::read_to_string(path).unwrap();
+    let auth_envs: Vec<&str> = text
+        .lines()
+        .filter_map(|l| l.strip_prefix("auth_env = \""))
+        .filter_map(|l| l.strip_suffix('"'))
+        .collect();
+    for name in &auth_envs {
+        std::env::set_var(name, "user:placeholder");
+    }
+    let loaded = Config::load_from(Some(path.to_string()), NO_FALLBACK, true);
+    for name in &auth_envs {
+        std::env::remove_var(name);
+    }
+    let (config, unknown) = loaded.unwrap_or_else(|e| panic!("{path}: {e}"));
+    assert!(unknown.is_empty(), "{unknown:?}");
+    // Not an empty file loaded as defaults.
+    assert_eq!(
+        config.server.public_url.as_deref(),
+        Some("https://packages.maestra.io")
+    );
+    assert_eq!(config.storage.mode, StorageMode::S3);
+}

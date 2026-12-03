@@ -157,6 +157,11 @@ jobs:
           helm template nora . -f ci/maestra-values.yaml > /dev/null
           helm template nora . --set config.server.public_url=https://registry.example.com > /dev/null
 
+      # The rendered config.toml must be the copy the config test
+      # (the_chart_renders_a_config_the_loader_accepts) loads with unknown keys refused.
+      - name: rendered config matches ci/maestra-config.toml
+        run: diff <(maestra/scripts/maestra-config.sh) maestra/charts/nora/ci/maestra-config.toml
+
   deny:
     name: cargo deny
     needs: changes
