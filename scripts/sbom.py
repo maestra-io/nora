@@ -56,6 +56,8 @@ TREE_LINE = re.compile(r"^(?P<name>[A-Za-z0-9_.-]+) v(?P<version>\S+)(?P<rest>.*
 
 
 def run(cmd, root):
+    # Maestra fork: cmd is an argument list this script builds, run without a shell.
+    # nosemgrep: dangerous-subprocess-use-audit
     out = subprocess.run(cmd, cwd=root, check=True, capture_output=True, text=True)
     return out.stdout
 

@@ -693,6 +693,8 @@ jobs:
         uses: dtolnay/rust-toolchain@631a55b12751854ce901bb631d5902ceb48146f7 # stable
 
       - name: Generate and check the SBOMs
+        # Maestra fork: upstream's release workflow, disabled here (check-upstream-workflows.sh).
+        # nosemgrep: run-shell-injection
         run: |
           export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
           for pair in amd64:x86_64-unknown-linux-musl arm64:aarch64-unknown-linux-musl; do
