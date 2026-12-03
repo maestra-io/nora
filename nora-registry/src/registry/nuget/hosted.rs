@@ -1545,7 +1545,8 @@ pub(super) async fn search_query(
     Query(p): Query<HostedSearchParams>,
     raw: RawQuery,
 ) -> Response {
-    merged_search(state, headers, p, raw, false).await
+    // Boxed: the merged search holds the upstream search and the imported-id check (#1210).
+    Box::pin(merged_search(state, headers, p, raw, false)).await
 }
 
 pub(super) async fn autocomplete_query(
@@ -1554,7 +1555,8 @@ pub(super) async fn autocomplete_query(
     Query(p): Query<HostedSearchParams>,
     raw: RawQuery,
 ) -> Response {
-    merged_search(state, headers, p, raw, true).await
+    // Boxed: the merged search holds the upstream search and the imported-id check (#1210).
+    Box::pin(merged_search(state, headers, p, raw, true)).await
 }
 
 /// The upstream handlers, which send a host only the protocol's parameters, rebuilt from
