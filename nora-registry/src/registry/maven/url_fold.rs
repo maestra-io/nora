@@ -107,3 +107,78 @@ async fn deploy_with_a_smuggled_byte_is_refused_and_a_legitimate_one_stored() {
         "legitimate deploy refused"
     );
 }
+
+/// A version with a byte Maven allows and the upstream URL keeps (`1.0@vendor`, `1.0!b`) is
+/// deployed, served back from storage, and asked of the upstream as written. The fork accepted
+/// these before the allowlist; refusing them made stored artifacts unreadable.
+#[tokio::test]
+async fn a_version_with_any_maven_byte_deploys_downloads_and_reaches_upstream() {
+    for v in ["1.0@vendor", "1.0!b", "1.0(x),y=z", "1.0[a]^{b}$'&`"] {
+        let path = format!("/maven2/org/example/lib/{v}/lib-{v}.jar");
+        let uri = path
+            .replace('[', "%5B")
+            .replace(']', "%5D")
+            .replace('^', "%5E")
+            .replace('{', "%7B")
+            .replace('}', "%7D")
+            .replace('`', "%60");
+        let ctx = crate::test_helpers::create_test_context();
+        let resp = crate::test_helpers::send_with_headers(
+            &ctx.app,
+            axum::http::Method::PUT,
+            &uri,
+            vec![("content-type", "application/octet-stream")],
+            b"jar".to_vec(),
+        )
+        .await;
+        assert_eq!(resp.status(), axum::http::StatusCode::CREATED, "deploy {v}");
+        let resp = crate::test_helpers::send(&ctx.app, axum::http::Method::GET, &uri, "").await;
+        assert_eq!(resp.status(), axum::http::StatusCode::OK, "download {v}");
+        assert_eq!(&crate::test_helpers::body_bytes(resp).await[..], b"jar");
+
+        let up = crate::test_helpers::answering_upstream().await;
+        let ctx =
+            crate::test_helpers::create_test_context_with_config(|cfg| maven_proxy(cfg, &up.uri()));
+        let resp = crate::test_helpers::send(&ctx.app, axum::http::Method::GET, &uri, "").await;
+        assert_eq!(resp.status(), axum::http::StatusCode::OK, "proxy {v}");
+        let asked: Vec<String> = crate::test_helpers::upstream_paths(&up)
+            .await
+            .iter()
+            .map(|p| {
+                percent_encoding::percent_decode_str(p)
+                    .decode_utf8_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(
+            asked,
+            vec![path.trim_start_matches("/maven2").to_string()],
+            "upstream asked for another path"
+        );
+    }
+}
+
+/// The bytes the upstream reads as another coordinate stay refused, unasked: `%` (decoded
+/// again: `%2e%2e` is `..`), `\` (a `/`), `;` (a path parameter), space, and the Maven-illegal
+/// `:` `*` `|` `"` `<` `>`.
+#[tokio::test]
+async fn bytes_the_upstream_reads_as_another_coordinate_stay_refused() {
+    let uris: Vec<String> = [
+        "%252e%252e",
+        "%25",
+        "%5C",
+        "%3B",
+        ";x",
+        "%20",
+        "%3A",
+        "*",
+        "%7C",
+        "%22",
+        "%3C",
+        "%3E",
+    ]
+    .iter()
+    .map(|s| format!("/maven2/com/evil/x{s}/1.0/x-1.0.jar"))
+    .collect();
+    assert_refused("maven", &uris, maven_proxy).await;
+}

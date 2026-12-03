@@ -48,15 +48,40 @@ pub(crate) fn storage_key(path: &str) -> String {
 }
 
 /// Whether a request path (as decoded) holds only what a Maven coordinate and its file name
-/// hold: ASCII letters and digits, `.`, `-`, `_`, `+` and `~` (versions), and `/`. Maven's version
-/// rule bans `\ / : " < > | ? *` and nothing else (`maven-model-builder`
-/// `DefaultModelValidator`, `ILLEGAL_VERSION_CHARS`), so `~` is a version byte; the group and
-/// artifact ids hold letters, digits, `-`, `_`, `.` (`validateId`). Anything else — `\t`, `\n`,
-/// `?`, `#` — is dropped or cut by the upstream URL, so the upstream would fetch a coordinate other
-/// than the one curation checked.
+/// hold, as the same string in the upstream URL. Maven's version rule bans `\ / : " < > | ? *`
+/// and nothing else (`maven-model-builder` `DefaultModelValidator`, `ILLEGAL_VERSION_CHARS`), so
+/// every other printable ASCII byte is a version byte (`1.0@vendor`, `1.0~rc1`), with four
+/// exceptions the upstream would read as another coordinate than the one curation checked:
+/// space and `#` (trimmed, cut at), `%` (decoded again upstream: `%2e%2e` is `..`) and `;` (a path
+/// parameter a Java upstream strips). Control bytes, `?` and `\` (a `/` to the URL parser) are
+/// out with the Maven-illegal bytes.
 fn is_maven_path(path: &str) -> bool {
-    path.bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+' | b'~' | b'/'))
+    path.bytes().all(|b| {
+        b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'.' | b'-'
+                    | b'_'
+                    | b'+'
+                    | b'~'
+                    | b'/'
+                    | b'@'
+                    | b'!'
+                    | b'$'
+                    | b'&'
+                    | b'\''
+                    | b'('
+                    | b')'
+                    | b','
+                    | b'='
+                    | b'['
+                    | b']'
+                    | b'^'
+                    | b'{'
+                    | b'}'
+                    | b'`'
+            )
+    })
 }
 
 pub fn routes() -> Router<AppState> {
