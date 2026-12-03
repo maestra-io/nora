@@ -3724,18 +3724,24 @@ pub(crate) async fn proxy_forward_post(
                     UPSTREAM_REQUEST_DURATION
                         .with_label_values(&[registry_str, "2xx"])
                         .observe(elapsed);
-                    match response.bytes().await {
+                    // Read up to `server.proxy_max_buffered_mb`, as every buffered fetch.
+                    match read_buffered(response).await {
                         Ok(b) => {
                             cb.record_success(&cb_key, probe);
-                            return Ok((code, b.to_vec(), content_type));
+                            return Ok((code, b, content_type));
+                        }
+                        // Refused for its size: NORA's limit, the upstream is alive.
+                        Err(e @ ProxyError::Spool(_)) => {
+                            cb.record_success(&cb_key, probe);
+                            return Err(e);
+                        }
+                        Err(ProxyError::Timeout(e)) => {
+                            body_timeout_is_alive(cb, &cb_key, probe, url);
+                            return Err(ProxyError::Network(e));
                         }
                         Err(e) => {
-                            if e.is_timeout() {
-                                body_timeout_is_alive(cb, &cb_key, probe, url);
-                            } else {
-                                cb.record_failure(&cb_key, probe);
-                            }
-                            return Err(ProxyError::Network(e.to_string()));
+                            cb.record_failure(&cb_key, probe);
+                            return Err(e);
                         }
                     }
                 }
@@ -3746,11 +3752,11 @@ pub(crate) async fn proxy_forward_post(
                     // Upstream is alive and answered — a 4xx audit response is a real
                     // answer, forward it verbatim (not an availability failure). #606.
                     cb.record_alive(&cb_key, probe);
-                    let b = response
-                        .bytes()
-                        .await
-                        .map(|b| b.to_vec())
-                        .unwrap_or_default();
+                    let b = match read_buffered(response).await {
+                        Ok(b) => b,
+                        Err(e @ ProxyError::Spool(_)) => return Err(e),
+                        Err(_) => Vec::new(),
+                    };
                     return Ok((code, b, content_type));
                 }
                 UPSTREAM_REQUEST_DURATION
@@ -6399,6 +6405,42 @@ mod tests {
     }
 
     const SLOW: Duration = Duration::from_millis(200);
+
+    /// An audit answer (npm, Composer) is read no further than any buffered upstream body:
+    /// one declaring more than `server.proxy_max_buffered_mb` is refused on its header, a 2xx
+    /// and a 4xx alike, before a byte of it is buffered.
+    #[tokio::test]
+    async fn a_forwarded_post_answer_over_the_buffered_cap_is_refused() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for status in ["200 OK", "400 Bad Request"] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut req = [0u8; 4096];
+                let _ = sock.read(&mut req).await;
+                let head = format!("HTTP/1.1 {status}\r\ncontent-length: 1099511627776\r\n\r\nx");
+                let _ = sock.write_all(head.as_bytes()).await;
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            });
+            let cb = half_open_test_cb();
+            let out = proxy_forward_post(
+                &reqwest::Client::new(),
+                &url,
+                Duration::from_secs(5),
+                None,
+                &[],
+                b"{}",
+                &cb,
+                RegistryType::Npm,
+            )
+            .await;
+            assert!(
+                matches!(out, Err(ProxyError::Spool(SpoolError::TooLarge(_)))),
+                "{status}: {out:?}"
+            );
+        }
+    }
 
     /// A026: a 2xx whose body outlives the whole-request deadline is the object's
     /// size and the link, not an unavailable upstream. Six in a row, through every
