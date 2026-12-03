@@ -248,11 +248,11 @@ pub async fn transfer_artifact(
     };
     // 4c'. Fork: an ID pushed here has a state document, and only the versions it names are
     // served: an imported version of it would be stored and never answered.
-    if let Some(id) = nuget_package
-        .as_ref()
-        .and(key.strip_prefix("nuget/flatcontainer/"))
-        .and_then(|rest| rest.split('/').next())
-    {
+    let pushed_id = match (&nuget_package, key.strip_prefix("nuget/flatcontainer/")) {
+        (Some(_), Some(rest)) => rest.split('/').next(),
+        _ => None,
+    };
+    if let Some(id) = pushed_id {
         match crate::registry::nuget::hosted::has_state_document(storage, id).await {
             Ok(false) => {}
             Ok(true) => {
