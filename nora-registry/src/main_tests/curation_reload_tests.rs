@@ -376,7 +376,7 @@ fn a_reload_installs_the_engine_of_the_file_it_reads() {
         ),
     ] {
         std::fs::write(&path, text).unwrap();
-        let reloaded = super::reload_curation(&slot, &held, file.clone());
+        let reloaded = super::reload_curation(&slot, &held, &[], file.clone());
         assert_eq!(reloaded.is_ok(), loads, "{why}: {reloaded:?}");
         assert_eq!(reads(&slot), want, "{why}");
     }
@@ -431,7 +431,7 @@ fn an_env_only_reload_applies_a_changed_blocklist() {
         r#"{"version": 1, "rules": [{"registry": "npm", "name": "evil-pkg", "version": "*", "reason": "blocked"}]}"#,
     )
     .unwrap();
-    let reloaded = super::reload_curation(&slot, &held, None);
+    let reloaded = super::reload_curation(&slot, &held, &[], None);
     std::env::remove_var("NORA_CURATION_MODE");
     std::env::remove_var("NORA_CURATION_BLOCKLIST_PATH");
     reloaded.expect("an env-only reload loads");

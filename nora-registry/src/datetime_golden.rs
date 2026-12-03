@@ -269,7 +269,8 @@ fn the_openapi_document_is_unchanged() {
     let json = api.to_json().unwrap();
     assert_eq!(
         hex::encode(sha2::Sha256::digest(json.as_bytes())),
-        "61271ca04788cc217ee0394b11bcaea02c6fea182dfc6458301d87da08c620cf",
+        // 1.4.10 sync: + 422 on token revoke (#1348), + 415/422 on the fork's admin token mint.
+        "7295cd85d99a0bdf7b67b6a04db7b8fb159791ff198b478afb27866824062fa3",
         "the served /api-docs/openapi.json changed"
     );
 }

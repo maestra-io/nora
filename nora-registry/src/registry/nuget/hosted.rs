@@ -1599,12 +1599,23 @@ async fn merged_search(
     if let (true, Some(id)) = (names, p.id.as_deref()) {
         let id_lower = id.to_lowercase();
         return match lookup(&state, &id_lower).await {
-            // An internal ID never goes upstream: an imported one answers from its
-            // records, any other has no versions.
-            Lookup::NotHosted if super::search_names_internal(&state, &id_lower) => {
+            // An internal ID never goes upstream, nor an imported one (#1210): an imported one
+            // answers from its records, any other has no versions. Records that cannot be
+            // listed send nothing upstream (#1355).
+            Lookup::NotHosted => {
                 let Some(records) = super::hosted_versions(&state.storage, &id_lower).await else {
                     return unavailable();
                 };
+                if !records.hosted() && !super::search_names_internal(&state, &id_lower) {
+                    return upstream_search(
+                        state,
+                        headers,
+                        upstream_params(p.skip, p.take),
+                        raw.0.clone(),
+                        names,
+                    )
+                    .await;
+                }
                 let versions: Vec<&String> = records
                     .listed()
                     .iter()
@@ -1618,16 +1629,6 @@ async fn merged_search(
                         .to_string()
                         .into_bytes(),
                 )
-            }
-            Lookup::NotHosted => {
-                upstream_search(
-                    state,
-                    headers,
-                    upstream_params(p.skip, p.take),
-                    raw.0.clone(),
-                    names,
-                )
-                .await
             }
             Lookup::Unavailable => unavailable(),
             Lookup::Hosted(pkg) => {

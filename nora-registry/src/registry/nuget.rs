@@ -459,6 +459,28 @@ pub(super) fn query_names_internal(state: &AppState, raw_qs: &str) -> bool {
     )
 }
 
+/// Whether a term is, exactly, the id of a package `nora import` brought in (#1210): its records
+/// make it NORA's own, so it is not sent to a search host. The pushed feed's IDs are left to
+/// [`hosted`]'s merged search. A listing that fails is a 503: nothing is decided on a guess.
+async fn names_imported(state: &AppState, terms: &[Option<&str>]) -> Result<bool, Response> {
+    for id in terms.iter().flatten().map(|t| t.trim().to_lowercase()) {
+        if !is_valid_package_id(&id) || !hosted::is_proxied(state, &id).await {
+            continue;
+        }
+        match hosted_versions(&state.storage, &id).await {
+            Some(records) if records.hosted() => return Ok(true),
+            Some(_) => {}
+            None => {
+                return Err(crate::registry::storage_unavailable(
+                    "nuget",
+                    &hosted_prefix(&id),
+                ))
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Proxy a search to the upstream service with a short timeout (UX-critical path),
 /// local results when there is no upstream, for an internal-namespace term, and as
 /// the stale fallback (R4-T11: was two copies).
@@ -513,6 +535,13 @@ async fn proxied_search(
         || query_names_internal(state, raw_query.0.as_deref().unwrap_or(""))
     {
         return with_json(local().await);
+    }
+    // #1210: nor the exact id of a package `nora import` brought in; records that cannot be
+    // listed send nothing (#1355).
+    match names_imported(state, &[Some(&query), id.as_deref()]).await {
+        Ok(false) => {}
+        Ok(true) => return with_json(local().await),
+        Err(unavailable) => return unavailable,
     }
 
     let service = match kind {
@@ -3721,6 +3750,11 @@ mod nuget_release_dates;
 
 #[cfg(test)]
 mod imported_memo_tests;
+
+/// The fork's storage layout across the upstream 1.4.10 merge (#1210).
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod layout_compat_tests;
 
 /// Two servers over one bucket (a rolling update): the hosted feed's writes hold across
 /// processes, by the store's conditional writes (audit A033).

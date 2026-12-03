@@ -652,3 +652,55 @@ async fn a_refused_search_endpoint_answers_locally() {
     }
     assert!(up.received_requests().await.unwrap().is_empty());
 }
+
+/// Contract nuget-hosted-id-not-upstream (upstream #1355; Maestra: the fork's search reads
+/// the imported records of an exact id, so its listing failure is the one that answers): when NORA cannot list a package's records (or
+/// every record, for search), it cannot tell a hosted id from a proxied one, so it answers
+/// an error and asks no upstream: downloads, metadata, search and autocomplete.
+#[tokio::test]
+async fn an_unlisted_store_sends_no_id_upstream() {
+    use crate::test_helpers::{create_test_context_with_storage_and_config, outage_storage, send};
+    use axum::http::Method;
+    use wiremock::matchers::any;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let upstream = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+        .mount(&upstream)
+        .await;
+    let (storage, outage) = outage_storage();
+    let uri = upstream.uri();
+    let ctx = create_test_context_with_storage_and_config(storage, move |c| {
+        c.nuget.enabled = true;
+        c.nuget.proxy = Some(uri.clone());
+        c.nuget.search_service = format!("{uri}/query");
+        c.nuget.autocomplete = format!("{uri}/autocomplete");
+    });
+    outage.fail_listings_of("nuget/hosted/corp.lib/");
+    outage.fail_listings_of("nuget/hosted/");
+    let mut wrong = Vec::new();
+    for path in [
+        "/nuget/v3/flatcontainer/corp.lib/index.json",
+        "/nuget/v3/flatcontainer/corp.lib/1.0.0/corp.lib.1.0.0.nupkg",
+        "/nuget/v3/registration/corp.lib/index.json",
+        "/nuget/v3/query?q=corp.lib",
+        "/nuget/v3/autocomplete?q=corp.lib",
+    ] {
+        let status = send(&ctx.app, Method::GET, path, "").await.status();
+        if !status.is_server_error() {
+            wrong.push(format!("{path}: {status}, want an error"));
+        }
+    }
+    let asked: Vec<String> = upstream
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.url.to_string())
+        .collect();
+    if !asked.is_empty() {
+        wrong.push(format!("the upstream was asked: {asked:?}"));
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}

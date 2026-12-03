@@ -24,7 +24,7 @@ use crate::AppState;
 #[openapi(
     info(
         title = "Nora",
-        version = "1.4.9",
+        version = "1.4.10",
         description = "Multi-protocol package registry supporting Docker, Maven, npm, Cargo, PyPI, Go, Raw, RubyGems, Terraform, Ansible, NuGet, pub.dev, Conan, RPM, Debian, CPAN, and Composer",
         license(name = "MIT"),
         contact(name = "The NORA Authors", url = "https://getnora.dev")
@@ -1697,6 +1697,7 @@ pub async fn list_tokens() {}
         (status = 401, description = "Invalid credentials", body = ErrorResponse),
         (status = 404, description = "Token not found", body = ErrorResponse),
         (status = 415, description = "Unsupported Content-Type"),
+        (status = 422, description = "Invalid request body", body = ErrorResponse),
         (status = 429, description = "Rate limit exceeded. Retry-After header indicates wait time")
     )
 )]
@@ -1744,6 +1745,8 @@ pub async fn admin_reindex() {}
         (status = 400, description = "Invalid role or ttl_days; or an owner starting with `teleport:` (reserved for Teleport identities)"),
         (status = 401, description = "Authentication required"),
         (status = 403, description = "Admin role required; or the caller is namespace-scoped; or its credential has expired"),
+        (status = 415, description = "Unsupported Content-Type"),
+        (status = 422, description = "Invalid request body", body = ErrorResponse),
         (status = 500, description = "The token record could not be stored"),
         (status = 503, description = "Token storage not configured")
     )
@@ -2033,6 +2036,47 @@ mod tests {
             undocumented.is_empty(),
             "routed under /api/, not documented: {undocumented:?}"
         );
+    }
+
+    /// #1348: what a token route answers to a body it cannot read is in the spec. Each route is
+    /// sent `{}` as JSON, with auth off and with auth on and no credentials; every status it
+    /// answers must be one the spec lists for that path and method (a client generated from the
+    /// spec handles only those).
+    #[tokio::test]
+    async fn a_token_route_answers_only_documented_codes() {
+        use crate::test_helpers::{
+            create_test_context, create_test_context_with_auth, send_with_headers,
+        };
+        use axum::http::Method;
+
+        let doc = serde_json::to_value(ApiDoc::openapi()).expect("serialize openapi");
+        let mut wrong = Vec::new();
+        for (label, ctx) in [
+            ("auth off", create_test_context()),
+            (
+                "auth on",
+                create_test_context_with_auth(&[("admin", "secret")]),
+            ),
+        ] {
+            for path in ["/api/tokens", "/api/tokens/revoke", "/api/v1/admin/tokens"] {
+                let resp = send_with_headers(
+                    &ctx.app,
+                    Method::POST,
+                    path,
+                    vec![("Content-Type", "application/json")],
+                    "{}",
+                )
+                .await;
+                let code = resp.status().as_u16().to_string();
+                let documented = doc["paths"][path]["post"]["responses"].get(&code).is_some();
+                if !documented {
+                    wrong.push(format!(
+                        "{label}: POST {path} {{}} -> {code}, not in the spec"
+                    ));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     /// Swagger UI comes from the files in `ui/static/swagger-ui/`, embedded in the binary,

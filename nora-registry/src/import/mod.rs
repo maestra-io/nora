@@ -2161,6 +2161,335 @@ mod integration_tests {
         );
     }
 
+    /// #1210 review, on the fork's layout (imports stay under the flat-container keys with
+    /// `<version>.json` records: `nuget/hosted/<id>/<version>/` is the pushed feed's): the exact
+    /// id of a package NORA hosts by its records is not sent to a search host (search or
+    /// autocomplete); a hosted download writes nothing under the proxy's flat-container prefix;
+    /// an import over a copy the proxy served under the same id and version goes ahead and is
+    /// what a client gets. Maestra: upstream's "a reserved id shows no version from an old proxy
+    /// listing" is not ported (a reserved id is an internal namespace of NuGet here, and the
+    /// fork's local search shows what the cache lists for those).
+    #[tokio::test]
+    async fn a_hosted_package_stays_nora_own_beyond_its_keys() {
+        use crate::test_helpers::{body_bytes, create_test_context_with_config, send};
+        use axum::http::{Method, StatusCode};
+        use wiremock::matchers::any;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let upstream = MockServer::start().await;
+        Mock::given(wiremock::matchers::path("/query"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "totalHits": 1,
+                "data": [{"id": "Other.Lib", "version": "1.0.0", "versions": [{"version": "1.0.0"}]}]
+            })))
+            .mount(&upstream)
+            .await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&upstream)
+            .await;
+        let uri = upstream.uri();
+        let ctx = create_test_context_with_config(move |cfg| {
+            cfg.nuget.enabled = true;
+            cfg.nuget.proxy = Some(uri.clone());
+            cfg.nuget.search_service = format!("{uri}/query");
+            cfg.nuget.autocomplete = format!("{uri}/autocomplete");
+            cfg.nuget.hosted_ids = vec!["corp.reserved".to_string()];
+        });
+        // What the proxy served before: Corp.Dup 1.0.0 (other bytes).
+        ctx.state
+            .storage
+            .put(
+                "nuget/flatcontainer/corp.dup/1.0.0/corp.dup.1.0.0.nupkg",
+                b"served by the proxy",
+            )
+            .await
+            .unwrap();
+        let same = nupkg("Corp.Same", "1.0");
+        ctx.state
+            .storage
+            .put(
+                "nuget/flatcontainer/corp.same/1.0.0/corp.same.1.0.0.nupkg",
+                &same,
+            )
+            .await
+            .unwrap();
+        let dup = nupkg("Corp.Dup", "1.0");
+        let state = tempfile::tempdir().unwrap();
+        let res = import_as(
+            &ctx.state.storage,
+            crate::registry_type::RegistryType::Nuget,
+            "nuget",
+            vec![
+                ("Corp.Lib.1.0.nupkg".into(), nupkg("Corp.Lib", "1.0")),
+                ("Corp.Dup.1.0.nupkg".into(), dup.clone()),
+                ("Corp.Same.1.0.nupkg".into(), same.clone()),
+            ],
+            state.path(),
+        )
+        .await;
+        let mut wrong = Vec::new();
+        if (res.imported, res.failed) != (3, 0) {
+            wrong.push(format!("import: {res:?}, want all three in"));
+        }
+        ctx.state.repo_index.invalidate("nuget");
+        let get = |path: &'static str| {
+            let app = ctx.app.clone();
+            async move {
+                let resp = send(&app, Method::GET, path, "").await;
+                (resp.status(), body_bytes(resp).await.to_vec())
+            }
+        };
+        for path in [
+            "/nuget/v3/query?q=corp.lib",
+            "/nuget/v3/query?q=Corp.Lib",
+            "/nuget/v3/autocomplete?q=corp.lib",
+            "/nuget/v3/autocomplete?id=corp.lib",
+        ] {
+            let (status, _) = get(path).await;
+            if status != StatusCode::OK {
+                wrong.push(format!("{path}: {status}"));
+            }
+        }
+        let sent: Vec<String> = upstream
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .flat_map(|r| {
+                r.url
+                    .query_pairs()
+                    .map(|(_, v)| v.to_lowercase())
+                    .collect::<Vec<_>>()
+            })
+            .filter(|v| v.contains("corp.lib"))
+            .collect();
+        if !sent.is_empty() {
+            wrong.push(format!("an imported id sent to a search host: {sent:?}"));
+        }
+        let (status, body) =
+            get("/nuget/v3/flatcontainer/corp.dup/1.0.0/corp.dup.1.0.0.nupkg").await;
+        if status != StatusCode::OK || body != dup {
+            wrong.push(format!(
+                "an import over a proxy copy: {status}, the proxy's bytes"
+            ));
+        }
+        let before = ctx
+            .state
+            .storage
+            .stat("nuget/flatcontainer/corp.lib/.nora-meta.json")
+            .await
+            .is_some();
+        let (status, _) = get("/nuget/v3/flatcontainer/corp.lib/1.0.0/corp.lib.1.0.0.nupkg").await;
+        // Deterministic: every write a response started has finished (no sleep).
+        ctx.state.cache_writes.settled().await;
+        let after = ctx
+            .state
+            .storage
+            .stat("nuget/flatcontainer/corp.lib/.nora-meta.json")
+            .await
+            .is_some();
+        if status != StatusCode::OK || (!before && after) {
+            wrong.push(format!(
+                "hosted download: {status}, wrote flat-container meta: {}",
+                !before && after
+            ));
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// #1210 on the fork's layout: an imported version is stored under the flat-container keys
+    /// with a `<version>.json` record beside the `imported` marker (Maestra: upstream 1.4.10 moved
+    /// it to `nuget/hosted/<id>/<version>/`, which is the pushed feed's blob dir here, so the key
+    /// assertions are the fork's): a copy an upstream served under the same id and version before
+    /// the import is never what a client gets, and no file but the version's own is served. A
+    /// package imported before is still served. An id in `nuget.hosted_ids` is NORA's own before
+    /// anything of it is imported: no upstream is asked for it, by downloads, metadata, search or
+    /// autocomplete.
+    #[tokio::test]
+    async fn an_imported_nupkg_is_nora_own_in_the_fork_layout() {
+        use crate::test_helpers::{body_bytes, create_test_context_with_config, send};
+        use axum::http::{Method, StatusCode};
+        use wiremock::matchers::any;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let upstream = MockServer::start().await;
+        Mock::given(wiremock::matchers::path("/query"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "totalHits": 1,
+                "data": [{"id": "Other.Lib", "version": "1.0.0", "versions": [{"version": "1.0.0"}]}]
+            })))
+            .mount(&upstream)
+            .await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(200).set_body_string("from the upstream"))
+            .mount(&upstream)
+            .await;
+        let uri = upstream.uri();
+        let ctx = create_test_context_with_config(move |cfg| {
+            cfg.nuget.enabled = true;
+            cfg.nuget.proxy = Some(uri.clone());
+            cfg.nuget.search_service = format!("{uri}/query");
+            cfg.nuget.autocomplete = format!("{uri}/autocomplete");
+            cfg.nuget.hosted_ids = vec!["Corp.Reserved*".to_string()];
+        });
+        let put = |key: &'static str, data: &'static [u8]| {
+            let storage = ctx.state.storage.clone();
+            async move { storage.put(key, data).await.unwrap() }
+        };
+        put(
+            "nuget/flatcontainer/corp.lib/1.0.0/corp.lib.1.0.0.nupkg",
+            b"squatted",
+        )
+        .await;
+        put("nuget/flatcontainer/corp.lib/1.0.0/extra.nuspec", b"extra").await;
+        let old = nupkg("Corp.Old", "2.0.0");
+        ctx.state
+            .storage
+            .put(
+                "nuget/flatcontainer/corp.old/2.0.0/corp.old.2.0.0.nupkg",
+                &old,
+            )
+            .await
+            .unwrap();
+        put("nuget/hosted/corp.old/imported", b"").await;
+        put(
+            "nuget/hosted/corp.old/2.0.0.json",
+            br#"{"id":"Corp.Old","version":"2.0.0"}"#,
+        )
+        .await;
+
+        let state = tempfile::tempdir().unwrap();
+        let lib = nupkg("Corp.Lib", "1.0");
+        let res = import_as(
+            &ctx.state.storage,
+            crate::registry_type::RegistryType::Nuget,
+            "nuget",
+            vec![("Corp.Lib.1.0.nupkg".into(), lib.clone())],
+            state.path(),
+        )
+        .await;
+        assert_eq!((res.imported, res.failed), (1, 0), "{res:?}");
+        ctx.state.repo_index.invalidate("nuget");
+
+        let mut wrong = Vec::new();
+        let held = |key: &'static str| {
+            let storage = ctx.state.storage.clone();
+            async move { storage.get(key).await.ok() }
+        };
+        for key in [
+            "nuget/flatcontainer/corp.lib/1.0.0/corp.lib.1.0.0.nupkg",
+            "nuget/flatcontainer/corp.lib/1.0.0/corp.lib.nuspec",
+            "nuget/hosted/corp.lib/1.0.0.json",
+            "nuget/hosted/corp.lib/imported",
+        ] {
+            if held(key).await.is_none() {
+                wrong.push(format!("not stored: {key}"));
+            }
+        }
+        // Nothing in the pushed feed's blob dir, and no record of upstream 1.4.10's layout.
+        let under = ctx
+            .state
+            .storage
+            .list("nuget/hosted/corp.lib/1.0.0/")
+            .await
+            .unwrap();
+        if !under.is_empty() {
+            wrong.push(format!("written under the pushed feed's dir: {under:?}"));
+        }
+        let get = |path: &'static str| {
+            let app = ctx.app.clone();
+            async move {
+                let resp = send(&app, Method::GET, path, "").await;
+                (resp.status(), body_bytes(resp).await.to_vec())
+            }
+        };
+        let (status, body) =
+            get("/nuget/v3/flatcontainer/corp.lib/1.0.0/corp.lib.1.0.0.nupkg").await;
+        if status != StatusCode::OK || body != lib {
+            wrong.push(format!(".nupkg: {status}, {} bytes", body.len()));
+        }
+        let (status, body) = get("/nuget/v3/flatcontainer/corp.lib/1.0.0/corp.lib.nuspec").await;
+        if status != StatusCode::OK || !String::from_utf8_lossy(&body).contains("<id>Corp.Lib</id>")
+        {
+            wrong.push(format!(".nuspec: {status}"));
+        }
+        // Maestra: a file name that is not the version's own is refused before any lookup
+        // (400, upstream 404).
+        for stray in [
+            "/nuget/v3/flatcontainer/corp.lib/1.0.0/extra.nuspec",
+            "/nuget/v3/flatcontainer/corp.old/2.0.0/extra.nuspec",
+        ] {
+            let (status, _) = get(stray).await;
+            if status != StatusCode::BAD_REQUEST {
+                wrong.push(format!("a stray file of the version, {stray}: {status}"));
+            }
+        }
+        for (path, version) in [
+            ("/nuget/v3/registration/corp.lib/index.json", "1.0.0"),
+            ("/nuget/v3/registration/corp.old/index.json", "2.0.0"),
+        ] {
+            let (status, body) = get(path).await;
+            let mut doc = String::new();
+            let _ = std::io::Read::read_to_string(
+                &mut flate2::read::GzDecoder::new(&body[..]),
+                &mut doc,
+            );
+            if status != StatusCode::OK || !doc.contains(version) {
+                wrong.push(format!("{path}: {status} {doc}"));
+            }
+        }
+        let (status, body) = get("/nuget/v3/query?q=lib").await;
+        if status != StatusCode::OK || !String::from_utf8_lossy(&body).contains("Other.Lib") {
+            wrong.push(format!("broad search: {status}"));
+        }
+        let (status, body) =
+            get("/nuget/v3/flatcontainer/corp.old/2.0.0/corp.old.2.0.0.nupkg").await;
+        if status != StatusCode::OK || body != old {
+            wrong.push(format!("an earlier import: {status}"));
+        }
+        let (status, body) = get("/nuget/v3/flatcontainer/corp.lib/index.json").await;
+        if status != StatusCode::OK || !String::from_utf8_lossy(&body).contains("1.0.0") {
+            wrong.push(format!("index: {status}"));
+        }
+        // A reserved id: nothing imported, and no upstream is asked.
+        for path in [
+            "/nuget/v3/flatcontainer/corp.reserved.app/index.json",
+            "/nuget/v3/flatcontainer/corp.reserved.app/1.0.0/corp.reserved.app.1.0.0.nupkg",
+            "/nuget/v3/registration/corp.reserved.app/index.json",
+            "/nuget/v3/query?q=corp.reserved.app",
+            "/nuget/v3/autocomplete?id=corp.reserved.app",
+            "/nuget/v3/autocomplete?q=corp.reserved.app",
+        ] {
+            let (status, body) = get(path).await;
+            if String::from_utf8_lossy(&body).contains("from the upstream") {
+                wrong.push(format!("{path}: the upstream's answer ({status})"));
+            }
+        }
+        let asked = asked(&upstream).await;
+        let leaked: Vec<&String> = asked
+            .iter()
+            .filter(|p| {
+                p.contains("corp.lib") || p.contains("corp.old") || p.contains("corp.reserved")
+            })
+            .collect();
+        if !leaked.is_empty() {
+            wrong.push(format!("asked of the upstream: {leaked:?}"));
+        }
+        let queries: Vec<String> = upstream
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter_map(|r| r.url.query().map(str::to_string))
+            .filter(|q| q.to_lowercase().contains("corp.reserved"))
+            .collect();
+        if !queries.is_empty() {
+            wrong.push(format!("a reserved id sent to a search host: {queries:?}"));
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
     /// A search repeated over imported packages reads their versions from the index NORA keeps,
     /// not by listing every package's records again: the records are listed when the index is
     /// rebuilt, after a write or a reindex, once for the whole repository.

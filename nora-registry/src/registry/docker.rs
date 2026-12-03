@@ -979,7 +979,12 @@ fn docker_miss_response(miss: &UpstreamMiss, missed: Missed<'_>) -> Response {
     };
     let response = miss.response("docker", &path);
     let status = response.status();
-    let (code, message, detail) = if let Some((_key, secs)) = miss.rate_limited() {
+    // The wait is read once, by `response`: the body says what its Retry-After says (#1339).
+    let limited = (status == StatusCode::TOO_MANY_REQUESTS)
+        .then(|| response.headers().get(header::RETRY_AFTER))
+        .flatten()
+        .and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
+    let (code, message, detail) = if let Some(secs) = limited {
         (
             "TOOMANYREQUESTS",
             crate::registry::rate_limited_body(secs),
@@ -1593,7 +1598,7 @@ async fn docker_v2_route(
             }
         } else {
             match method {
-                Method::GET => upload_status(state, name, after),
+                Method::GET => upload_status(state, name, after).await,
                 Method::PATCH => {
                     patch_blob(
                         state,
@@ -2546,27 +2551,6 @@ fn blob_upload_unknown_response() -> Response {
         .into_response()
 }
 
-/// `GET /v2/<name>/blobs/uploads/<uuid>`: where an upload stands — 204 with `Location` and
-/// `Range: 0-<last byte>` — for a client that lost a chunk's answer or got a 416.
-fn upload_status(State(state): State<AppState>, name: &str, uuid: &str) -> Response {
-    let c = canonicalize(name, &state.config.docker);
-    if let Some(r) = c.denied_response() {
-        return r;
-    }
-    if validate_upload_uuid(uuid).is_err() {
-        return blob_upload_unknown_response();
-    }
-    let sessions = state.upload_sessions.read();
-    match sessions.get(uuid) {
-        Some(s) if s.name == c.name && s.created_at.elapsed() < SESSION_TTL => (
-            StatusCode::NO_CONTENT,
-            upload_headers(&c.name, uuid, s.size),
-        )
-            .into_response(),
-        _ => blob_upload_unknown_response(),
-    }
-}
-
 /// PATCH handler for chunked blob uploads
 /// Docker client sends data chunks via PATCH, then finalizes with PUT
 async fn patch_blob(
@@ -2731,6 +2715,73 @@ async fn patch_blob(
             (header::LOCATION, location),
             (header::RANGE, range),
             (HeaderName::from_static("docker-upload-uuid"), uuid),
+        ],
+    )
+        .into_response()
+}
+
+/// GET handler: how far an upload session got (OCI end-13, #1347). An active session answers
+/// 204 with its `Location` and the `Range` received so far, as a PATCH does; an unknown,
+/// expired or finished session, or one asked for under another repository, answers 404
+/// `BLOB_UPLOAD_UNKNOWN`, so an existing uuid is not told apart from a missing one. Neither
+/// answer may be cached: the next PATCH changes it. Reading does not extend the session. A
+/// session whose temp file is gone (a PATCH cancelled while it streamed, #1351) cannot go on
+/// and answers 404 too.
+async fn upload_status(State(state): State<AppState>, name: &str, uuid: &str) -> Response {
+    let no_store = (header::CACHE_CONTROL, "no-store");
+    let unknown = || {
+        (
+            StatusCode::NOT_FOUND,
+            [no_store],
+            Json(json!({
+                "errors": [{
+                    "code": "BLOB_UPLOAD_UNKNOWN",
+                    "message": "blob upload unknown to registry",
+                    "detail": { "uuid": uuid }
+                }]
+            })),
+        )
+            .into_response()
+    };
+    let c = canonicalize(name, &state.config.docker);
+    if let Some(r) = c.denied_response() {
+        return r;
+    }
+    if let Err(e) = validate_docker_name(&c.name) {
+        return (StatusCode::BAD_REQUEST, e.to_string()).into_response();
+    }
+    if let Err(e) = validate_upload_uuid(uuid) {
+        return (StatusCode::BAD_REQUEST, e).into_response();
+    }
+    let (size, temp_path) = {
+        let sessions = state.upload_sessions.read();
+        match sessions.get(uuid) {
+            Some(s) if s.name == c.local && s.created_at.elapsed() < SESSION_TTL => {
+                (s.size, s.temp_path.clone())
+            }
+            _ => return unknown(),
+        }
+    }; // lock released before file I/O
+    if tokio::fs::metadata(&temp_path).await.is_err() {
+        return unknown();
+    }
+    let location = format!(
+        "/v2/{}/blobs/uploads/{}",
+        repository_of_local(&c.local),
+        uuid
+    );
+    // As a PATCH answers: bytes 0 to size-1 received, "0-0" for an empty session (as Distribution).
+    let range = format!("0-{}", size.saturating_sub(1));
+    (
+        StatusCode::NO_CONTENT,
+        [
+            (header::LOCATION, location),
+            (header::RANGE, range),
+            (
+                HeaderName::from_static("docker-upload-uuid"),
+                uuid.to_string(),
+            ),
+            (header::CACHE_CONTROL, "no-store".to_string()),
         ],
     )
         .into_response()

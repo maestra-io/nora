@@ -2012,16 +2012,28 @@ impl ProxyFilter for AllowlistFilter {
 /// proxied to upstream registries.
 pub struct NamespaceFilter {
     patterns: Vec<String>,
+    /// Maestra: `nuget.hosted_ids` (#1210), patterns that hold for NuGet ids only. A reserved
+    /// id is an internal namespace of NuGet: one filter answers what is NORA's own.
+    nuget_ids: Vec<String>,
 }
 
 impl NamespaceFilter {
     pub fn new(patterns: Vec<String>) -> Self {
-        Self { patterns }
+        Self {
+            patterns,
+            nuget_ids: Vec::new(),
+        }
+    }
+
+    /// The filter with `nuget.hosted_ids` added, for NuGet requests only.
+    pub fn with_nuget_ids(mut self, ids: Vec<String>) -> Self {
+        self.nuget_ids = ids;
+        self
     }
 
     /// Number of configured patterns.
     pub fn pattern_count(&self) -> usize {
-        self.patterns.len()
+        self.patterns.len() + self.nuget_ids.len()
     }
 }
 
@@ -2032,7 +2044,12 @@ impl ProxyFilter for NamespaceFilter {
 
     fn evaluate(&self, request: &FilterRequest) -> Decision {
         let request_name = curation_name(request.registry, &request.name);
-        for pattern in &self.patterns {
+        let nuget_ids: &[String] = if request.registry == RegistryType::Nuget {
+            &self.nuget_ids
+        } else {
+            &[]
+        };
+        for pattern in self.patterns.iter().chain(nuget_ids) {
             if curation_glob_match(request.registry, pattern, &request_name) {
                 return Decision::Block {
                     rule: "namespace".to_string(),
@@ -6981,5 +6998,35 @@ mod judged_release_date_tests {
             ),
             None
         );
+    }
+}
+
+/// Maestra (upstream #1210): `nuget.hosted_ids` are internal namespaces of NuGet alone, in the one
+/// namespace filter, so the proxy, search and the first-push rule read one answer.
+#[cfg(test)]
+mod nuget_hosted_ids_tests {
+    use super::*;
+
+    #[test]
+    fn a_hosted_id_is_an_internal_namespace_of_nuget_only() {
+        let mut engine = CurationEngine::new(CurationConfig::default());
+        engine.set_namespace_filter(Box::new(
+            NamespaceFilter::new(vec!["corp.shared.*".into()])
+                .with_nuget_ids(vec!["Corp.Reserved*".into()]),
+        ));
+        for (registry, name, want) in [
+            (RegistryType::Nuget, "corp.reserved.app", true),
+            (RegistryType::Nuget, "Corp.Reserved", true),
+            (RegistryType::Nuget, "corp.shared.lib", true),
+            (RegistryType::Nuget, "corp.other", false),
+            (RegistryType::Npm, "corp.reserved.app", false),
+            (RegistryType::Npm, "corp.shared.lib", true),
+        ] {
+            assert_eq!(
+                is_internal_namespace(&engine, registry, name),
+                want,
+                "{registry:?} {name}"
+            );
+        }
     }
 }

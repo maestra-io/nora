@@ -57,6 +57,13 @@ pub struct NugetConfig {
     /// decides. Env: `NORA_NUGET_HOSTED_PR_KEEP_LAST`.
     #[serde(default = "default_hosted_pr_keep_last")]
     pub hosted_pr_keep_last: u32,
+    /// Package ids NORA hosts (#1210), as patterns like `curation.internal_namespaces`
+    /// (`corp.**`, `corp*`, an exact id), case-insensitive. Such an id is NORA's own before
+    /// anything of it is stored: no upstream is asked for it, by downloads, metadata, search or
+    /// autocomplete. Read at startup only: a SIGHUP does not change it. Maestra: they are internal
+    /// namespaces of NuGet alone (`curation.internal_namespaces` semantics, the same filter).
+    #[serde(default)]
+    pub hosted_ids: Vec<String>,
 }
 
 fn default_hosted_pr_retention_days() -> u32 {
@@ -107,6 +114,7 @@ impl Default for NugetConfig {
             autocomplete: default_nuget_autocomplete(),
             hosted_pr_retention_days: default_hosted_pr_retention_days(),
             hosted_pr_keep_last: default_hosted_pr_keep_last(),
+            hosted_ids: Vec::new(),
         }
     }
 }
@@ -147,6 +155,14 @@ impl NugetConfig {
         }
         if let Ok(val) = env::var("NORA_NUGET_REVALIDATE") {
             self.revalidate = !matches!(val.as_str(), "false" | "0");
+        }
+        if let Ok(val) = env::var("NORA_NUGET_HOSTED_IDS") {
+            self.hosted_ids = val
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect();
         }
         if let Ok(val) = env::var("NORA_NUGET_SEARCH_SERVICE") {
             if !val.is_empty() {
