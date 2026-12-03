@@ -253,7 +253,10 @@ async fn files(
     let mut names = vec![repo.clone()];
     let (reads_names, can_refuse) = {
         let engine = &state.curation().curation_engine;
-        (engine.reads_names(), engine.can_refuse_names())
+        (
+            engine.reads_names(crate::curation::RegistryType::HuggingFace),
+            engine.can_refuse_names(crate::curation::RegistryType::HuggingFace),
+        )
     };
     if reads_names {
         match canonical_id(&state, upstream, file.repo).await {
@@ -4030,6 +4033,28 @@ mod tests {
         let resp = send(&ctx.app, Method::GET, ALIAS_PATH, "").await;
         assert_eq!(received(resp).await, (CONFIG.to_vec(), true));
         assert!(canonical_asks(&up).await.is_empty());
+    }
+
+    /// Fork: `nuget.hosted_ids` alone hold for NuGet only: no canonical id is asked for a
+    /// Hugging Face download, as with no filter; an internal namespace still makes it asked.
+    #[tokio::test]
+    async fn nuget_hosted_ids_alone_ask_no_canonical_id() {
+        for (internal, asked) in [(false, false), (true, true)] {
+            let up = hub_with_alias().await;
+            let uri = up.uri();
+            let ctx = create_test_context_with_config(move |cfg| {
+                cfg.hf.enabled = true;
+                cfg.hf.proxy = Some(uri);
+                cfg.hf.cdn_hosts = vec!["127.0.0.1".to_string()];
+                cfg.nuget.hosted_ids = vec!["Corp.*".to_string()];
+                if internal {
+                    cfg.curation.internal_namespaces = vec!["corp/*".to_string()];
+                }
+            });
+            let resp = send(&ctx.app, Method::GET, ALIAS_PATH, "").await;
+            assert_eq!(received(resp).await, (CONFIG.to_vec(), true), "{internal}");
+            assert_eq!(!canonical_asks(&up).await.is_empty(), asked, "{internal}");
+        }
     }
 
     #[tokio::test]

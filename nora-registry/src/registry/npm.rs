@@ -105,7 +105,8 @@ async fn handle_npm_post(
     let engine = &state.curation().curation_engine;
     let owned_scopes: Vec<&str> = state.config.npm.owned_scopes().collect();
     let filter_active =
-        crate::curation::namespace_filter_active(engine) || !owned_scopes.is_empty();
+        crate::curation::namespace_filter_active(engine, crate::curation::RegistryType::Npm)
+            || !owned_scopes.is_empty();
     let encoding = headers
         .get(header::CONTENT_ENCODING)
         .and_then(|v| v.to_str().ok())
@@ -607,8 +608,10 @@ async fn handle_whoami(user: &AuthenticatedUser) -> Response {
 /// never cached. The text is free-form, so, as with the audit, nothing is sent while a
 /// namespace filter or an owned scope makes some names private: it could carry them.
 async fn handle_search(state: &AppState, query: &str) -> Response {
-    if crate::curation::namespace_filter_active(&state.curation().curation_engine)
-        || state.config.npm.owned_scopes().next().is_some()
+    if crate::curation::namespace_filter_active(
+        &state.curation().curation_engine,
+        crate::curation::RegistryType::Npm,
+    ) || state.config.npm.owned_scopes().next().is_some()
     {
         return audit_refused(
             StatusCode::NOT_IMPLEMENTED,
@@ -2569,7 +2572,9 @@ async fn uncached_upstream_metadata(
 fn search_names_private(state: &AppState, query: &str) -> bool {
     let engine = &state.curation().curation_engine;
     let owned: Vec<&str> = state.config.npm.owned_scopes().collect();
-    if !crate::curation::namespace_filter_active(engine) && owned.is_empty() {
+    if !crate::curation::namespace_filter_active(engine, crate::curation::RegistryType::Npm)
+        && owned.is_empty()
+    {
         return false;
     }
     let internal = |name: &str| {

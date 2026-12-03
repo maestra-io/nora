@@ -122,6 +122,12 @@ pub trait ProxyFilter: Send + Sync {
         false
     }
 
+    /// Fork: whether this filter can decide anything for `registry` (a namespace filter with
+    /// no pattern that holds for it cannot).
+    fn applies_to(&self, _registry: RegistryType) -> bool {
+        true
+    }
+
     /// The rules this filter decides by beyond the curation configuration (a rule file's
     /// content), for [`CurationEngine::rules_id`].
     fn rules(&self) -> String {
@@ -405,15 +411,23 @@ impl CurationEngine {
     /// or a namespace filter is set (it runs even with curation off). A format that learns an
     /// alias's canonical name from its upstream, for curation to read, asks only when this
     /// holds.
-    pub fn reads_names(&self) -> bool {
-        self.is_active() || self.namespace_filter.is_some()
+    pub fn reads_names(&self, registry: RegistryType) -> bool {
+        self.is_active() || self.namespace_filter_for(registry)
+    }
+
+    /// Fork: whether a namespace filter with a pattern that holds for `registry` is set
+    /// (`nuget.hosted_ids` alone holds for NuGet only).
+    fn namespace_filter_for(&self, registry: RegistryType) -> bool {
+        self.namespace_filter
+            .as_ref()
+            .is_some_and(|filter| filter.applies_to(registry))
     }
 
     /// Whether a download can be refused by its name: curation enforces, or a namespace filter
     /// is set (its blocks are never audit-only). Where this does not hold, a name curation
     /// cannot learn costs the download nothing.
-    pub fn can_refuse_names(&self) -> bool {
-        self.config.mode == CurationMode::Enforce || self.namespace_filter.is_some()
+    pub fn can_refuse_names(&self, registry: RegistryType) -> bool {
+        self.config.mode == CurationMode::Enforce || self.namespace_filter_for(registry)
     }
 
     /// Access raw metrics counters.
@@ -707,8 +721,8 @@ pub fn is_internal_namespace(engine: &CurationEngine, registry: RegistryType, na
 /// (e.g. npm audit `audits/quick`, whose package names are inside a gzipped
 /// lockfile and cannot be per-name filtered without inflating) use this to decide
 /// whether they must refuse rather than risk leaking internal names upstream (#597).
-pub fn namespace_filter_active(engine: &CurationEngine) -> bool {
-    engine.namespace_filter.is_some()
+pub fn namespace_filter_active(engine: &CurationEngine, registry: RegistryType) -> bool {
+    engine.namespace_filter_for(registry)
 }
 
 /// Extract publish date from file mtime. For hosted (locally published) artifacts
@@ -2042,6 +2056,10 @@ impl ProxyFilter for NamespaceFilter {
         "namespace"
     }
 
+    fn applies_to(&self, registry: RegistryType) -> bool {
+        !self.patterns.is_empty() || (registry == RegistryType::Nuget && !self.nuget_ids.is_empty())
+    }
+
     fn evaluate(&self, request: &FilterRequest) -> Decision {
         let request_name = curation_name(request.registry, &request.name);
         let nuget_ids: &[String] = if request.registry == RegistryType::Nuget {
@@ -2528,17 +2546,18 @@ mod tests {
         };
         let mut config = CurationConfig::default();
         let off = CurationEngine::new(config.clone());
-        assert!(!off.reads_names() && !off.can_refuse_names());
+        let hf = RegistryType::HuggingFace;
+        assert!(!off.reads_names(hf) && !off.can_refuse_names(hf));
         let ns = with_namespace(&config);
-        assert!(ns.reads_names() && ns.can_refuse_names());
+        assert!(ns.reads_names(hf) && ns.can_refuse_names(hf));
         config.mode = CurationMode::Audit;
         let audit = CurationEngine::new(config.clone());
-        assert!(audit.reads_names() && !audit.can_refuse_names());
+        assert!(audit.reads_names(hf) && !audit.can_refuse_names(hf));
         let ns = with_namespace(&config);
-        assert!(ns.reads_names() && ns.can_refuse_names());
+        assert!(ns.reads_names(hf) && ns.can_refuse_names(hf));
         config.mode = CurationMode::Enforce;
         let enforce = CurationEngine::new(config);
-        assert!(enforce.reads_names() && enforce.can_refuse_names());
+        assert!(enforce.reads_names(hf) && enforce.can_refuse_names(hf));
     }
 
     /// A test filter that always allows.
