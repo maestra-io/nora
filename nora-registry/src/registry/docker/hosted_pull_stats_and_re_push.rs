@@ -160,6 +160,7 @@ async fn push_date_after_re_push(with_pull: bool) -> i64 {
             State(state.clone()),
             axum::http::HeaderMap::new(),
             Path(("race-img".to_string(), "v1".to_string())),
+            false,
         )
         .await;
         assert_eq!(pull.status(), StatusCode::OK);
@@ -270,6 +271,7 @@ async fn a_delete_during_a_pull_leaves_no_metadata() {
         State(state.clone()),
         axum::http::HeaderMap::new(),
         Path(("race-img".to_string(), "v1".to_string())),
+        false,
     )
     .await;
     assert_eq!(pull.status(), StatusCode::OK);

@@ -267,6 +267,7 @@ fn build_context_full(
             metadata_ttl: 300,
             hosted_groups: vec![],
             hosted_groups_enforcement: Default::default(),
+            upstream_429_retryable: true,
         },
         npm: NpmConfig {
             enabled: true,
@@ -316,6 +317,7 @@ fn build_context_full(
             metadata_ttl: -1,
             miss_ttl: 30,
             serve_stale: true,
+            head_tag_rate_limited_as_404: true,
             default_action: crate::config::DefaultAction::Allow,
             upstreams: vec![],
             quarantine_exceptions: None,

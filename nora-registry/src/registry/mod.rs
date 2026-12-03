@@ -473,10 +473,16 @@ pub(crate) fn proxy_error_response(registry: &str, url: &str, err: &ProxyError) 
                 .as_deref()
                 .and_then(|v| HeaderValue::from_str(v).ok())
                 .unwrap_or_else(|| HeaderValue::from_static("30"));
+            // The body follows #1335's wording and names no upstream; an HTTP-date Retry-After
+            // is not spelled out in it.
+            let body = match value.to_str().ok().and_then(|v| v.trim().parse().ok()) {
+                Some(secs) => rate_limited_body(secs),
+                None => RATE_LIMITED_BODY.to_string(),
+            };
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
                 [(header::RETRY_AFTER, value)],
-                format!("upstream {registry} rate limited"),
+                body,
             )
                 .into_response();
         }
@@ -667,6 +673,13 @@ impl UpstreamMiss {
             && self.limited.is_none()
     }
 
+    /// Whether an upstream rate-limited NORA and every other one asked said "not found": none
+    /// failed, was skipped for its open breaker or refused NORA's credentials (#1332). Such a
+    /// miss is a rate limit alone, which no other kind of failure hides.
+    pub(crate) fn only_rate_limited(&self) -> bool {
+        self.limited.is_some() && !self.failed && !self.refused && self.open.is_none()
+    }
+
     /// Whether every upstream asked said "not found", and none failed, was skipped for its open
     /// breaker, refused NORA's credentials or rate-limited it: a miss that is safe to remember,
     /// since no upstream that may hold the artifact went unasked or unanswered (#1192).
@@ -712,7 +725,7 @@ impl UpstreamMiss {
             return (
                 StatusCode::TOO_MANY_REQUESTS,
                 [(header::RETRY_AFTER, secs.to_string())],
-                format!("upstream {key} is rate-limiting NORA, retry after {secs} seconds"),
+                rate_limited_body(secs),
             )
                 .into_response();
         }
@@ -852,18 +865,31 @@ pub(crate) fn local_copy_unreadable(
     storage_unavailable(registry, key)
 }
 
-/// 503 response for circuit breaker open state with Retry-After header.
+/// 503 response for circuit breaker open state with Retry-After header. The body does not name
+/// the upstream: its address (a private mirror's host) is the operator's, and goes to the log
+/// only (#1335).
 pub(crate) fn circuit_open_response(key: &str) -> Response {
-    // A per-upstream breaker key is `<registry>:<url>` (upstream_key): its host, path and
-    // query are the operator's, never the client's. Only the registry is named.
-    let registry = key.split_once(':').map_or(key, |(registry, _)| registry);
+    tracing::debug!(upstream = key, "circuit breaker open, returning 503");
     (
         StatusCode::SERVICE_UNAVAILABLE,
         [("retry-after", "30")],
-        format!("upstream {} temporarily unavailable", registry),
+        CIRCUIT_OPEN_BODY,
     )
         .into_response()
 }
+
+/// The body of a 503 for an open breaker.
+pub(crate) const CIRCUIT_OPEN_BODY: &str = "upstream temporarily unavailable";
+
+/// The body of a 429 for a rate-limited upstream: what to do and when, without the upstream's
+/// address (#1335).
+pub(crate) fn rate_limited_body(secs: u64) -> String {
+    format!("upstream is rate-limiting NORA, retry after {secs} seconds")
+}
+
+/// [`rate_limited_body`] when the wait is not a number of seconds (fork: a `Retry-After` date).
+pub(crate) const RATE_LIMITED_BODY: &str =
+    "upstream is rate-limiting NORA, retry after the Retry-After interval";
 
 /// Detect a policy/geo block signature on an upstream 4xx response, returning a
 /// bounded reason label (low metric cardinality) or `None` for a genuine 4xx.
@@ -916,7 +942,7 @@ where
     proxy_fetch_core_with(
         client,
         url,
-        (timeout, Retry::Once),
+        (timeout, Retry::Once, On429::NotFound),
         headers_only,
         auth,
         extra_headers,
@@ -925,6 +951,17 @@ where
         false,
     )
     .await
+}
+
+/// What an upstream `429` is to the caller of the plain fetch (#1325).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum On429 {
+    /// A "not found", like any other 4xx: the caller answers it as missing (the 1.4.8 behaviour,
+    /// kept for every format not yet moved).
+    NotFound,
+    /// A rate limit: the upstream's window is recorded, every attempt checks it first, and the
+    /// caller's miss answers `429` with `Retry-After`.
+    RateLimited,
 }
 
 /// Whether an upstream request that failed — a 5xx, a network error, a timeout — is sent once
@@ -965,7 +1002,7 @@ impl Retry {
 async fn proxy_fetch_core_with<T, F, Fut, R>(
     client: &reqwest::Client,
     url: &str,
-    (timeout, retry): (Duration, Retry),
+    (timeout, retry, on_429): (Duration, Retry, On429),
     headers_only: bool,
     auth: Option<UpstreamAuth<'_>>,
     extra_headers: Option<(&str, &str)>,
@@ -982,7 +1019,7 @@ where
     proxy_fetch_prepared(
         client,
         url,
-        (timeout, retry),
+        (timeout, retry, on_429),
         headers_only,
         auth_header,
         extra_headers,
@@ -1001,7 +1038,7 @@ where
 async fn proxy_fetch_prepared<T, F, Fut, R>(
     client: &reqwest::Client,
     url: &str,
-    (timeout, retry): (Duration, Retry),
+    (timeout, retry, on_429): (Duration, Retry, On429),
     headers_only: bool,
     auth_header: Option<reqwest::header::HeaderValue>,
     extra_headers: Option<(&str, &str)>,
@@ -1016,11 +1053,23 @@ where
 {
     let registry_str = scope.registry().as_str();
     let cb_key = scope.key();
+    let limited = on_429 == On429::RateLimited;
+    if limited {
+        cb.rate_limits().check(&cb_key)?;
+    }
     let probe = cb.check(&cb_key)?;
     let attempts = retry.attempts();
 
     for attempt in 0..attempts {
         let last = attempt + 1 == attempts;
+        // A second attempt follows a 5xx or a network error a second later; a 429 another request
+        // got from this upstream meanwhile opened its window, which this attempt respects too.
+        if limited && attempt > 0 {
+            if let Err(e) = cb.rate_limits().check(&cb_key) {
+                cb.record_failure(&cb_key, probe);
+                return Err(e);
+            }
+        }
         let mut request = client.get(url);
         if !headers_only {
             request = request.timeout(timeout);
@@ -1103,6 +1152,16 @@ where
                     // from HalfOpen (so it recovers instead of slow-probing) but
                     // is a no-op in Closed, so a 4xx never clears a real failure
                     // tally (#606). A 429 is the exception: back off.
+                    if limited && status == 429 {
+                        // #1325: the window goes up before the breaker lets the next probe
+                        // through, and the miss answers 429 (not the fork's Throttled 503).
+                        let retry_after = response.headers().get(header::RETRY_AFTER);
+                        let e = cb
+                            .rate_limits()
+                            .limited(&cb_key, retry_after.map(|v| v.as_bytes()));
+                        cb.record_alive(&cb_key, probe);
+                        return Err(e);
+                    }
                     let mut err = upstream_4xx(status, response.headers());
                     if only_404 && status != 404 && matches!(err, ProxyError::NotFound) {
                         err = ProxyError::Upstream(status);
@@ -1240,6 +1299,30 @@ pub(crate) async fn proxy_fetch(
     .await
 }
 
+/// [`proxy_fetch`] with what an upstream `429` is chosen by the caller (#1325).
+pub(crate) async fn proxy_fetch_on_429(
+    client: &reqwest::Client,
+    url: &str,
+    timeout: Duration,
+    auth: Option<UpstreamAuth<'_>>,
+    cb: &CircuitBreakerRegistry,
+    scope: impl Into<BreakerScope<'_>>,
+    on_429: On429,
+) -> Result<Vec<u8>, ProxyError> {
+    proxy_fetch_core_with(
+        client,
+        url,
+        (timeout, Retry::Once, on_429),
+        false,
+        auth,
+        None,
+        (read_buffered, |_: &reqwest::Response| None),
+        (cb, scope.into()),
+        false,
+    )
+    .await
+}
+
 /// [`proxy_fetch_text`] with the retry the caller chooses, and no extra header: a caller that
 /// answers from a stored copy when the upstream fails asks it once ([`Retry::Never`]), so the copy
 /// comes within one timeout (#1230).
@@ -1255,7 +1338,7 @@ pub(crate) async fn proxy_fetch_text_with_retry(
     proxy_fetch_core_with(
         client,
         url,
-        (timeout, retry),
+        (timeout, retry, On429::NotFound),
         false,
         auth,
         None,
@@ -1299,7 +1382,7 @@ pub(crate) async fn proxy_fetch_hop(
     proxy_fetch_core_with(
         client,
         url,
-        (timeout, Retry::Once),
+        (timeout, Retry::Once, On429::NotFound),
         false,
         auth,
         None,
@@ -1341,7 +1424,7 @@ pub(crate) async fn proxy_fetch_capped_as(
     proxy_fetch_core_with(
         client,
         url,
-        (timeout, Retry::Once),
+        (timeout, Retry::Once, On429::NotFound),
         false,
         auth,
         None,
@@ -2214,6 +2297,7 @@ fn owned_artifact_fetch(
     redirects: bool,
     live: Option<LiveTx>,
     cap: Option<u64>,
+    on_429: On429,
 ) -> Result<
     impl std::future::Future<Output = Result<Fetched, ProxyError>> + Send + 'static,
     ProxyError,
@@ -2243,7 +2327,7 @@ fn owned_artifact_fetch(
         proxy_fetch_prepared(
             &client,
             &url,
-            (timeout, Retry::Once),
+            (timeout, Retry::Once, on_429),
             true,
             auth_header,
             None,
@@ -2488,6 +2572,31 @@ pub(crate) async fn proxy_fetch_artifact_with(
     auth: Option<UpstreamAuth<'_>>,
     scope: impl Into<BreakerScope<'_>>,
 ) -> Result<(ProxyBody, CacheDuty), ProxyError> {
+    proxy_fetch_artifact_on_429(
+        state,
+        client,
+        key,
+        registry,
+        (url, timeout_secs),
+        auth,
+        scope,
+        On429::NotFound,
+    )
+    .await
+}
+
+/// [`proxy_fetch_artifact_with`] with what an upstream `429` is chosen by the caller (#1325).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn proxy_fetch_artifact_on_429(
+    state: &AppState,
+    client: &reqwest::Client,
+    key: &str,
+    registry: &'static str,
+    (url, timeout_secs): (&str, u64),
+    auth: Option<UpstreamAuth<'_>>,
+    scope: impl Into<BreakerScope<'_>>,
+    on_429: On429,
+) -> Result<(ProxyBody, CacheDuty), ProxyError> {
     let fetch = owned_artifact_fetch(
         state,
         client,
@@ -2498,6 +2607,7 @@ pub(crate) async fn proxy_fetch_artifact_with(
         false,
         None,
         None,
+        on_429,
     )?;
     run_artifact_fill(state, key, registry, timeout_secs, fetch).await
 }
@@ -2529,6 +2639,7 @@ pub(crate) async fn proxy_fetch_artifact_capped(
         false,
         None,
         Some(cap),
+        On429::NotFound,
     )?;
     run_artifact_fill(state, key, registry, timeout_secs, fetch).await
 }
@@ -2724,6 +2835,7 @@ where
         false,
         Some(live),
         None,
+        On429::NotFound,
     )?;
     let (whole_tx, whole_rx) = tokio::sync::oneshot::channel();
     let (state, key) = (state.clone(), key.to_string());
@@ -2823,6 +2935,7 @@ pub(crate) async fn proxy_fetch_artifact_hop(
             true,
             None,
             None,
+            On429::NotFound,
         )
     };
     let hop = |fetched: Fetched, duty: CacheDuty| match fetched {
@@ -4541,6 +4654,40 @@ mod tests {
 
     /// 404 only when an upstream said "not found"; 502 when upstreams were asked and every
     /// one failed; 404 with no upstream at all.
+    /// #1335: a 429 or 503 a client gets never names the upstream; its address is the operator's.
+    #[tokio::test]
+    async fn the_answer_to_a_client_names_no_upstream() {
+        let key = "maven:https://mirror.internal.example/maven2";
+        let body = |r: Response| async move {
+            String::from_utf8(
+                axum::body::to_bytes(r.into_body(), 1 << 16)
+                    .await
+                    .unwrap()
+                    .to_vec(),
+            )
+            .unwrap()
+        };
+        let mut limited = UpstreamMiss::default();
+        limited.record(&ProxyError::RateLimited {
+            key: key.into(),
+            retry_after: 7,
+        });
+        let r = limited.response("maven", "com/example/x.jar");
+        assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
+        let text = body(r).await;
+        assert_eq!(
+            text,
+            "upstream is rate-limiting NORA, retry after 7 seconds"
+        );
+        let mut open = UpstreamMiss::default();
+        open.record(&ProxyError::CircuitOpen(key.into()));
+        let r = open.response("maven", "com/example/x.jar");
+        assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let text = body(r).await;
+        assert!(!text.contains("mirror.internal"), "{text}");
+        assert_eq!(body(circuit_open_response(key)).await, CIRCUIT_OPEN_BODY);
+    }
+
     #[test]
     fn a_miss_is_not_found_only_when_an_upstream_said_so() {
         use axum::http::StatusCode;
@@ -4746,34 +4893,36 @@ mod tests {
                 let body = axum::body::to_bytes(response.into_body(), 1 << 16)
                     .await
                     .unwrap();
-                // The key (an upstream URL) is logged, never answered.
+                // The body names no upstream (#1335); the key is only in the log.
                 assert_eq!(
                     body.as_ref(),
-                    b"upstream docker temporarily unavailable".as_slice(),
-                    "{upstreams:?} ({key})"
+                    CIRCUIT_OPEN_BODY.as_bytes(),
+                    "{upstreams:?} {key}"
                 );
             }
         }
     }
 
     /// Every caller hands `circuit_open_response` what `CircuitBreakerRegistry::check` put in
-    /// `CircuitOpen`: for a per-upstream breaker, the upstream's URL. The 503 names only the
-    /// registry, so an internal mirror's host, path or a token in its query never reaches a client.
+    /// `CircuitOpen`: for a per-upstream breaker, the upstream's URL. The 503 names no upstream at
+    /// all (#1335, which replaced the fork's registry-only wording), so an internal mirror's host,
+    /// path or a token in its query never reaches a client.
     #[tokio::test]
-    async fn the_circuit_open_503_names_only_the_registry() {
-        for (key, expected) in [
-            ("npm", "upstream npm temporarily unavailable"),
-            (
-                "maven:https://mirror.internal:8443/repo?token=s3cr3t",
-                "upstream maven temporarily unavailable",
-            ),
+    async fn the_circuit_open_503_names_no_upstream() {
+        for key in [
+            "npm",
+            "maven:https://mirror.internal:8443/repo?token=s3cr3t",
         ] {
             let response = circuit_open_response(key);
             assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
             let body = axum::body::to_bytes(response.into_body(), 1 << 16)
                 .await
                 .unwrap();
-            assert_eq!(body.as_ref(), expected.as_bytes(), "{key}");
+            assert_eq!(body.as_ref(), CIRCUIT_OPEN_BODY.as_bytes(), "{key}");
+            let body = String::from_utf8_lossy(&body);
+            for secret in ["mirror.internal", "8443", "token", "s3cr3t", "maven"] {
+                assert!(!body.contains(secret), "{key}: {body}");
+            }
         }
     }
 
@@ -6545,6 +6694,18 @@ mod tests {
         let resp = proxy_error_response("npm", "u", &ProxyError::Throttled(Some("7".into())));
         assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(resp.headers()[header::RETRY_AFTER], "7");
+        // #1335's wording, no upstream named; a date Retry-After is not spelled out.
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 16)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), rate_limited_body(7).as_bytes());
+        let date = "Wed, 21 Oct 2026 07:28:00 GMT";
+        let resp = proxy_error_response("npm", "u", &ProxyError::Throttled(Some(date.into())));
+        assert_eq!(resp.headers()[header::RETRY_AFTER], date);
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 16)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), RATE_LIMITED_BODY.as_bytes());
         for (err, want) in [
             (ProxyError::NotFound, StatusCode::NOT_FOUND),
             (ProxyError::Upstream(500), StatusCode::BAD_GATEWAY),

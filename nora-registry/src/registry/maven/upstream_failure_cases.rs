@@ -428,8 +428,8 @@ async fn an_open_upstream_never_shows_its_userinfo() {
         assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{form}");
         let body = String::from_utf8(body_bytes(resp).await.to_vec()).unwrap();
         holds_no_secret(&body, form, secrets);
-        // Fork policy: the circuit-open 503 names only the registry, never the upstream's address.
-        assert_eq!(body, "upstream maven temporarily unavailable", "{form}");
+        // The body names no upstream at all (#1335): neither its credentials nor its host.
+        assert_eq!(body, crate::registry::CIRCUIT_OPEN_BODY, "{form}");
 
         let metrics = send(&ctx.app, Method::GET, "/metrics", "").await;
         let metrics = String::from_utf8(body_bytes(metrics).await.to_vec()).unwrap();
@@ -439,4 +439,185 @@ async fn an_open_upstream_never_shows_its_userinfo() {
         );
         holds_no_secret(&metrics, form, secrets);
     }
+}
+
+/// #1325: an upstream `429` on a cold miss is a rate limit, not a missing artifact. The client
+/// gets `429` with `Retry-After` (Maven retries it; a `404` it records in `*.lastUpdated`), the
+/// body names no upstream, and the upstream is not asked again inside its window, by a repeat
+/// or by the second attempt of a request already waiting on a 5xx. Another upstream's `404`
+/// does not hide it; a held copy is still served; the window holds with the breaker off; the
+/// switch off answers `404` as before.
+#[tokio::test]
+async fn an_upstream_429_on_a_cold_miss_is_not_a_missing_artifact() {
+    use wiremock::matchers::path as at;
+    let jar = "/maven2/com/example/lib/1.0.0/lib-1.0.0.jar";
+    let upstream_jar = "/com/example/lib/1.0.0/lib-1.0.0.jar";
+    let limited = || {
+        ResponseTemplate::new(429)
+            .insert_header("Retry-After", "30")
+            .set_body_string("You have been rate limited by mirror.internal.example")
+    };
+    let mut wrong = Vec::new();
+
+    // (row, a second upstream answering 404, breaker on, switch on, expected status)
+    for (row, second_404, breaker, on, want) in [
+        ("alone", false, true, true, StatusCode::TOO_MANY_REQUESTS),
+        (
+            "then a 404",
+            true,
+            true,
+            true,
+            StatusCode::TOO_MANY_REQUESTS,
+        ),
+        (
+            "breaker off",
+            false,
+            false,
+            true,
+            StatusCode::TOO_MANY_REQUESTS,
+        ),
+        // Fork: with the switch off a 429 is the fork's Throttled failure (502), never a 404.
+        ("switch off", false, true, false, StatusCode::BAD_GATEWAY),
+    ] {
+        let first = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(limited())
+            .mount(&first)
+            .await;
+        let second = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&second)
+            .await;
+        let mut proxies = vec![MavenProxyEntry::Simple(first.uri())];
+        if second_404 {
+            proxies.push(MavenProxyEntry::Simple(second.uri()));
+        }
+        let ctx = create_test_context_with_config(move |c| {
+            c.circuit_breaker.enabled = breaker;
+            c.maven.upstream_429_retryable = on;
+            c.maven.proxies = proxies;
+        });
+        for attempt in ["first", "repeat"] {
+            let resp = send(&ctx.app, Method::GET, jar, "").await;
+            let got = resp.status();
+            let retry_after = resp
+                .headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse::<u64>().ok());
+            let body = String::from_utf8(body_bytes(resp).await.to_vec()).unwrap();
+            if got != want {
+                wrong.push(format!("{row} ({attempt}): {got}, want {want}"));
+            }
+            if want == StatusCode::TOO_MANY_REQUESTS {
+                match retry_after {
+                    Some(secs) if (1..=30).contains(&secs) => {
+                        if body != crate::registry::rate_limited_body(secs) {
+                            wrong.push(format!("{row} ({attempt}): body {body:?}"));
+                        }
+                    }
+                    other => wrong.push(format!("{row} ({attempt}): Retry-After {other:?}")),
+                }
+            }
+        }
+        let sent = first.received_requests().await.map_or(0, |r| r.len());
+        if on && sent != 1 {
+            wrong.push(format!(
+                "{row}: the limited upstream was asked {sent} times, want 1"
+            ));
+        }
+    }
+
+    // A request waiting to retry a 5xx does not send its second attempt into a window that
+    // another request opened meanwhile.
+    let up = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(at(upstream_jar))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&up)
+        .await;
+    Mock::given(method("GET"))
+        .respond_with(limited())
+        .mount(&up)
+        .await;
+    let url = up.uri();
+    let ctx = create_test_context_with_config(move |c| {
+        c.maven.proxies = vec![MavenProxyEntry::Simple(url)];
+    });
+    let app = ctx.app.clone();
+    let waiting = tokio::spawn(async move { send(&app, Method::GET, jar, "").await.status() });
+    // Fork: no 300 ms sleep. Once the first attempt reached the upstream, the window opens
+    // through the breaker registry at once (what another request's 429 does), inside the 1 s
+    // before the second attempt; the other request then meets the window.
+    let jar_asked = || async {
+        up.received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter(|r| r.url.path() == upstream_jar)
+            .count()
+    };
+    while jar_asked().await == 0 {
+        tokio::task::yield_now().await;
+    }
+    let _ = ctx
+        .state
+        .circuit_breaker
+        .rate_limits()
+        .limited(&upstream_key("maven", &up.uri()), Some(b"30".as_slice()));
+    let other = "/maven2/com/example/other/1.0.0/other-1.0.0.pom";
+    let resp = send(&ctx.app, Method::GET, other, "").await;
+    if resp.status() != StatusCode::TOO_MANY_REQUESTS {
+        wrong.push(format!("the other request: {}", resp.status()));
+    }
+    let got = waiting.await.unwrap();
+    if got != StatusCode::TOO_MANY_REQUESTS {
+        wrong.push(format!("the waiting request: {got}, want 429"));
+    }
+    let jar_sent = up
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter(|r| r.url.path() == upstream_jar)
+        .count();
+    if jar_sent != 1 {
+        wrong.push(format!(
+            "the waiting request sent {jar_sent} attempts, want 1"
+        ));
+    }
+
+    // A held copy (metadata past its TTL) is served stale over a 429.
+    let up = MockServer::start().await;
+    let meta = "/maven2/com/example/lib/maven-metadata.xml";
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            "<metadata><groupId>com.example</groupId><artifactId>lib</artifactId><versioning><versions><version>1.0.0</version></versions></versioning></metadata>",
+        ))
+        .up_to_n_times(1)
+        .mount(&up)
+        .await;
+    Mock::given(method("GET"))
+        .respond_with(limited())
+        .mount(&up)
+        .await;
+    let url = up.uri();
+    let ctx = create_test_context_with_config(move |c| {
+        c.maven.metadata_ttl = 0;
+        c.maven.proxies = vec![MavenProxyEntry::Simple(url)];
+    });
+    let warm = send(&ctx.app, Method::GET, meta, "").await;
+    if warm.status() != StatusCode::OK {
+        wrong.push(format!("warm metadata: {}", warm.status()));
+    }
+    // Fork: wait for the cache write itself instead of polling every 20 ms.
+    ctx.state.cache_writes.settled().await;
+    let r = send(&ctx.app, Method::GET, meta, "").await;
+    let resp = r.status();
+    let stale = r.headers().get("x-nora-stale").is_some();
+    if resp != StatusCode::OK || !stale {
+        wrong.push(format!("held copy: {resp}, stale={stale}"));
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }

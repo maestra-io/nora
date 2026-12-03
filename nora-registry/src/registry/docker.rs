@@ -979,10 +979,10 @@ fn docker_miss_response(miss: &UpstreamMiss, missed: Missed<'_>) -> Response {
     };
     let response = miss.response("docker", &path);
     let status = response.status();
-    let (code, message, detail) = if let Some((key, secs)) = miss.rate_limited() {
+    let (code, message, detail) = if let Some((_key, secs)) = miss.rate_limited() {
         (
             "TOOMANYREQUESTS",
-            format!("upstream {key} is rate-limiting NORA, retry after {secs} seconds"),
+            crate::registry::rate_limited_body(secs),
             json!({ "retry_after": secs }),
         )
     } else if miss.credentials_refused() {
@@ -998,10 +998,10 @@ fn docker_miss_response(miss: &UpstreamMiss, missed: Missed<'_>) -> Response {
             Missed::Tags { name } => name_unknown_response(name),
         };
     } else if miss.open_key().is_some() {
-        // miss.response logged the breaker key; the body never names the upstream's URL.
+        // miss.response logged the breaker key; the body never names the upstream (#1335).
         (
             "UNAVAILABLE",
-            "upstream docker temporarily unavailable".to_string(),
+            crate::registry::CIRCUIT_OPEN_BODY.to_string(),
             json!("its circuit breaker is open; retry after the Retry-After interval"),
         )
     } else {
@@ -1675,6 +1675,7 @@ async fn docker_v2_route(
                     state.clone(),
                     headers,
                     Path((name.to_string(), reference.to_string())),
+                    method == Method::HEAD,
                 )
                 .await;
                 let resp = with_quarantine_verdict(&state, resp);
@@ -3608,6 +3609,7 @@ async fn get_manifest(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
     Path((name, reference)): Path<(String, String)>,
+    head: bool,
 ) -> Response {
     let c = canonicalize(&name, &state.config.docker);
     if let Some(r) = c.denied_response() {
@@ -3916,6 +3918,34 @@ async fn get_manifest(
         let mut response = manifest_unknown_response(&name, &reference);
         response.headers_mut().insert(
             axum::http::header::HeaderName::from_static("x-nora-stale"),
+            axum::http::header::HeaderValue::from_static("true"),
+        );
+        response.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::header::HeaderValue::from_static("no-store"),
+        );
+        return response;
+    }
+    // #1332: BuildKit and kaniko check a tag with `HEAD` before they push it, and fail on a
+    // 429. A tag NORA holds no copy of, asked while the upstreams only rate-limit NORA, answers
+    // that check as absent so the push goes on; nothing is remembered (no miss is recorded), and
+    // a `GET` or a `HEAD` by digest keeps the retryable 429.
+    if head
+        && cached.is_none()
+        && !is_digest_reference(&reference)
+        && miss.only_rate_limited()
+        && state.config.docker.head_tag_rate_limited_as_404
+    {
+        tracing::warn!(
+            registry = "docker",
+            name = %name,
+            reference = %reference,
+            upstream = miss.rate_limited().map_or("", |(key, _)| key),
+            "Upstream is rate-limiting NORA and no copy of this tag is held; answering the HEAD 404 so a push can go on"
+        );
+        let mut response = manifest_unknown_response(&name, &reference);
+        response.headers_mut().insert(
+            axum::http::header::HeaderName::from_static("x-nora-rate-limited"),
             axum::http::header::HeaderValue::from_static("true"),
         );
         response.headers_mut().insert(

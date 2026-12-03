@@ -189,6 +189,7 @@ async fn pull(state: &crate::AppState, reference: &str) {
         State(state.clone()),
         axum::http::HeaderMap::new(),
         Path(("race-img".to_string(), reference.to_string())),
+        false,
     )
     .await;
     assert_eq!(r.status(), StatusCode::OK);

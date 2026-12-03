@@ -14,7 +14,8 @@ use crate::auth::{enforce_namespace_scope, NamespaceAuthority};
 use crate::circuit_breaker::BreakerScope;
 use crate::config::UpstreamAuth;
 use crate::registry::{
-    method_not_allowed, proxy_fetch, proxy_fetch_artifact, CacheDuty, ProxyBody, UpstreamMiss,
+    method_not_allowed, proxy_fetch_artifact_on_429, proxy_fetch_on_429, CacheDuty, On429,
+    ProxyBody, UpstreamMiss,
 };
 use crate::registry_type::RegistryType;
 use crate::storage::StorageError;
@@ -1063,29 +1064,37 @@ async fn download(
 
         let auth = proxy.auth().map(UpstreamAuth::Basic);
         let scope = BreakerScope::upstream(RegistryType::Maven, proxy.url());
+        // #1325: an upstream 429 is a rate limit (429 + Retry-After, window kept), not a failure.
+        let on_429 = if state.config.maven.upstream_429_retryable {
+            On429::RateLimited
+        } else {
+            On429::NotFound
+        };
         // maven-metadata.xml is small and merged in memory; an artifact above
         // `server.stream_threshold_mb` is spooled to disk, as NuGet/npm/PyPI files are:
         // buffered whole, a jar over `proxy_max_buffered_mb` (awssdk bundle, 641 MB) was refused.
         let fetched = if metadata_request.is_some() {
-            proxy_fetch(
+            proxy_fetch_on_429(
                 &state.http_client,
                 &url,
                 Duration::from_secs(state.config.maven.proxy_timeout),
                 auth,
                 &state.circuit_breaker,
                 scope,
+                on_429,
             )
             .await
             .map(|data| (ProxyBody::Mem(Bytes::from(data)), CacheDuty::owed()))
         } else {
-            proxy_fetch_artifact(
+            proxy_fetch_artifact_on_429(
                 &state,
+                &state.http_client,
                 &key,
                 "maven",
-                &url,
-                state.config.maven.proxy_timeout,
+                (&url, state.config.maven.proxy_timeout),
                 auth,
                 scope,
+                on_429,
             )
             .await
         };
