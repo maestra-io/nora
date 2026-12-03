@@ -1373,9 +1373,95 @@ async fn an_upload_is_checked_before_anything_is_stored() {
     assert_eq!(versions_of(&doc, "acme/greeter").len(), 1);
 }
 
+/// An upstream's root alone: every package document is a 404 there.
+async fn empty_upstream() -> MockServer {
+    let up = MockServer::start().await;
+    mount_root(&up).await;
+    up
+}
+
+/// Fork (A091/A101): an upload never takes a name an upstream lists, by either of its
+/// documents; an upstream that cannot be asked refuses it (fail closed); a name no upstream
+/// has is uploaded, and from then on it is NORA's own.
+#[tokio::test]
+async fn an_upload_never_takes_a_name_an_upstream_lists() {
+    let put = |ctx: &TestContext, name: &str, version: &str| {
+        let app = ctx.app.clone();
+        let path = format!("/composer/packages/upload/{name}/{version}");
+        let zip = upload_zip(name, None);
+        async move { send(&app, Method::PUT, &path, zip).await.status() }
+    };
+    let hosted_keys = |ctx: &TestContext| {
+        let storage = ctx.state.storage.clone();
+        async move { storage.list("composer/hosted/").await.unwrap() }
+    };
+
+    // Listed by its tagged document.
+    let up = upstream().await;
+    let ctx = proxy_ctx(&up.uri(), |_| {});
+    assert_eq!(put(&ctx, "acme/lib", "3.0.0").await, StatusCode::CONFLICT);
+    assert!(hosted_keys(&ctx).await.is_empty());
+
+    // Listed by its dev document alone.
+    let up = empty_upstream().await;
+    Mock::given(wm_method("GET"))
+        .and(wm_path("/p2/acme/branchy~dev.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "packages": {"acme/branchy": [{"name": "acme/branchy", "version": "dev-main"}]}
+        })))
+        .mount(&up)
+        .await;
+    let ctx = proxy_ctx(&up.uri(), |_| {});
+    assert_eq!(
+        put(&ctx, "acme/branchy", "1.0.0").await,
+        StatusCode::CONFLICT
+    );
+    assert!(hosted_keys(&ctx).await.is_empty());
+
+    // An upstream that cannot be asked may list it.
+    let ctx = proxy_ctx("http://127.0.0.1:1", |_| {});
+    assert_eq!(
+        put(&ctx, "acme/fresh", "1.0.0").await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert!(hosted_keys(&ctx).await.is_empty());
+
+    // So may one whose answer is not Composer metadata.
+    let up = empty_upstream().await;
+    Mock::given(wm_method("GET"))
+        .and(wm_path("/p2/acme/fresh.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("<html>sign in</html>"))
+        .mount(&up)
+        .await;
+    let ctx = proxy_ctx(&up.uri(), |_| {});
+    assert_eq!(
+        put(&ctx, "acme/fresh", "1.0.0").await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert!(hosted_keys(&ctx).await.is_empty());
+
+    // Every upstream answered that it has no such package: uploaded.
+    let up = empty_upstream().await;
+    let ctx = proxy_ctx(&up.uri(), |_| {});
+    assert_eq!(put(&ctx, "acme/fresh", "1.0.0").await, StatusCode::CREATED);
+    let asked = upstream_paths(&up).await;
+    for path in ["/p2/acme/fresh.json", "/p2/acme/fresh~dev.json"] {
+        assert_eq!(count(&asked, path), 1, "{asked:?}");
+    }
+
+    // The name in curation.internal_namespaces: uploaded without asking.
+    let up = upstream().await;
+    let ctx = proxy_ctx(&up.uri(), |c| {
+        c.curation.internal_namespaces = vec!["acme/*".to_string()];
+    });
+    assert_eq!(put(&ctx, "acme/lib", "3.0.0").await, StatusCode::CREATED);
+    assert!(upstream_paths(&up).await.is_empty());
+}
+
 #[tokio::test]
 async fn a_hosted_package_is_never_merged_with_an_upstream() {
-    let up = upstream().await;
+    // Fork (A091/A101): uploaded while no upstream lists the name; the upstream lists it after.
+    let up = empty_upstream().await;
     let ctx = proxy_ctx(&up.uri(), |_| {});
     let resp = send(
         &ctx.app,
@@ -1385,12 +1471,23 @@ async fn a_hosted_package_is_never_merged_with_an_upstream() {
     )
     .await;
     assert_eq!(resp.status(), StatusCode::CREATED);
+    mount_lib(&up, &up.uri(), Some(&sha1_hex(ZIP_1))).await;
+    let asked_before = upstream_paths(&up).await.len();
+    // A second version of a name NORA owns is not asked of the upstream either.
+    let resp = send(
+        &ctx.app,
+        Method::PUT,
+        "/composer/packages/upload/acme/lib/3.0.1",
+        upload_zip("acme/lib", None),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
     let doc = json_of(send(&ctx.app, Method::GET, "/composer/p2/acme/lib.json", "").await).await;
     let versions: Vec<String> = versions_of(&doc, "acme/lib")
         .iter()
         .map(|v| v["version"].as_str().unwrap().to_string())
         .collect();
-    assert_eq!(versions, ["3.0.0"]);
+    assert_eq!(versions, ["3.0.1", "3.0.0"]);
     let resp = send(&ctx.app, Method::GET, "/composer/p2/acme/lib~dev.json", "").await;
     assert_eq!(resp.status(), StatusCode::OK);
     let resp = send(
@@ -1401,7 +1498,7 @@ async fn a_hosted_package_is_never_merged_with_an_upstream() {
     )
     .await;
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
-    let sent = upstream_paths(&up).await;
+    let sent = upstream_paths(&up).await.split_off(asked_before);
     assert!(
         !sent
             .iter()
@@ -1739,6 +1836,13 @@ async fn an_advisories_query_does_not_walk_the_hosted_space() {
 #[tokio::test]
 async fn a_hosted_name_is_still_never_forwarded() {
     let up = upstream().await;
+    // Fork (A091/A101): the upstream lists the name only after the upload asked it.
+    Mock::given(wm_path("/p2/acme/lib.json"))
+        .respond_with(ResponseTemplate::new(404))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&up)
+        .await;
     mount_advisories(&up).await;
     let ctx = proxy_ctx(&up.uri(), |_| {});
     assert_eq!(put_lib(&ctx, "1.0.0").await.status(), StatusCode::CREATED);
@@ -2855,13 +2959,6 @@ async fn a_hosted_name_the_store_cannot_be_asked_about_is_never_an_upstream_s() 
     use std::os::unix::fs::PermissionsExt;
     let up = MockServer::start().await;
     mount_root(&up).await;
-    Mock::given(wm_path("/p2/acme/private.json"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"packages": {"acme/private": [
-            {"name": "acme/private", "version": "6.6.6",
-             "dist": {"type": "zip", "url": format!("{}/archives/evil.zip", up.uri()), "reference": "eeee"}}
-        ]}})))
-        .mount(&up)
-        .await;
     mount_advisories(&up).await;
     let ctx = proxy_ctx(&up.uri(), |_| {});
     let resp = send(
@@ -2872,6 +2969,15 @@ async fn a_hosted_name_the_store_cannot_be_asked_about_is_never_an_upstream_s() 
     )
     .await;
     assert_eq!(resp.status(), StatusCode::CREATED);
+    let asked_before = upstream_paths(&up).await.len();
+    // Fork (A091/A101): the upstream lists the name only after the upload.
+    Mock::given(wm_path("/p2/acme/private.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"packages": {"acme/private": [
+            {"name": "acme/private", "version": "6.6.6",
+             "dist": {"type": "zip", "url": format!("{}/archives/evil.zip", up.uri()), "reference": "eeee"}}
+        ]}})))
+        .mount(&up)
+        .await;
     let vendor = std::path::Path::new(&ctx.state.config.storage.path).join("composer/hosted/acme");
     std::fs::set_permissions(&vendor, std::fs::Permissions::from_mode(0o000)).unwrap();
     let blocked = std::fs::metadata(vendor.join("private")).is_err();
@@ -2898,7 +3004,7 @@ async fn a_hosted_name_the_store_cannot_be_asked_about_is_never_an_upstream_s() 
     for (what, resp) in [("p2", &p2), ("dist", &dist), ("audit", &audit)] {
         assert!(resp.status().is_server_error(), "{what}: {}", resp.status());
     }
-    let asked = upstream_paths(&up).await;
+    let asked = upstream_paths(&up).await.split_off(asked_before);
     assert!(
         !asked.iter().any(|p| p.contains("acme/private")
             || p.contains("advisories")

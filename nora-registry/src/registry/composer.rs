@@ -14,6 +14,7 @@
 //!
 //! A package with versions uploaded here is served from them alone and never asked of an
 //! upstream (dependency confusion). Any other package is the first upstream's that has it.
+//! Fork: an upload never takes a name an upstream lists (`claim_upload`).
 //! Its metadata is cached as the upstream sent it and every `dist.url` is rewritten to NORA
 //! on the way out. An archive is fetched only from the URL the cached metadata lists for that
 //! exact version and reference, so `/composer/dists/` is not an open proxy.
@@ -2652,6 +2653,73 @@ async fn relist_if_missing(state: &AppState, name: &str, document_key: &str, exi
     }
 }
 
+/// Fork (A091/A101 for Composer): a name an upstream lists is the upstream's, and an upload
+/// does not take it. An upload passes when the name is in `curation.internal_namespaces`, is
+/// already NORA's own (a version uploaded), or no upstream is configured; otherwise every
+/// upstream is asked for both of its documents (Composer finds a package by either): 409 when
+/// one lists the name, 503 while one cannot be asked or its document address is a guess (fail
+/// closed), and the upload passes only when every upstream answered that it has no such
+/// package. A refusal logs a `[SECURITY]` WARN and a `publish_refused` audit record, in audit
+/// mode too.
+async fn claim_upload(
+    state: &AppState,
+    user: &Option<Extension<AuthenticatedUser>>,
+    name: &str,
+) -> Result<(), Response> {
+    if is_internal(state, name) {
+        return Ok(());
+    }
+    match hosted_state(state, name).await {
+        Hosted::Yes => return Ok(()),
+        Hosted::Unknown(e) => {
+            return Err(crate::registry::local_copy_unreadable(
+                REGISTRY,
+                &hosted_prefix(name),
+                &e,
+            ))
+        }
+        Hosted::No => {}
+    }
+    let mut unanswered = false;
+    for up in &state.config.composer.upstreams() {
+        let (root, known) = root_of(state, up).await;
+        for dev in [false, true] {
+            match upstream_has(state, up, &root, name, dev).await {
+                Ok(true) => {
+                    tracing::warn!(
+                        registry = REGISTRY,
+                        package = name,
+                        "[SECURITY] upload refused: an upstream lists the package and it is outside curation.internal_namespaces"
+                    );
+                    state.audit.log(AuditEntry::new(
+                        "publish_refused",
+                        crate::auth::audit_actor(user),
+                        name,
+                        REGISTRY,
+                        "outside curation.internal_namespaces",
+                    ));
+                    return Err(json_error(
+                        StatusCode::CONFLICT,
+                        &format!("{name} is served by an upstream; add it or its vendor to curation.internal_namespaces to upload it here"),
+                    ));
+                }
+                // A "not found" at a guessed address says nothing of the package.
+                Ok(false) if known => {}
+                Ok(false) | Err(_) => unanswered = true,
+            }
+        }
+    }
+    if unanswered {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::RETRY_AFTER, "30")],
+            format!("not every upstream answered whether it lists {name}; retry the upload"),
+        )
+            .into_response());
+    }
+    Ok(())
+}
+
 async fn upload(
     State(state): State<AppState>,
     Path((vendor, package, version)): Path<(String, String, String)>,
@@ -2739,6 +2807,9 @@ async fn upload(
     let Ok(version_doc) = serde_json::to_vec(&Value::Object(doc)) else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
+    if let Err(response) = claim_upload(&state, &user, &name).await {
+        return response;
+    }
 
     let document_key = hosted_document_key(&name);
     let version_key = hosted_version_key(&name, &normal);
