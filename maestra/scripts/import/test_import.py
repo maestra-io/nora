@@ -251,6 +251,18 @@ def test_an_npm_version_without_a_source_digest_is_not_downloaded_or_published()
     assert run.downloads == [] and run.nora.sent("PUT") == []
 
 
+
+def test_an_npmjs_entry_reads_its_packument_from_npmjs_not_artifactory():
+    run, pkg, base = npm_run({}, {"latest": "2.0.0"})
+    q = "@mindbox-cloud%2Fa"
+    doc = run.nora.routes.pop(("GET", f"{imp.ART}/api/npm/npm-local/{q}"))
+    pub = Http({"https://registry.npmjs.org/@mindbox-cloud%2Fa": doc})
+    pkg["packument"] = "https://registry.npmjs.org/@mindbox-cloud%2Fa"
+    with mock.patch.object(imp, "pub", pub):
+        done = run.go(imp.npm_pkg, pkg)
+    assert done["npm:@mindbox-cloud/a@1.0.0"] == "pushed" and done["npm:@mindbox-cloud/a@2.0.0"] == "pushed"
+    assert pub.sent("GET") == [pkg["packument"]] and tags_set(run, base) == {"latest": "2.0.0"}
+
 def test_artifactory_is_read_only():
     s = imp.art
     for method in ("PUT", "POST", "DELETE", "PATCH"):

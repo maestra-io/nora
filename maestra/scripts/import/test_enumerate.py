@@ -272,6 +272,34 @@ def test_main_reads_the_id_file_without_comments_and_blank_lines():
         assert manifest["npm"] == [] and manifest["pypi"] == [] and manifest["source"] == "https://api.nuget.org"
 
 
+
+def tarball(size):
+    r = Response()
+    r.headers = {"content-length": str(size)}
+    return r
+
+
+def test_npmjs_lists_every_version_in_order_with_its_packument():
+    name, url = "@mindbox/a", f"{en.NPMJS}/@mindbox%2Fa"
+    doc = {"dist-tags": {"latest": "1.0.10"}, "versions": {
+        v: {"dist": {"tarball": f"t/{v}", "integrity": f"sha512-{v}", "shasum": "00"}} for v in ("1.0.10", "0.1.0", "1.0.9")}}
+    routes = {url: Response(body=doc), **{("HEAD", f"t/{v}"): tarball(7) for v in ("1.0.10", "0.1.0", "1.0.9")}}
+    http, patched = with_http(routes)
+    with patched:
+        [p] = en.npmjs([name])
+    assert p["origin"] == "npmjs" and p["packument"] == url and p["dist_tags"] == {"latest": "1.0.10"}
+    assert [v["version"] for v in p["versions"]] == ["0.1.0", "1.0.9", "1.0.10"]
+    assert p["versions"][0] == {"version": "0.1.0", "url": "t/0.1.0", "size": 7, "integrity": "sha512-0.1.0", "shasum": "00"}
+    assert http.sent("PUT") == [] and all(not u.startswith(en.ART) for _, u, _ in http.calls)
+
+
+def test_npmjs_stops_on_a_version_without_a_sha512_integrity():
+    url = f"{en.NPMJS}/@mindbox%2Fa"
+    doc = {"versions": {"1.0.0": {"dist": {"tarball": "t/1", "shasum": "00"}}}}
+    _, patched = with_http({url: Response(body=doc), ("HEAD", "t/1"): tarball(1)})
+    with patched:
+        assert "@mindbox/a@1.0.0" in raises_exit(lambda: en.npmjs(["@mindbox/a"]))
+
 for name, test in sorted(globals().items()):
     if name.startswith("test_"):
         test()

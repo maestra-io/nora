@@ -33,5 +33,8 @@ class Http:
     def get(self, url, **kw):
         return self.request("GET", url, **kw)
 
+    def head(self, url, **kw):
+        return self.request("HEAD", url, **kw)
+
     def sent(self, method):
         return [url for m, url, _ in self.calls if m == method]

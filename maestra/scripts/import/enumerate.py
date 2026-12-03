@@ -36,6 +36,16 @@ GitHub never published those versions to nora. The scheduled import of them was 
 (2026-10-21, version collisions with our own releases); run this by hand for a one-off gap only.
 
     ART_TOKEN=... NORA_TOKEN=... uv run maestra/scripts/import/enumerate.py --npm-missing-only --out manifest.json
+
+npmjs.org only (no ART_TOKEN): every version of the npm packages listed in a file, from their
+registry.npmjs.org packuments, origin `npmjs`. For a scope nora stopped proxying (moved into
+`curation.internal_namespaces`, e.g. `@mindbox/*`, issues-maestra#1856): once a package there is
+published to nora, its packument lists only what nora hosts, so its upstream versions are imported
+first to stay listed. Run the import only after the scope is internal: before that nora answers 409
+to a publish over a tarball it cached from npmjs, which import.py counts as done. A version without
+a sha512 dist.integrity stops the run.
+
+    uv run maestra/scripts/import/enumerate.py --npmjs-names names.txt --out manifest.json
 """
 import argparse
 import html.parser
@@ -296,9 +306,37 @@ def npm_missing(pkgs):
     return out
 
 
+NPMJS = "https://registry.npmjs.org"
+
+
+def npmjs(names):
+    """Every version of each npm package in `names` from its npmjs.org packument, origin `npmjs`."""
+    def one(name):
+        url = f"{NPMJS}/{urllib.parse.quote(name, safe='@')}"
+        r = get(pub, url)
+        r.raise_for_status()
+        doc = r.json()
+        versions = [{"version": ver, "url": vd["dist"]["tarball"], "size": head_meta(pub, vd["dist"]["tarball"])[0],
+                     "integrity": vd["dist"].get("integrity"), "shasum": vd["dist"].get("shasum")}
+                    for ver, vd in doc.get("versions", {}).items()]
+        versions.sort(key=lambda v: version_key(v["version"]))
+        return {"name": name, "origin": "npmjs", "packument": url, "dist_tags": doc.get("dist-tags", {}),
+                "versions": versions}
+
+    with ThreadPoolExecutor(8) as ex:
+        out = list(ex.map(one, names))
+    # Byte-exact only against a sha512 digest (what lockfiles pin), as npm_missing.
+    weak = [f"{p['name']}@{v['version']}" for p in out for v in p["versions"]
+            if not (v.get("integrity") or "").startswith("sha512-")]
+    if weak:
+        sys.exit(f"no sha512 dist.integrity on npmjs for: {', '.join(weak)}")
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True)
+    ap.add_argument("--npmjs-names", help="file of npm package names (one per line, # comments): npmjs.org only")
     ap.add_argument("--nuget-org-ids", help="file of public NuGet IDs (one per line, # comments): nuget.org only")
     ap.add_argument("--missing-only", action="store_true", help="with --nuget-org-ids: skip versions nora hosts")
     ap.add_argument("--min-age", type=parse_age, default="3d",
@@ -307,6 +345,17 @@ def main():
                     help="Artifactory npm-local only: the @mindbox-cloud/* versions nora does not host yet")
     args = ap.parse_args()
     started = datetime.now(timezone.utc)
+    if args.npmjs_names:
+        pkgs = npmjs(read_ids(args.npmjs_names))
+        t = {"npm": totals(pkgs, "versions")}
+        manifest = {"generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "started_at": started.strftime("%Y-%m-%dT%H:%M:%SZ"), "source": NPMJS,
+                    "totals": t, "nuget": [], "npm": pkgs, "pypi": []}
+        with open(args.out, "w") as f:
+            json.dump(manifest, f, indent=1)
+        print(json.dumps({"generated_at": manifest["generated_at"], "totals": t,
+                          "versions": {p["name"]: [v["version"] for v in p["versions"]] for p in pkgs}}, indent=1))
+        return
     if args.npm_missing_only:
         pkgs = npm_missing(npm(storage_list("npm-local"), npmjs=False))
         t = {"npm": totals(pkgs, "versions")}
