@@ -2459,8 +2459,16 @@ struct Nuspec {
     raw: String,
 }
 
-/// Read the single root-level `.nuspec` out of a `.nupkg` (a zip) and parse it.
-fn parse_nupkg(data: impl Read + Seek) -> Result<Nuspec, String> {
+/// Read the single root-level `.nuspec` out of a `.nupkg` (a zip) and parse it. The id and
+/// version are the ones NuGet reads (#1210): the archive and the manifest go through the reader
+/// `nora import` uses first, and a package it refuses, or reads as another id or version than
+/// this parse, is refused (one rule for a push and an import).
+fn parse_nupkg(mut data: impl Read + Seek) -> Result<Nuspec, String> {
+    let identity = super::root_nuspec(&mut data)
+        .and_then(|nuspec| super::parse_nuspec(&nuspec))
+        .map_err(|e| format!("package refused: {e}"))?;
+    data.rewind()
+        .map_err(|e| format!("cannot reread package: {e}"))?;
     let mut zip = zip::ZipArchive::new(data)
         .map_err(|e| format!("package is not a valid zip archive: {e}"))?;
     let names: Vec<String> = zip
@@ -2487,6 +2495,14 @@ fn parse_nupkg(data: impl Read + Seek) -> Result<Nuspec, String> {
         return Err(format!("{name} exceeds {MAX_NUSPEC_BYTES} bytes"));
     }
     let mut spec = parse_nuspec(&raw)?;
+    // The import reader gives the version normalized; the same version is the same key.
+    let key = crate::curation::nuget_version_key;
+    if spec.id != identity.id || key(&spec.version) != key(&identity.version) {
+        return Err(format!(
+            "package refused: NuGet reads it as {} {}, the manifest names {} {}",
+            identity.id, identity.version, spec.id, spec.version
+        ));
+    }
     spec.raw = raw;
     Ok(spec)
 }
@@ -2930,6 +2946,66 @@ mod tests {
                 .is_err()
         );
         assert!(parse_nuspec("<package><metadata><id>A</id>").is_err());
+    }
+
+    /// The push path reads a package's identity as NuGet does, as `nora import` does (#1210, run
+    /// on upstream's corpus `testdata/nuget/identity`): every file is refused or read as the id and
+    /// version NuGet reads, and every file upstream lists as ambiguous is refused. A manifest is
+    /// pushed as the one root `.nuspec` of an archive.
+    #[test]
+    fn a_pushed_package_identity_is_the_one_nuget_reads_or_none() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/nuget/identity");
+        let tsv = std::fs::read_to_string(dir.join("expected.tsv")).unwrap();
+        let pushed = |name: &str| {
+            let data = if name.starts_with('z') {
+                std::fs::read(dir.join(format!("nupkg/{name}.nupkg"))).unwrap()
+            } else {
+                let xml = std::fs::read_to_string(dir.join(format!("nuspec/{name}.nuspec")));
+                // A manifest that is not UTF-8 is refused by the push path's reader anyway.
+                let Ok(xml) = xml else { return None };
+                test_support::zip(&[("Corp.A.nuspec", xml.as_str())])
+            };
+            // The version as NuGet's reader normalizes it, as `expected.tsv` records it.
+            parse_nupkg(std::io::Cursor::new(data)).ok().map(|spec| {
+                let version = normalize_version(&spec.version).map_or(spec.version, |v| v.0);
+                (spec.id, version)
+            })
+        };
+        let mut read = 0;
+        for line in tsv.lines().filter(|l| !l.starts_with('#')) {
+            let (name, nuget) = line.split_once('\t').unwrap();
+            let nuget = nuget.strip_prefix('[').map(|rest| {
+                let (id, rest) = rest.split_once("]|").unwrap();
+                (id.to_string(), rest.split('|').next().unwrap().to_string())
+            });
+            if let Some(nora) = pushed(name) {
+                read += 1;
+                assert_eq!(Some(&nora), nuget.as_ref(), "{name}");
+            }
+        }
+        assert!(read >= 10, "{read}");
+        for name in [
+            "04-two-metadata",
+            "05-two-id",
+            "06-id-other-ns",
+            "18-two-version",
+            "19-metadata-other-ns-first",
+            "21-id-own-xmlns",
+            "23-metadata-prefixed-root-default-other",
+            "30-metadata-after-xmetadata-ns-same",
+            "37-empty-other-metadata-first",
+            "38-doctype-plain",
+            "39-other-metadata-after",
+            "40-root-undeclared-prefix",
+            "z13-percent-slash",
+            "z17-percent-ext",
+            "z21-body-into-directory",
+            "z22-percent-upper-ext",
+            "z23-entries-more",
+            "z24-zip64-neighbour",
+        ] {
+            assert_eq!(pushed(name), None, "{name}");
+        }
     }
 
     #[test]
