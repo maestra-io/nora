@@ -1322,6 +1322,31 @@ fn upload_zip(name: &str, version: Option<&str>) -> Vec<u8> {
     ])
 }
 
+/// An upload's `version_normalized` is not listed: Composer would read it before `version`,
+/// and resolve `2.0.0.0` to the archive stored and checked as 1.0.0.
+#[tokio::test]
+async fn an_uploads_own_version_normalized_is_not_listed() {
+    let ctx = hosted_ctx();
+    let manifest = json!({"name": "acme/lib", "version_normalized": "2.0.0.0"}).to_string();
+    let zip = build_test_zip(&[
+        ("pkg-1a2b/", b"", false),
+        ("pkg-1a2b/composer.json", manifest.as_bytes(), true),
+    ]);
+    let resp = send(
+        &ctx.app,
+        Method::PUT,
+        "/composer/packages/upload/acme/lib/1.0.0",
+        zip,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let resp = send(&ctx.app, Method::GET, "/composer/p2/acme/lib.json", "").await;
+    let doc = json_of(resp).await;
+    let listed = &versions_of(&doc, "acme/lib")[0];
+    assert_eq!(listed["version"], "1.0.0");
+    assert!(listed.get("version_normalized").is_none(), "{listed:?}");
+}
+
 fn hosted_ctx() -> TestContext {
     create_test_context_with_config(|c| c.composer.enabled = true)
 }

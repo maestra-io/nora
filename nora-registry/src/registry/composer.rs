@@ -2869,6 +2869,9 @@ async fn upload(
     let sha256 = hex::encode(sha2::Sha256::digest(&body));
     doc.insert("name".into(), Value::String(name.clone()));
     doc.insert("version".into(), Value::String(version.clone()));
+    // Composer's loader prefers `version_normalized` to `version`: one the upload brings
+    // could list another version than the one stored and checked here.
+    doc.remove("version_normalized");
     doc.insert(
         "dist".into(),
         serde_json::json!({ "type": "zip", "reference": sha1, "shasum": sha1 }),
