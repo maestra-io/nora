@@ -110,9 +110,15 @@ fn ready(port: u16) -> u16 {
     answer[9..12].parse().unwrap()
 }
 
+/// Cargo off: its name-record rebuild lists the store before the server binds, and on a store
+/// the client does not trust that listing waits out object_store's jittered retries (median
+/// 2.6 s, over 29 s about once in 8000 starts), past the 30 s `common::start` gives a start.
+const NO_STORE_READ_BEFORE_BIND: (&str, &str) = ("NORA_CARGO_ENABLED", "false");
+
 /// `nora serve` on the S3 store at `address`, with `envs` on top.
 fn serve(dir: &std::path::Path, address: &str, envs: &[(&str, &str)]) -> common::Nora {
     let mut all = vec![
+        NO_STORE_READ_BEFORE_BIND,
         ("NORA_STORAGE_MODE", "s3"),
         ("NORA_STORAGE_S3_URL", address),
         ("NORA_STORAGE_BUCKET", "b"),
@@ -192,6 +198,7 @@ fn the_shipped_server_trusts_a_gcs_store_addressed_by_the_environment_through_ca
     for (ca_cert, trusts) in [(Some(trusted.as_str()), true), (None, false)] {
         let (address, answered) = private_ca_store();
         let mut envs = vec![
+            NO_STORE_READ_BEFORE_BIND,
             ("NORA_STORAGE_MODE", "gcs"),
             ("NORA_STORAGE_BUCKET", "b"),
             ("NORA_STORAGE_GCS_SERVICE_ACCOUNT_PATH", key),
