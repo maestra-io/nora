@@ -214,8 +214,9 @@ async fn allow_private_hosts_fetches_a_private_archive() {
     assert_eq!(module_file(&ctx).await, (StatusCode::OK, ARCHIVE.to_vec()));
 }
 
-/// Audit A106: with no metadata, a file outside the `hashicorp` namespace is not guessed from
-/// releases.hashicorp.com by type and version: 404, nothing fetched or cached.
+/// Audit A106: with no metadata, a file is not guessed from releases.hashicorp.com by type and
+/// version: 404, nothing fetched or cached. Since #1150 (upstream 1.4.5) the metadata is asked of
+/// the registry upstream when not stored, and no namespace is guessed, `hashicorp` included.
 #[tokio::test]
 async fn a_file_with_no_metadata_outside_hashicorp_is_404() {
     let up = MockServer::start().await;
@@ -224,18 +225,27 @@ async fn a_file_with_no_metadata_outside_hashicorp_is_404() {
     let uri = format!("/terraform/v1/providers/download/other-ns/tool/1.0.0/{ZIP}");
     assert_eq!(get(&ctx, &uri).await.0, StatusCode::NOT_FOUND);
     assert!(ctx.state.storage.stat(&key).await.is_none());
-    assert!(up.received_requests().await.unwrap().is_empty());
+    // Only the registry's download metadata was asked for (#1150), never a file.
+    let asked = up.received_requests().await.unwrap();
+    assert!(
+        asked
+            .iter()
+            .all(|r| r.url.path().starts_with("/v1/providers/other-ns/tool/")),
+        "{asked:?}"
+    );
 
     let resolve = |ns: &'static str| {
         super::resolve_upstream_download_url(&ctx.state, ns, "tool", "1.0.0", ZIP)
     };
-    assert_eq!(
-        resolve("hashicorp").await.as_deref(),
-        Some(
-            format!("https://releases.hashicorp.com/terraform-provider-tool/1.0.0/{ZIP}").as_str()
-        )
-    );
-    assert_eq!(resolve("other-ns").await, None);
+    for ns in ["hashicorp", "other-ns"] {
+        assert!(
+            matches!(
+                resolve(ns).await,
+                Err(crate::registry::ProxyError::NotFound)
+            ),
+            "{ns}"
+        );
+    }
 }
 
 /// Audit A106: the file path's namespace, type and version are checked like the metadata's.

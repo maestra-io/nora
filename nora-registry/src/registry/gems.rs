@@ -302,7 +302,7 @@ async fn compact_index(
             // Record the revalidation in the `.meta` sidecar; no body re-upload (C56).
             let storage = state.storage.clone();
             let key_clone = storage_key.clone();
-            tokio::spawn(async move {
+            state.cache_writes.spawn("gems", async move {
                 crate::registry::mark_revalidated(&storage, "gems", &key_clone).await;
             });
             with_text(cached.to_vec())
@@ -325,7 +325,7 @@ async fn compact_index(
             let storage = state.storage.clone();
             let key_clone = storage_key.clone();
             let raw_for_cache = raw.clone();
-            tokio::spawn(async move {
+            state.cache_writes.spawn("gems", async move {
                 if let Err(e) = storage.put(&key_clone, &raw_for_cache).await {
                     tracing::warn!(key = %key_clone, error = ?e, "gems proxy: failed to cache compact index");
                     return;
@@ -1718,6 +1718,22 @@ mod tests {
             .as_secs();
         assert!(!is_within_ttl(now - 7200, 3600)); // 2h ago, TTL 1h
     }
+
+    /// The kept `created_at` dates keep the bytes NORA wrote before its dates left chrono
+    /// (1.4.6 sync head): whole unix seconds per row, read back to the same instants.
+    #[tokio::test]
+    async fn kept_dates_keep_their_stored_spelling() {
+        let ctx = crate::test_helpers::create_test_context();
+        let kept = std::collections::HashMap::from([("1.0.0".to_string(), 1_700_000_000_i64)]);
+        let stored = r#"{"1.0.0":1700000000}"#;
+        assert_eq!(serde_json::to_string(&kept).unwrap(), stored);
+        ctx.state
+            .storage
+            .put("gems/dates/rails.json", stored.as_bytes())
+            .await
+            .unwrap();
+        assert_eq!(gem_dates(&ctx.state, "rails", &["1.0.0"]).await, kept);
+    }
 }
 
 #[cfg(test)]
@@ -3087,7 +3103,7 @@ mod gem_file_every_reading_counts {
         use crate::digest_quarantine::QuarantineMode;
         use wiremock::matchers::path;
         let upstream = MockServer::start().await;
-        let now = chrono::Utc::now().to_rfc3339();
+        let now = crate::datetime::UtcTime::now().rfc3339();
         let old = "2020-01-01T00:00:00.000Z";
         let versions = [
             (

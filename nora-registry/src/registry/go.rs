@@ -661,7 +661,8 @@ async fn handle(
             let cap = state.config.server.proxy_max_buffered();
             if fetched && (is_zip || cap.is_none_or(|cap| data.len() <= cap)) {
                 let (state, key, body) = (state.clone(), storage_key.clone(), data.clone());
-                tokio::spawn(async move {
+                let writes = state.cache_writes.clone();
+                writes.spawn("go", async move {
                     match body.cache(&state, &key, is_immutable).await {
                         Ok(true) => state.repo_index.invalidate("go"),
                         Ok(false) => {}
@@ -934,9 +935,7 @@ async fn go_zip_last_modified(
         .ok_or("missing")?
         .to_str()
         .map_err(|_| "parse")?;
-    let at = chrono::DateTime::parse_from_rfc2822(lm)
-        .map(|at| at.timestamp())
-        .map_err(|_| "parse")?;
+    let at = crate::datetime::parse_rfc2822_to_unix(lm).ok_or("parse")?;
     if !go_attested_in_range(at) {
         return Err("out_of_range");
     }
@@ -1077,12 +1076,29 @@ fn split_go_path(path: &str) -> Option<(String, String)> {
 
 /// Path validation: a Go proxy path is a valid storage key — no traversal, no null byte, and
 /// no empty segment anywhere: `a//b` and a trailing `/` (no Go proxy path ends in one) would
-/// name another module's file, and `x.zip/` is no longer a `.zip` to curation. Nor a byte the
-/// upstream URL parser reads differently (control, space, `#`, `?`): curation judges this
-/// string, and the upstream must be asked for the same one.
+/// name another module's file, and `x.zip/` is no longer a `.zip` to curation.
+///
+/// Its characters are those of each part. A module path's elements hold ASCII letters, digits
+/// and `-`, `.`, `_`, `~` (`go.dev/ref/mod#module-path`), plus `/` and `!` (the case escape).
+/// The part from the first `/@` on — `@v/<version>.<ext>` or `@latest` — also holds `@`, `+` for
+/// `+incompatible` and build metadata, and `=`: `module.EscapeVersion` admits it in a non-semantic
+/// revision (golang.org/x/mod `module/module.go`, `fileNameOK`). A control byte, `?` or `#` in
+/// either part would be dropped or cut by the upstream URL: the upstream would fetch another
+/// module.
 fn is_safe_path(path: &str) -> bool {
-    crate::validation::is_url_path_stable(path)
-        && crate::validation::validate_storage_key(path).is_ok()
+    let module = path.find("/@").map_or(path, |at| &path[..at]);
+    let rest = &path[module.len()..];
+    crate::validation::validate_storage_key(path).is_ok()
+        && module.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/' | b'!')
+        })
+        && rest.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'-' | b'.' | b'_' | b'~' | b'/' | b'!' | b'@' | b'+' | b'='
+                )
+        })
 }
 
 /// Content-Type for Go proxy responses
@@ -1127,7 +1143,7 @@ fn format_artifact(module: &str, file: &str) -> String {
 /// (`master`), revisions (`abcdef`), partial queries (`v1`, `v1.2`), and operators (`latest`),
 /// all of which resolve to a moving target. When in doubt this returns `false` (treat as mutable
 /// → revalidate), which is the fail-safe for freshness.
-fn is_canonical_go_version(v: &str) -> bool {
+pub(crate) fn is_canonical_go_version(v: &str) -> bool {
     // One path segment: an upstream `@v/list` entry becomes a storage key and a request path.
     if v.contains('/') {
         return false;
@@ -1347,6 +1363,12 @@ mod tests {
     #[test]
     fn test_safe_path_normal() {
         assert!(is_safe_path("github.com/user/repo/@v/list"));
+        // `+` is a version's (`+incompatible`), never a module path's character.
+        assert!(is_safe_path(
+            "github.com/user/repo/@v/v2.0.0+incompatible.info"
+        ));
+        assert!(!is_safe_path("github.com/user+x/repo/@v/list"));
+        assert!(!is_safe_path("github.com/user@x/repo/@v/list"));
     }
 
     #[test]
@@ -2128,8 +2150,8 @@ mod release_date_judged {
     const INFO_KEY: &str = "go/example.org/mod/@v/v2.3.4.info";
     const UP_INFO: &str = "/example.org/mod/@v/v2.3.4.info";
 
-    fn info(age: chrono::Duration) -> Vec<u8> {
-        let t = (chrono::Utc::now() - age).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    fn info(age: i64) -> Vec<u8> {
+        let t = crate::datetime::ago(age).rfc3339_secs();
         format!(r#"{{"Version":"v2.3.4","Time":"{t}"}}"#).into_bytes()
     }
 
@@ -2184,14 +2206,14 @@ mod release_date_judged {
     // A066: a `Time` 30 days back on a version NORA first sees now does not age it.
     #[tokio::test]
     async fn a_backdated_info_time_does_not_skip_min_release_age() {
-        let up = upstream(Some(info(chrono::Duration::days(30)))).await;
+        let up = upstream(Some(info(30 * 86_400))).await;
         let ctx = min_age(&up, false);
         info_through_nora(&ctx).await;
         assert_eq!(status(&ctx, ZIP).await, StatusCode::FORBIDDEN);
 
         // Control: the same `.info` NORA cached 30 days ago.
         let ctx = min_age(&up, false);
-        put_written_days_ago(&ctx, INFO_KEY, &info(chrono::Duration::days(30)), 30).await;
+        put_written_days_ago(&ctx, INFO_KEY, &info(30 * 86_400), 30).await;
         assert_eq!(status(&ctx, ZIP).await, StatusCode::OK);
     }
 
@@ -2213,7 +2235,7 @@ mod release_date_judged {
     // A067 (A): a `.zip` asked for first fetches its `.info` and is judged by it.
     #[tokio::test]
     async fn a_zip_first_is_dated_by_its_fetched_info() {
-        let up = upstream(Some(info(chrono::Duration::hours(1)))).await;
+        let up = upstream(Some(info(3_600))).await;
         let ctx = min_age(&up, false);
         assert_eq!(status(&ctx, ZIP).await, StatusCode::FORBIDDEN);
         assert!(upstream_paths(&up).await.iter().any(|p| p == UP_INFO));
@@ -2223,7 +2245,7 @@ mod release_date_judged {
     // A067 (B): the `.info` through NORA first, then the `.zip`.
     #[tokio::test]
     async fn an_info_then_zip_is_refused() {
-        let up = upstream(Some(info(chrono::Duration::hours(1)))).await;
+        let up = upstream(Some(info(3_600))).await;
         let ctx = min_age(&up, false);
         info_through_nora(&ctx).await;
         assert_eq!(status(&ctx, ZIP).await, StatusCode::FORBIDDEN);
@@ -2232,7 +2254,7 @@ mod release_date_judged {
     // A067 (C): a zip cached without its `.info` is dated, not served undated.
     #[tokio::test]
     async fn a_cached_zip_without_info_is_dated() {
-        let up = upstream(Some(info(chrono::Duration::hours(1)))).await;
+        let up = upstream(Some(info(3_600))).await;
         let ctx = min_age(&up, false);
         ctx.state.storage.put(ZIP_KEY, b"ZIP").await.unwrap();
         assert_eq!(status(&ctx, ZIP).await, StatusCode::FORBIDDEN);
@@ -2263,14 +2285,14 @@ mod release_date_judged {
     const KEPT: &str = "go/example.org/mod/@nora-dates/v2.3.4";
     const GO_PROXY_EPOCH_FOR_TESTS: i64 = super::GO_PROXY_EPOCH;
 
-    fn last_modified(age: chrono::Duration) -> ResponseTemplate {
-        let at = (chrono::Utc::now() - age).format("%a, %d %b %Y %H:%M:%S GMT");
+    fn last_modified(age: i64) -> ResponseTemplate {
+        let at = crate::datetime::ago(age).http_date();
         ResponseTemplate::new(200).insert_header("last-modified", at.to_string())
     }
 
     /// proxy.golang.org (under [`GO_PROXY`]) serving the zip, an `.info` `info_age` old and
     /// `head` for the zip's HEAD.
-    async fn golang_proxy(info_age: chrono::Duration, head: ResponseTemplate) -> MockServer {
+    async fn golang_proxy(info_age: i64, head: ResponseTemplate) -> MockServer {
         let up = MockServer::start().await;
         let zip = format!("{GO_PROXY}/example.org/mod/@v/v2.3.4.zip");
         Mock::given(method("GET"))
@@ -2308,10 +2330,7 @@ mod release_date_judged {
         })
     }
 
-    async fn attested(
-        info_age: chrono::Duration,
-        head: ResponseTemplate,
-    ) -> (MockServer, TestContext) {
+    async fn attested(info_age: i64, head: ResponseTemplate) -> (MockServer, TestContext) {
         let up = golang_proxy(info_age, head).await;
         let ctx = attested_ctx(format!("{}{GO_PROXY}", up.uri()), |_| {});
         (up, ctx)
@@ -2332,12 +2351,10 @@ mod release_date_judged {
     async fn an_attested_old_version_first_seen_now_is_served() {
         // The header is built from this one instant: under a parallel run the pooled mock
         // server can take seconds to start, which a second clock read would count.
-        let last_modified_at = chrono::Utc::now() - chrono::Duration::days(30);
-        let header = last_modified_at
-            .format("%a, %d %b %Y %H:%M:%S GMT")
-            .to_string();
+        let last_modified_at = crate::datetime::ago(30 * 86_400);
+        let header = last_modified_at.http_date().to_string();
         let (up, ctx) = attested(
-            chrono::Duration::days(30),
+            30 * 86_400,
             ResponseTemplate::new(200).insert_header("last-modified", header),
         )
         .await;
@@ -2348,32 +2365,24 @@ mod release_date_judged {
         assert_eq!(status(&ctx, ZIP).await, StatusCode::OK);
         assert_eq!(heads(&up).await, 1, "one HEAD, then the kept date");
         let at = kept(&ctx).await.expect("attested date kept");
-        assert_eq!(at, last_modified_at.timestamp(), "kept the Last-Modified");
+        assert_eq!(at, last_modified_at.unix(), "kept the Last-Modified");
     }
 
     // A066 holds: a back-dated `Time` does not age a version the proxy fetched an hour ago.
     #[tokio::test]
     async fn a_backdated_info_time_is_bounded_by_the_attested_date() {
-        let (up, ctx) = attested(
-            chrono::Duration::days(30),
-            last_modified(chrono::Duration::hours(1)),
-        )
-        .await;
+        let (up, ctx) = attested(30 * 86_400, last_modified(3_600)).await;
         info_through_nora(&ctx).await;
         assert_eq!(status(&ctx, ZIP).await, StatusCode::FORBIDDEN);
         assert_eq!(heads(&up).await, 1);
         let at = kept(&ctx).await.expect("attested date kept");
-        assert!(chrono::Utc::now().timestamp() - at < 3700);
+        assert!(crate::datetime::now_unix() - at < 3700);
     }
 
     // The publisher's `Time` still bounds from below: an earlier attested date is not used.
     #[tokio::test]
     async fn an_attested_date_never_predates_the_info_time() {
-        let (_up, ctx) = attested(
-            chrono::Duration::hours(1),
-            last_modified(chrono::Duration::days(30)),
-        )
-        .await;
+        let (_up, ctx) = attested(3_600, last_modified(30 * 86_400)).await;
         assert_eq!(status(&ctx, ZIP).await, StatusCode::FORBIDDEN);
     }
 
@@ -2381,12 +2390,8 @@ mod release_date_judged {
     // proxy that re-stored the zip an hour ago, and no HEAD is sent for a version past the age.
     #[tokio::test]
     async fn an_old_first_sight_is_not_made_younger() {
-        let (up, ctx) = attested(
-            chrono::Duration::days(30),
-            last_modified(chrono::Duration::hours(1)),
-        )
-        .await;
-        put_written_days_ago(&ctx, INFO_KEY, &info(chrono::Duration::days(30)), 10).await;
+        let (up, ctx) = attested(30 * 86_400, last_modified(3_600)).await;
+        put_written_days_ago(&ctx, INFO_KEY, &info(30 * 86_400), 10).await;
         assert_eq!(status(&ctx, ZIP).await, StatusCode::OK);
         assert_eq!(heads(&up).await, 0);
     }
@@ -2395,7 +2400,7 @@ mod release_date_judged {
     // at most once a minute, however many requests.
     #[tokio::test]
     async fn without_an_attested_date_first_sight_dates_it() {
-        let (up, ctx) = attested(chrono::Duration::days(30), ResponseTemplate::new(200)).await;
+        let (up, ctx) = attested(30 * 86_400, ResponseTemplate::new(200)).await;
         info_through_nora(&ctx).await;
         for _ in 0..3 {
             assert_eq!(status(&ctx, ZIP).await, StatusCode::FORBIDDEN);
@@ -2409,7 +2414,7 @@ mod release_date_judged {
     async fn an_epoch_last_modified_is_not_taken() {
         let epoch = ResponseTemplate::new(200)
             .insert_header("last-modified", "Thu, 01 Jan 1970 00:00:00 GMT");
-        let (up, ctx) = attested(chrono::Duration::days(30), epoch).await;
+        let (up, ctx) = attested(30 * 86_400, epoch).await;
         info_through_nora(&ctx).await;
         assert_eq!(status(&ctx, ZIP).await, StatusCode::FORBIDDEN);
         assert_eq!(heads(&up).await, 1);
@@ -2420,7 +2425,7 @@ mod release_date_judged {
     #[tokio::test]
     async fn a_missing_zip_on_the_proxy_dates_nothing() {
         for code in [404, 503] {
-            let (up, ctx) = attested(chrono::Duration::days(30), ResponseTemplate::new(code)).await;
+            let (up, ctx) = attested(30 * 86_400, ResponseTemplate::new(code)).await;
             info_through_nora(&ctx).await;
             assert_eq!(status(&ctx, ZIP).await, StatusCode::FORBIDDEN, "{code}");
             assert_eq!(heads(&up).await, 1, "{code}");
@@ -2431,11 +2436,7 @@ mod release_date_judged {
     // Another proxy's `Last-Modified` is never read: the option is ignored there.
     #[tokio::test]
     async fn another_proxy_is_not_asked() {
-        let up = golang_proxy(
-            chrono::Duration::days(30),
-            last_modified(chrono::Duration::days(30)),
-        )
-        .await;
+        let up = golang_proxy(30 * 86_400, last_modified(30 * 86_400)).await;
         let other =
             format!("{}{GO_PROXY}", up.uri()).replace("/proxy.golang.org", "/goproxy.example");
         let ctx = attested_ctx(other, |_| {});
@@ -2455,11 +2456,7 @@ mod release_date_judged {
     // Untrusted upstream dates: no date is read, so none is asked for.
     #[tokio::test]
     async fn untrusted_dates_send_no_head() {
-        let up = golang_proxy(
-            chrono::Duration::days(30),
-            last_modified(chrono::Duration::days(30)),
-        )
-        .await;
+        let up = golang_proxy(30 * 86_400, last_modified(30 * 86_400)).await;
         let ctx = attested_ctx(format!("{}{GO_PROXY}", up.uri()), |cfg| {
             cfg.server.trust_upstream_dates = false;
         });
@@ -2470,11 +2467,7 @@ mod release_date_judged {
     // A kept value that does not parse is asked again and replaced.
     #[tokio::test]
     async fn a_corrupt_kept_date_is_replaced() {
-        let (up, ctx) = attested(
-            chrono::Duration::days(30),
-            last_modified(chrono::Duration::days(30)),
-        )
-        .await;
+        let (up, ctx) = attested(30 * 86_400, last_modified(30 * 86_400)).await;
         ctx.state.storage.put(KEPT, b"not a date").await.unwrap();
         assert_eq!(status(&ctx, ZIP).await, StatusCode::OK);
         assert_eq!(heads(&up).await, 1);
@@ -2485,13 +2478,9 @@ mod release_date_judged {
     // back-dated `Time` through (A066). It is asked again and replaced.
     #[tokio::test]
     async fn an_out_of_range_kept_date_is_not_taken() {
-        let future = (chrono::Utc::now() + chrono::Duration::days(365)).timestamp();
+        let future = crate::datetime::ago(-(365 * 86_400)).unix();
         for bad in [0, GO_PROXY_EPOCH_FOR_TESTS - 1, future] {
-            let (up, ctx) = attested(
-                chrono::Duration::days(30),
-                last_modified(chrono::Duration::hours(1)),
-            )
-            .await;
+            let (up, ctx) = attested(30 * 86_400, last_modified(3_600)).await;
             ctx.state
                 .storage
                 .put(KEPT, bad.to_string().as_bytes())
@@ -2501,24 +2490,20 @@ mod release_date_judged {
             assert_eq!(status(&ctx, ZIP).await, StatusCode::FORBIDDEN, "{bad}");
             assert_eq!(heads(&up).await, 1, "{bad}");
             let at = kept(&ctx).await.expect("replaced");
-            assert!(chrono::Utc::now().timestamp() - at < 3700, "{bad}");
+            assert!(crate::datetime::now_unix() - at < 3700, "{bad}");
         }
     }
 
     // #733: an internal module's name never reaches proxy.golang.org, `.info` cached or not.
     #[tokio::test]
     async fn an_internal_module_sends_no_head() {
-        let up = golang_proxy(
-            chrono::Duration::days(30),
-            last_modified(chrono::Duration::days(30)),
-        )
-        .await;
+        let up = golang_proxy(30 * 86_400, last_modified(30 * 86_400)).await;
         let ctx = attested_ctx(format!("{}{GO_PROXY}", up.uri()), |cfg| {
             cfg.curation.internal_namespaces = vec!["example.org/mod".to_string()];
         });
         ctx.state
             .storage
-            .put(INFO_KEY, &info(chrono::Duration::days(30)))
+            .put(INFO_KEY, &info(30 * 86_400))
             .await
             .unwrap();
         let _ = status(&ctx, ZIP).await;
@@ -2531,10 +2516,10 @@ mod release_date_judged {
     #[tokio::test]
     async fn the_quarantine_seed_is_the_bounded_date() {
         for (lm_age, want) in [
-            (chrono::Duration::hours(1), StatusCode::FORBIDDEN),
-            (chrono::Duration::days(30), StatusCode::OK),
+            (3_600, StatusCode::FORBIDDEN),
+            (30 * 86_400, StatusCode::OK),
         ] {
-            let up = golang_proxy(chrono::Duration::days(30), last_modified(lm_age)).await;
+            let up = golang_proxy(30 * 86_400, last_modified(lm_age)).await;
             let ctx = attested_ctx(format!("{}{GO_PROXY}", up.uri()), |cfg| {
                 cfg.curation.go.min_release_age = Some("1h".to_string());
                 quarantine_7d(cfg);
@@ -2550,11 +2535,7 @@ mod release_date_judged {
     // The kept date is not a GOPROXY path.
     #[tokio::test]
     async fn the_attested_date_is_not_served() {
-        let (_up, ctx) = attested(
-            chrono::Duration::days(30),
-            last_modified(chrono::Duration::days(30)),
-        )
-        .await;
+        let (_up, ctx) = attested(30 * 86_400, last_modified(30 * 86_400)).await;
         assert_eq!(status(&ctx, ZIP).await, StatusCode::OK);
         assert!(kept(&ctx).await.is_some());
         assert_eq!(
@@ -2604,8 +2585,8 @@ mod metadata_hides_young_versions {
     const YOUNG: [&str; 4] = ["v1.1.1", "v1.2.0", "v1.3.0-rc.2", "v1.3.0-rc.10"];
     const PSEUDO: &str = "v1.2.1-0.20261118100000-abcdef123456";
 
-    fn info(version: &str, age: chrono::Duration) -> String {
-        let t = (chrono::Utc::now() - age).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    fn info(version: &str, age: i64) -> String {
+        let t = crate::datetime::ago(age).rfc3339_secs();
         format!(r#"{{"Version":"{version}","Time":"{t}"}}"#)
     }
 
@@ -2627,10 +2608,10 @@ mod metadata_hides_young_versions {
         let up = MockServer::start().await;
         let list: String = listed.iter().map(|v| format!("{v}\n")).collect();
         serve(&up, format!("/{MODULE}/@v/list"), list).await;
-        let young = chrono::Duration::hours(1);
+        let young = 3_600;
         serve(&up, format!("/{MODULE}/@latest"), info("v1.2.0", young)).await;
         serve(&up, format!("/{MODULE}/@v/main.info"), info(PSEUDO, young)).await;
-        let old = chrono::Duration::days(30);
+        let old = 30 * 86_400;
         serve(
             &up,
             format!("/{MODULE}/@v/stable.info"),
@@ -2796,6 +2777,64 @@ mod metadata_hides_young_versions {
         assert_eq!(
             go_semver_cmp("v1.0.0-18446744073709551617", "v1.0.0-18446744073709551616"),
             Greater
+        );
+    }
+}
+
+#[cfg(test)]
+mod url_fold {
+    //! A name or version holding a byte the upstream URL drops or cuts at (`%09`, `%0A`, `%0D`,
+    //! `%3F`, `%23`) is refused by this handler with a 400 before curation, storage or the upstream
+    //! sees it, and the upstream is never asked. Legitimate names of the format still reach it.
+    use crate::test_helpers::{assert_refused, assert_served_upstream, SMUGGLED};
+
+    fn go_proxy(cfg: &mut crate::config::Config, up: &str) {
+        cfg.go.proxy = Some(up.to_string());
+    }
+
+    #[tokio::test]
+    async fn module_path_with_a_smuggled_byte_is_refused() {
+        let mut uris = Vec::new();
+        for s in SMUGGLED {
+            uris.push(format!("/go/example.com/ev{s}il/@v/v1.0.0.zip"));
+        }
+        uris.push("/go/example.com/evil/@v/v1.0.0%091.zip".to_string());
+        assert_refused("go", &uris, go_proxy).await;
+    }
+
+    /// A non-semantic revision (`module.EscapeVersion`) may hold `=`: `fileNameOK` allows it
+    /// (golang.org/x/mod `module/module.go`), and the URL parser keeps it.
+    #[tokio::test]
+    async fn legitimate_equals_revision_still_reaches_upstream() {
+        assert_served_upstream("go", "/go/example.com/m/@v/feature=api.info", go_proxy).await;
+    }
+
+    #[tokio::test]
+    async fn legitimate_module_path_still_reaches_upstream() {
+        assert_served_upstream(
+            "go",
+            "/go/github.com/!azure/sdk/@v/v2.0.0+incompatible.info",
+            go_proxy,
+        )
+        .await;
+    }
+
+    /// Every canonical version the measured Go corpus (`golang.org/x/mod`,
+    /// `testdata/go/versions/canonical.tsv`) yields for a valid input is a version a client asks
+    /// for in `@v/<version>.zip`: none may be refused.
+    #[test]
+    fn every_corpus_canonical_version_is_accepted() {
+        let corpus = include_str!("../../testdata/go/versions/canonical.tsv");
+        let refused: Vec<String> = corpus
+            .lines()
+            .filter(|line| !line.starts_with('#') && !line.contains("INVALID"))
+            .filter_map(|line| line.split('\t').nth(1))
+            .map(|version| format!("example.com/m/@v/{version}.zip"))
+            .filter(|path| !super::is_safe_path(path))
+            .collect();
+        assert!(
+            refused.is_empty(),
+            "legitimate versions refused: {refused:?}"
         );
     }
 }

@@ -92,6 +92,7 @@ async fn push_date_after_re_push(with_pull: bool) -> i64 {
             namespace: Some("docker.io".into()),
             prefix: None,
             namespaces: Vec::new(),
+            metadata_ttl: None,
         }];
     });
     let meta_key = "docker/race-img/manifests/v1.meta.json";
@@ -159,6 +160,7 @@ async fn push_date_after_re_push(with_pull: bool) -> i64 {
             State(state.clone()),
             axum::http::HeaderMap::new(),
             Path(("race-img".to_string(), "v1".to_string())),
+            false,
         )
         .await;
         assert_eq!(pull.status(), StatusCode::OK);
@@ -171,6 +173,7 @@ async fn push_date_after_re_push(with_pull: bool) -> i64 {
 
     super::extract_docker_publish_date(
         &state.storage,
+        "race-img",
         "race-img",
         "v1",
         false,
@@ -214,6 +217,7 @@ async fn a_delete_during_a_pull_leaves_no_metadata() {
             namespace: Some("docker.io".into()),
             prefix: None,
             namespaces: Vec::new(),
+            metadata_ttl: None,
         }];
     });
     let meta_key = "docker/race-img/manifests/v1.meta.json";
@@ -267,6 +271,7 @@ async fn a_delete_during_a_pull_leaves_no_metadata() {
         State(state.clone()),
         axum::http::HeaderMap::new(),
         Path(("race-img".to_string(), "v1".to_string())),
+        false,
     )
     .await;
     assert_eq!(pull.status(), StatusCode::OK);

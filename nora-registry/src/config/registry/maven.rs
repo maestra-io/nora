@@ -36,6 +36,12 @@ pub struct MavenConfig {
     /// WARN, `enforce` answers 403.
     #[serde(default)]
     pub hosted_groups_enforcement: HostedGroupsEnforcement,
+    /// An upstream `429` on a miss NORA holds no copy for is answered `429` with `Retry-After`,
+    /// and the upstream is not asked again until then (#1325); Maven does not retry a `404` and
+    /// records it in `*.lastUpdated`. `false` keeps the fork's earlier answer, as for every
+    /// other format: the upstream failed (502, or 404 when another upstream said not found).
+    #[serde(default = "super::super::default_true")]
+    pub upstream_429_retryable: bool,
 }
 
 /// How [`MavenConfig::hosted_groups`] applies to an upload outside them.
@@ -113,6 +119,7 @@ impl Default for MavenConfig {
             metadata_ttl: 300,
             hosted_groups: Vec::new(),
             hosted_groups_enforcement: HostedGroupsEnforcement::default(),
+            upstream_429_retryable: true,
         }
     }
 }
@@ -157,6 +164,9 @@ impl MavenConfig {
         }
         if let Ok(val) = env::var("NORA_MAVEN_METADATA_TTL") {
             super::super::parse_env_warn("NORA_MAVEN_METADATA_TTL", &val, &mut self.metadata_ttl);
+        }
+        if let Ok(val) = env::var("NORA_MAVEN_UPSTREAM_429_RETRYABLE") {
+            self.upstream_429_retryable = !matches!(val.as_str(), "false" | "0");
         }
     }
 }

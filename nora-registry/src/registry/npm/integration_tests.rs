@@ -2086,9 +2086,7 @@ async fn hosted_packument_has_time_map() {
 }
 
 fn iso_ago(secs: i64) -> String {
-    (chrono::Utc::now() - chrono::Duration::seconds(secs))
-        .format("%Y-%m-%dT%H:%M:%S%.3fZ")
-        .to_string()
+    crate::registry::npm::npm_time(crate::datetime::ago(secs))
 }
 
 /// R2-18: with the npm cooldown enforced on trusted dates, a version published
@@ -2656,4 +2654,56 @@ async fn npm_login_is_refused_before_its_body_is_read() {
 
 async fn body_json(resp: axum::http::Response<Body>) -> serde_json::Value {
     serde_json::from_slice(&body_bytes(resp).await).unwrap()
+}
+
+/// Fork: `nuget.hosted_ids` are NuGet's alone. Set without `curation.internal_namespaces`,
+/// they change nothing for npm: search and the quick audit go to the upstream as with no
+/// filter; with internal namespaces both are refused as before.
+#[tokio::test]
+async fn nuget_hosted_ids_alone_change_nothing_for_npm() {
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let upstream = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"objects":[],"total":0}"#))
+        .mount(&upstream)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+        .mount(&upstream)
+        .await;
+    for (hosted_ids, internal, refused) in [
+        (vec![], vec![], false),
+        (vec!["Corp.*".to_string()], vec![], false),
+        (
+            vec!["Corp.*".to_string()],
+            vec!["@corp/*".to_string()],
+            true,
+        ),
+        (vec![], vec!["@corp/*".to_string()], true),
+    ] {
+        let uri = upstream.uri();
+        let what = format!("hosted_ids {hosted_ids:?}, internal_namespaces {internal:?}");
+        let ctx = crate::test_helpers::create_test_context_with_config(move |cfg| {
+            cfg.npm.proxy = Some(uri);
+            cfg.nuget.hosted_ids = hosted_ids;
+            cfg.curation.internal_namespaces = internal;
+        });
+        let search = send(&ctx.app, Method::GET, "/npm/-/v1/search?text=lodash", "").await;
+        let audit = send_with_headers(
+            &ctx.app,
+            Method::POST,
+            "/npm/-/npm/v1/security/audits/quick",
+            vec![("content-type", "application/json")],
+            r#"{"name":"app","version":"1.0.0","requires":{},"dependencies":{}}"#,
+        )
+        .await;
+        if refused {
+            assert_eq!(search.status(), StatusCode::NOT_IMPLEMENTED, "{what}");
+            assert_eq!(audit.status(), StatusCode::UNPROCESSABLE_ENTITY, "{what}");
+        } else {
+            assert_eq!(search.status(), StatusCode::OK, "{what}");
+            assert_eq!(audit.status(), StatusCode::OK, "{what}");
+        }
+    }
 }

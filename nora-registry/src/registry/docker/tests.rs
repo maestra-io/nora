@@ -475,3 +475,24 @@ fn test_detect_manifest_helm_chart() {
     let result = detect_manifest_media_type(manifest.to_string().as_bytes());
     assert_eq!(result, "application/vnd.oci.image.manifest.v1+json");
 }
+
+/// Only `sha256-` followed by exactly 64 lowercase hex digits is a referrers tag.
+#[test]
+fn is_referrers_tag_takes_only_the_schema_form() {
+    let hex = "0123456789abcdef".repeat(4);
+    assert!(is_referrers_tag(&format!("sha256-{hex}")));
+    for other in [
+        format!("sha256:{hex}"),
+        format!("sha256-{hex}.sig"),
+        format!("sha256-{hex}0"),
+        format!("sha256-{}", &hex[1..]),
+        format!("sha256-{}", hex.to_uppercase()),
+        format!("sha256-{}g", &hex[1..]),
+        format!("sha512-{hex}"),
+        format!("x-sha256-{hex}"),
+        "latest".to_string(),
+        "sha256-".to_string(),
+    ] {
+        assert!(!is_referrers_tag(&other), "{other}");
+    }
+}

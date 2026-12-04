@@ -15,12 +15,13 @@
 
 use crate::activity_log::{ActionType, ActivityEntry};
 use crate::audit::AuditEntry;
+use crate::circuit_breaker::BreakerScope;
 use crate::config::UpstreamAuth;
 use crate::registry::{
-    mark_revalidated, nora_base_url, proxy_error_response, proxy_fetch_artifact,
-    proxy_fetch_conditional, proxy_fetch_shared, proxy_fetch_text, read_cached_artifact,
-    read_validators, spawn_cache_body, write_validators, CachedArtifact, ProxyError, Revalidation,
-    Validators,
+    circuit_open_response, mark_revalidated, nora_base_url, proxy_error_response,
+    proxy_fetch_artifact, proxy_fetch_conditional, proxy_fetch_shared, proxy_fetch_text,
+    read_cached_artifact, read_validators, spawn_cache_body, write_validators, CachedArtifact,
+    ProxyError, Revalidation, Validators,
 };
 use crate::registry_type::RegistryType;
 use crate::secrets::expose_opt;
@@ -44,6 +45,9 @@ pub(crate) use hosted::HostedIndex;
 
 const UPSTREAM_DEFAULT: &str = "https://api.nuget.org";
 const SEARCH_TIMEOUT_SECS: u64 = 5;
+/// The most entries a search or autocomplete page holds, whatever `take` asks: nuget.org's limit
+/// (it answers a larger `take` with its default page, measured 15.11.2026).
+const SEARCH_TAKE_MAX: usize = 1000;
 const DEFAULT_SEARCH: &str = "https://azuresearch-usnc.nuget.org/query";
 const DEFAULT_AUTOCOMPLETE: &str = "https://azuresearch-usnc.nuget.org/autocomplete";
 
@@ -57,6 +61,73 @@ struct SearchParams {
     sem_ver_level: Option<String>,
     /// Autocomplete: the package whose versions are asked for.
     id: Option<String>,
+    #[serde(rename = "packageType")]
+    package_type: Option<String>,
+    /// A target framework filter some self-hosted NuGet servers take: `net8.0`.
+    framework: Option<String>,
+}
+
+/// The query string NORA sends a search or autocomplete host: only the parameters the NuGet search
+/// and autocomplete protocols define, rebuilt from what NORA parsed, with values of the shape the
+/// protocol gives them. Whatever else a client put in its query stays in NORA (#1329): a host is
+/// never sent a term that was not checked against the internal namespaces. `id` is autocomplete's.
+fn host_query(params: &HostQuery<'_>) -> String {
+    let encode = |value: &str| {
+        percent_encoding::utf8_percent_encode(value, percent_encoding::NON_ALPHANUMERIC).to_string()
+    };
+    let mut pairs = Vec::new();
+    if !params.q.is_empty() {
+        pairs.push(format!("q={}", encode(params.q)));
+    }
+    if let Some(id) = params.id {
+        pairs.push(format!("id={}", encode(id)));
+    }
+    pairs.push(format!("skip={}", params.skip));
+    pairs.push(format!("take={}", params.take));
+    if params.prerelease {
+        pairs.push("prerelease=true".to_string());
+    }
+    if let Some(level) = params.sem_ver_level.filter(|v| is_sem_ver_level(v)) {
+        pairs.push(format!("semVerLevel={level}"));
+    }
+    if let Some(kind) = params.package_type.filter(|t| is_package_type(t)) {
+        pairs.push(format!("packageType={kind}"));
+    }
+    if let Some(framework) = params.framework.filter(|f| is_package_type(f)) {
+        pairs.push(format!("framework={}", encode(framework)));
+    }
+    pairs.join("&")
+}
+
+/// What [`host_query`] is built from.
+struct HostQuery<'a> {
+    q: &'a str,
+    id: Option<&'a str>,
+    skip: usize,
+    take: usize,
+    prerelease: bool,
+    sem_ver_level: Option<&'a str>,
+    package_type: Option<&'a str>,
+    framework: Option<&'a str>,
+}
+
+/// A `semVerLevel` as the protocol writes it: `2.0.0`, `2`, `1.0`.
+fn is_sem_ver_level(value: &str) -> bool {
+    let parts: Vec<&str> = value.split('.').collect();
+    parts.len() <= 3
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.len() <= 9 && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// A `packageType` name (`Dependency`, `DotnetTool`, `Contoso-Extension`) or a framework
+/// (`net8.0`): NuGet allows letters, digits, `.`, `_` and `-`, up to the id length.
+fn is_package_type(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 100
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 /// Storage prefix and file suffix for repo index scanning.
@@ -364,12 +435,69 @@ impl Search {
     }
 }
 
-/// Whether text names an internal-namespace ID: any run of package-ID characters in it
-/// (so `packageid:X`, `"X"`, `(X)` and a term among others all count).
+/// The most id-shaped runs, and segments in one run, a search term is split into: a longer `q`
+/// is answered locally rather than checked in part.
+const Q_TERMS_MAX: usize = 64;
+
+/// Every part of a search `q` that could name a package (#1330), or `None` when `q` has more than
+/// [`Q_TERMS_MAX`] of them. A NuGet id is made of ASCII letters, digits, `.`, `_` and `-`
+/// ([`is_valid_package_id`]), so any id written in `q` — after a field (`packageid:`, `id:`), in
+/// quotes, among other words, with punctuation around it — lies within a maximal run of those
+/// characters, as a sequence of its segments (split at `.`, `_`, `-`). The terms are `q` itself and
+/// every such sequence of every run: what `q` says is not parsed as NuGet search syntax, everything
+/// that could be a name in it is checked.
+fn q_terms(q: &str) -> Option<Vec<&str>> {
+    let mut terms = vec![q];
+    let runs: Vec<&str> = q
+        .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')))
+        .filter(|run| !run.is_empty())
+        .collect();
+    if runs.len() > Q_TERMS_MAX {
+        return None;
+    }
+    for run in runs {
+        // The byte ranges of the run's segments; separators are one byte each.
+        let mut segments = Vec::new();
+        let mut start = 0;
+        for (at, c) in run.char_indices() {
+            if matches!(c, '.' | '_' | '-') {
+                segments.push((start, at));
+                start = at + 1;
+            }
+        }
+        segments.push((start, run.len()));
+        if segments.len() > Q_TERMS_MAX {
+            return None;
+        }
+        for (first, &(from, _)) in segments.iter().enumerate() {
+            for &(_, to) in &segments[first..] {
+                if from < to {
+                    terms.push(&run[from..to]);
+                }
+            }
+        }
+    }
+    Some(terms)
+}
+
+/// What a local search matches ids against: the value of a leading `packageid:` or `id:` field
+/// when `q` is one, `q` itself otherwise — trimmed and without the quotes around it (#1330).
+fn local_query(q: &str) -> &str {
+    let trimmed = q.trim();
+    let value = trimmed.split_once(':').and_then(|(field, value)| {
+        matches!(field.to_ascii_lowercase().as_str(), "packageid" | "id").then_some(value)
+    });
+    value.map_or(trimmed, str::trim).trim_matches('"')
+}
+
+/// Whether text names an internal-namespace ID (`nuget.hosted_ids` included): the text itself
+/// or any part of it that could be a package id ([`q_terms`], #1330: so `packageid:X`, `"X"`,
+/// `(X)`, a term among others and `my.X` all count). Text with more parts than are checked
+/// counts as naming one: it is answered locally.
 pub(super) fn search_names_internal(state: &AppState, text: &str) -> bool {
     let engine = &state.curation().curation_engine;
-    text.split(|c: char| !(c.is_alphanumeric() || matches!(c, '.' | '_' | '-')))
-        .any(|t| {
+    q_terms(text).is_none_or(|terms| {
+        terms.into_iter().any(|t| {
             !t.is_empty()
                 && crate::curation::is_internal_namespace(
                     engine,
@@ -377,6 +505,7 @@ pub(super) fn search_names_internal(state: &AppState, text: &str) -> bool {
                     &t.to_lowercase(),
                 )
         })
+    })
 }
 
 /// [`search_names_internal`] over a raw query string, keys and values alike: everything
@@ -386,6 +515,28 @@ pub(super) fn query_names_internal(state: &AppState, raw_qs: &str) -> bool {
         state,
         &percent_encoding::percent_decode_str(&raw_qs.replace('+', " ")).decode_utf8_lossy(),
     )
+}
+
+/// Whether a term is, exactly, the id of a package `nora import` brought in (#1210): its records
+/// make it NORA's own, so it is not sent to a search host. The pushed feed's IDs are left to
+/// [`hosted`]'s merged search. A listing that fails is a 503: nothing is decided on a guess.
+async fn names_imported(state: &AppState, terms: &[Option<&str>]) -> Result<bool, Response> {
+    for id in terms.iter().flatten().map(|t| t.trim().to_lowercase()) {
+        if !is_valid_package_id(&id) || !hosted::is_proxied(state, &id).await {
+            continue;
+        }
+        match hosted_versions(&state.storage, &id).await {
+            Some(records) if records.hosted() => return Ok(true),
+            Some(_) => {}
+            None => {
+                return Err(crate::registry::storage_unavailable(
+                    "nuget",
+                    &hosted_prefix(&id),
+                ))
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Proxy a search to the upstream service with a short timeout (UX-critical path),
@@ -399,7 +550,7 @@ async fn proxied_search(
 ) -> Response {
     let query = params.q.unwrap_or_default();
     let skip = params.skip.unwrap_or(0);
-    let take = params.take.unwrap_or(20);
+    let take = params.take.unwrap_or(20).min(SEARCH_TAKE_MAX);
     let prerelease = params.prerelease.unwrap_or(false);
     let sem_ver_level = params.sem_ver_level;
     let id = params.id;
@@ -421,11 +572,48 @@ async fn proxied_search(
     }
 
     // #68 namespace isolation: never forward a query that names an internal namespace
-    // upstream (dependency confusion) — serve local results only. Every value of the
-    // query string that goes out is checked, `q` terms and `id` alike.
-    let qs = raw_query.0.unwrap_or_default();
-    if query_names_internal(state, &qs) {
+    // upstream (dependency confusion) — serve local results only. The query a host gets is
+    // rebuilt from the protocol's own parameters (#1329), and every value of it that goes out
+    // is checked, `q` terms, `id`, `packageType` and `framework` alike. Maestra fork: a query
+    // naming an internal ID anywhere, in a pair the host is not sent too, still stays local,
+    // as before 1.4.8.
+    let qs = host_query(&HostQuery {
+        q: &query,
+        id: id
+            .as_deref()
+            .filter(|_| matches!(kind, Search::Autocomplete)),
+        skip,
+        take,
+        prerelease,
+        sem_ver_level: sem_ver_level.as_deref(),
+        package_type: params.package_type.as_deref(),
+        framework: params.framework.as_deref(),
+    });
+    if query_names_internal(state, &qs)
+        || query_names_internal(state, raw_query.0.as_deref().unwrap_or(""))
+    {
         return with_json(local().await);
+    }
+    // #1330: `id` names one package: one that is not shaped as an id is not sent.
+    if id
+        .as_deref()
+        .is_some_and(|id| !is_valid_package_id(&id.to_lowercase()))
+    {
+        return with_json(local().await);
+    }
+    // #1210: nor the id of a package `nora import` brought in, written anywhere in `q` or `id`
+    // (#1330: every part that could be an id); records that cannot be listed send nothing
+    // (#1355). The checks above kept a `q` or `id` with too many parts local already.
+    let terms: Vec<Option<&str>> = [Some(query.as_str()), id.as_deref()]
+        .into_iter()
+        .flatten()
+        .flat_map(|text| q_terms(text).unwrap_or_default())
+        .map(Some)
+        .collect();
+    match names_imported(state, &terms).await {
+        Ok(false) => {}
+        Ok(true) => return with_json(local().await),
+        Err(unavailable) => return unavailable,
     }
 
     let service = match kind {
@@ -445,7 +633,9 @@ async fn proxied_search(
         None, // the search services are public
         None,
         &state.circuit_breaker,
-        RegistryType::Nuget,
+        // Each search host has a breaker of its own (#1243): a failing one must not open
+        // `nuget`, which restore of an uncached package goes through.
+        BreakerScope::upstream(RegistryType::Nuget, service),
     )
     .await
     {
@@ -468,16 +658,16 @@ async fn proxied_search(
             match kind {
                 Search::Query => with_json(filter_search_results(state, rewritten).await),
                 // `?id=` asks for one package's versions (hosted IDs never get here).
-                Search::Autocomplete => match qs.split('&').find_map(|kv| kv.strip_prefix("id=")) {
+                Search::Autocomplete => match id.as_deref() {
                     Some(id) => with_json(filter_autocomplete_versions(state, id, rewritten).await),
                     None => with_json(rewritten.into_bytes()),
                 },
             }
         }
         Err(ProxyError::NotFound) => with_json(br#"{"totalHits":0,"data":[]}"#.to_vec()),
-        Err(_) => {
+        Err(e) => {
             if !state.config.nuget.serve_stale {
-                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                return search_unavailable(&e);
             }
             match kind {
                 Search::Query => {
@@ -487,7 +677,14 @@ async fn proxied_search(
                     tracing::info!("NuGet autocomplete: upstream unavailable, using local index")
                 }
             }
-            with_json_stale(local().await)
+            // The local index answers, marked stale, only with entries: an empty page reads
+            // as "no such package" to a client (#1233); otherwise unavailable.
+            let data = local().await;
+            if has_hits(&data) {
+                with_json_stale(data)
+            } else {
+                search_unavailable(&e)
+            }
         }
     }
 }
@@ -828,7 +1025,8 @@ fn refresh_in_background(state: &AppState, storage_key: &str, url: &str) {
     let state = state.clone();
     let storage_key = storage_key.to_string();
     let url = url.to_string();
-    tokio::spawn(async move {
+    let writes = state.cache_writes.clone();
+    writes.spawn("nuget", async move {
         match refresh_metadata(&state, &storage_key, &url, None).await {
             Ok(_) => {}
             Err(ProxyError::NotFound) => {
@@ -1008,6 +1206,16 @@ async fn flatcontainer_download(
     filename: &str,
 ) -> Response {
     if !is_safe_path(path) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    // The id, the version and the file name are each one the NuGet protocol allows. A byte the
+    // upstream URL drops or cuts at (`%09`, `%3F`) would make it fetch another package.
+    if !is_valid_package_id(&id.to_lowercase())
+        || !is_valid_version(ver)
+        || !filename
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+'))
+    {
         return StatusCode::BAD_REQUEST.into_response();
     }
 
@@ -1262,13 +1470,15 @@ async fn flatcontainer_download(
                 spawn_cache_body(&state, "nuget", storage_key.clone(), body.clone());
             }
 
-            // Best-effort: fetch flatcontainer index.json if missing (for local search)
-            if nupkg {
+            // Best-effort: fetch flatcontainer index.json if missing (for local search). Not
+            // while the store leaves this request unanswered: the task runs outside it and
+            // would wait for the store as long as the client retries (#1182).
+            if nupkg && !crate::storage::answer::unanswered_in_this_request() {
                 let index_key = format!("nuget/flatcontainer/{}/index.json", id_lower);
                 let state2 = state.clone();
                 let proxy_url2 = proxy_url.clone();
                 let id2 = id_lower.clone();
-                tokio::spawn(async move {
+                state.cache_writes.spawn("nuget", async move {
                     if state2.storage.stat(&index_key).await.is_none() {
                         let url = format!(
                             "{}/v3-flatcontainer/{}/index.json",
@@ -1819,7 +2029,8 @@ async fn hidden_versions(
                 let hidden = e.hidden.clone();
                 if refresh_behind {
                     let (state, id) = (state.clone(), id.to_string());
-                    tokio::spawn(async move {
+                    let writes = state.cache_writes.clone();
+                    writes.spawn("nuget", async move {
                         let (hidden, known) =
                             compute_hidden_versions(&state, &id, last_page_only, None).await;
                         remember_hidden(&state, (id, last_page_only), curation, hidden, known);
@@ -1901,7 +2112,9 @@ async fn compute_hidden_versions(
             let known = leaf_versions(&leaves);
             if listed.is_subset(&known) {
                 let (bg, key, path) = (state.clone(), index_key.clone(), index_path.clone());
-                tokio::spawn(async move { fetch_registration_doc(&bg, &key, &path).await });
+                state.cache_writes.spawn("nuget", async move {
+                    let _ = fetch_registration_doc(&bg, &key, &path).await;
+                });
                 return (hidden_leaves(state, id, &leaves).await, known);
             }
         }
@@ -2686,6 +2899,26 @@ async fn registration_response(raw: Bytes, upstream: &str, base_url: &str) -> Re
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
+/// Whether the page of a local search or autocomplete result (`data`, after `skip` and `take`)
+/// names anything: a page past what NORA holds of the query is no answer while the host is
+/// down, though `totalHits` counts the matches before it.
+fn has_hits(data: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(data)
+        .ok()
+        .and_then(|result| result["data"].as_array().map(|page| !page.is_empty()))
+        .unwrap_or(false)
+}
+
+/// The answer of search or autocomplete when their host cannot answer and nothing local
+/// does: unavailable (503, as restore answers), never an empty result that says no package
+/// matches.
+fn search_unavailable(e: &ProxyError) -> Response {
+    match e {
+        ProxyError::CircuitOpen(key) => circuit_open_response(key),
+        _ => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+
 /// JSON response with `X-Nora-Stale: true` header indicating degraded/fallback data.
 fn with_json_stale(data: Vec<u8>) -> Response {
     (
@@ -2780,7 +3013,7 @@ async fn local_search_results(
     let packages = state.repo_index.get("nuget", state).await;
     let base_url = nora_base_url(state);
 
-    let query_lower = query.to_lowercase();
+    let query_lower = local_query(query).to_lowercase();
     let filtered: Vec<&crate::repo_index::RepoInfo> = packages
         .iter()
         .filter(|pkg| query_lower.is_empty() || pkg.name.to_lowercase().contains(&query_lower))
@@ -2837,7 +3070,7 @@ async fn local_autocomplete_results(
 ) -> Vec<u8> {
     let packages = state.repo_index.get("nuget", state).await;
 
-    let query_lower = query.to_lowercase();
+    let query_lower = local_query(query).to_lowercase();
     let mut matched: Vec<&str> = Vec::new();
     for pkg in packages.iter() {
         if !query_lower.is_empty() && !pkg.name.to_lowercase().contains(&query_lower) {
@@ -3236,14 +3469,30 @@ fn root_nuspec(
         .rev()
         .find(|&at| le32(&tail, at) == Some(END_OF_DIRECTORY))
         .ok_or(NotAZip("no end of central directory"))?;
-    let entries = le16(&tail, end + 10).ok_or(NotAZip("truncated end record"))?;
+    let field = |offset: usize| le16(&tail, end + offset).ok_or(NotAZip("truncated end record"));
+    let (disk, directory_disk, entries_here, entries) =
+        (field(4)?, field(6)?, field(8)?, field(10)?);
+    let comment_len = field(20)?;
     let directory_len = le32(&tail, end + 12).ok_or(NotAZip("truncated end record"))?;
     let directory_at = le32(&tail, end + 16).ok_or(NotAZip("truncated end record"))?;
     if entries == 0xFFFF || directory_at == 0xFFFF_FFFF || directory_len == 0xFFFF_FFFF {
         return Err(NotAZip("zip64 archives are not read"));
     }
-    if directory_len > CENTRAL_DIRECTORY_MAX || directory_at + directory_len > len {
-        return Err(NotAZip("central directory out of bounds"));
+    // Only a plain one-disk archive is read, and only as a whole (#1210): .NET reads a central
+    // directory to its end record and refuses one that holds other than the entries it counts, so
+    // a count and a size that agree with each other but stop short of the end record would let NORA
+    // read a .nuspec NuGet never reaches.
+    if disk != 0 || directory_disk != 0 || entries_here != entries {
+        return Err(NotAZip("multi-disk archives are not read"));
+    }
+    if end as u64 + 22 + comment_len != tail_len {
+        return Err(NotAZip("the end record is not the last of the archive"));
+    }
+    let end_at = len - tail_len + end as u64;
+    if directory_len > CENTRAL_DIRECTORY_MAX || directory_at + directory_len != end_at {
+        return Err(NotAZip(
+            "the central directory does not end at the end record",
+        ));
     }
     zip.seek(SeekFrom::Start(directory_at))?;
     let mut directory = vec![0; directory_len as usize];
@@ -3266,13 +3515,35 @@ fn root_nuspec(
             return Err(NotAZip("bad central directory entry"));
         }
         let (method, crc, packed, size) = (read(10, 2)?, read(16, 4)?, read(20, 4)?, read(24, 4)?);
+        // .NET reads the zip64 fields of every entry and refuses values out of range: an entry that
+        // defers its sizes or offset to them is not read here (#1210).
+        if packed == 0xFFFF_FFFF || size == 0xFFFF_FFFF || read(42, 4)? == 0xFFFF_FFFF {
+            return Err(NotAZip("zip64 archives are not read"));
+        }
         let name_len = read(28, 2)? as usize;
         let skip = (read(30, 2)? + read(32, 2)?) as usize;
+        if read(34, 2)? != 0 {
+            return Err(NotAZip("multi-disk archives are not read"));
+        }
         let local = read(42, 4)?;
         let name = entry
             .get(46..46 + name_len)
             .ok_or(NotAZip("truncated central directory"))?;
-        if !name.contains(&b'/') && name.to_ascii_lowercase().ends_with(b".nuspec") {
+        let lower = name.to_ascii_lowercase();
+        // NuGet reads `\` as a separator and unescapes `%XX` in an entry name, so such a name may be
+        // another path to it than to NORA: a .nuspec named that way is refused, not guessed.
+        let escaped = name.contains(&b'\\') || name.contains(&b'%');
+        if escaped
+            && (lower.ends_with(b".nuspec")
+                || unescape_percent(name)
+                    .to_ascii_lowercase()
+                    .ends_with(b".nuspec"))
+        {
+            return Err(Nuspec(
+                "an entry name with `\\` or `%` names a .nuspec, which NuGet reads as another path",
+            ));
+        }
+        if !escaped && !name.contains(&b'/') && lower.ends_with(b".nuspec") {
             if found.is_some() {
                 return Err(ImportedPackageError::SeveralNuspecs);
             }
@@ -3280,9 +3551,15 @@ fn root_nuspec(
         }
         at += 46 + name_len + skip;
     }
+    if at != directory.len() {
+        return Err(NotAZip("the central directory holds more than its entries"));
+    }
     let (method, crc, packed, size, local) = found.ok_or(ImportedPackageError::NoNuspec)?;
     if size > NUSPEC_MAX {
         return Err(Nuspec("larger than 1 MiB"));
+    }
+    if local + 30 > directory_at {
+        return Err(NotAZip("the .nuspec runs into the central directory"));
     }
     zip.seek(SeekFrom::Start(local))?;
     let mut header = [0u8; 30];
@@ -3291,6 +3568,9 @@ fn root_nuspec(
         return Err(NotAZip("bad local header"));
     }
     let skip = le16(&header, 26).unwrap_or(0) + le16(&header, 28).unwrap_or(0);
+    if local + 30 + skip + packed > directory_at {
+        return Err(NotAZip("the .nuspec runs into the central directory"));
+    }
     zip.seek(SeekFrom::Current(skip as i64))?;
     let packed_body = zip.take(packed);
     let mut nuspec = Vec::new();
@@ -3311,10 +3591,39 @@ fn root_nuspec(
     Ok(nuspec)
 }
 
+/// `name` with each `%XX` replaced by the byte it stands for, as NuGet unescapes an archive entry
+/// name; a `%` not followed by two hex digits stays as it is.
+fn unescape_percent(name: &[u8]) -> Vec<u8> {
+    let hex = |at: usize| name.get(at).and_then(|&b| char::from(b).to_digit(16));
+    let mut out = Vec::with_capacity(name.len());
+    let mut at = 0;
+    while let Some(&b) = name.get(at) {
+        match (b, hex(at + 1), hex(at + 2)) {
+            (b'%', Some(high), Some(low)) => {
+                out.push((high * 16 + low) as u8);
+                at += 3;
+            }
+            _ => {
+                out.push(b);
+                at += 1;
+            }
+        }
+    }
+    out
+}
+
 /// The record of a .nuspec: `package/metadata`'s id, version (normalized), description, authors
 /// and dependency groups — a `<dependencies>` without groups is one group for every framework.
+///
+/// The id and version are the ones NuGet reads (#1210; measured with NuGet.Packaging 5.11–7.0,
+/// `testdata/nuget/identity`): NuGet takes the first `metadata` child of the root whatever
+/// its namespace, and in it the first `id` and `version` in the namespace an unprefixed name has
+/// there. Where that could pick another package than this reading, the manifest is refused: a
+/// second `metadata`, an `id` or `version` given twice or in another namespace, markup inside
+/// them, a document type declaration, or a document that is not one well-formed element.
 fn parse_nuspec(nuspec: &[u8]) -> Result<HostedRecord, ImportedPackageError> {
     use quick_xml::events::{BytesStart, Event};
+    use quick_xml::name::{QName, ResolveResult};
     use ImportedPackageError::Nuspec;
     fn attribute(element: &BytesStart, name: &[u8]) -> String {
         element
@@ -3327,16 +3636,36 @@ fn parse_nuspec(nuspec: &[u8]) -> Result<HostedRecord, ImportedPackageError> {
             })
             .unwrap_or_default()
     }
+    /// The namespace `name` has where the reader stands: `None` for none.
+    fn namespace(
+        reader: &quick_xml::NsReader<&[u8]>,
+        name: QName,
+    ) -> Result<Option<Vec<u8>>, ImportedPackageError> {
+        match reader.resolver().resolve_element(name).0 {
+            ResolveResult::Unbound => Ok(None),
+            ResolveResult::Bound(ns) => Ok(Some(ns.as_ref().to_vec())),
+            ResolveResult::Unknown(_) => Err(Nuspec("an element name has an undeclared prefix")),
+        }
+    }
 
-    let mut reader = quick_xml::Reader::from_reader(nuspec);
-    reader.config_mut().trim_text(true);
+    let mut reader = quick_xml::NsReader::from_reader(nuspec);
+    reader.config_mut().check_comments = true;
+    reader.config_mut().check_end_names = true;
     let mut record = HostedRecord::default();
     let mut path: Vec<Vec<u8>> = Vec::new();
     // The group the dependencies being read belong to, and the one of dependencies listed
     // without a group.
     let (mut group, mut flat): (Option<usize>, Option<usize>) = (None, None);
+    // The namespace NuGet reads the fields of `metadata` in, once `metadata` is seen.
+    let mut fields_namespace: Option<Option<Vec<u8>>> = None;
+    let (mut roots, mut metadatas) = (0usize, 0usize);
+    // For the id and for the version: how many `metadata` holds in any namespace, and the value of
+    // the one in the fields' namespace.
+    let mut identity: [(usize, Option<String>); 2] = Default::default();
+    let mut first_event = true;
     loop {
         let event = reader.read_event()?;
+        let at_start = std::mem::replace(&mut first_event, false);
         let (element, empty) = match &event {
             Event::Start(e) => (e, false),
             Event::Empty(e) => (e, true),
@@ -3344,27 +3673,81 @@ fn parse_nuspec(nuspec: &[u8]) -> Result<HostedRecord, ImportedPackageError> {
                 path.pop();
                 continue;
             }
+            // NuGet reads a .nuspec with DTD processing prohibited.
+            Event::DocType(_) => return Err(Nuspec("a document type declaration is not read")),
+            Event::Decl(_) if !at_start => {
+                return Err(Nuspec("an XML declaration after the start"))
+            }
+            Event::Text(text) if path.is_empty() => {
+                if !text
+                    .iter()
+                    .all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+                {
+                    return Err(Nuspec("text outside the root element"));
+                }
+                continue;
+            }
+            Event::CData(_) | Event::GeneralRef(_) if path.is_empty() => {
+                return Err(Nuspec("text outside the root element"))
+            }
             // A document that ends inside an element is cut short.
             Event::Eof if path.is_empty() => break,
             Event::Eof => return Err(Nuspec("not well-formed XML")),
             _ => continue,
         };
+        for attr in element.attributes().with_checks(true) {
+            attr.map_err(quick_xml::Error::InvalidAttr)?;
+        }
+        // An element whose prefix is not declared makes the document unreadable to NuGet.
+        namespace(&reader, element.name())?;
+        if path.is_empty() {
+            roots += 1;
+            if roots > 1 {
+                return Err(Nuspec("more than one root element"));
+            }
+            if element.local_name().as_ref() != b"package" {
+                return Err(Nuspec("the root element is not package"));
+            }
+        }
         let name = element.local_name().as_ref().to_vec();
+        if path.len() == 1 && name == b"metadata" {
+            metadatas += 1;
+            if metadatas > 1 {
+                return Err(Nuspec("more than one metadata element"));
+            }
+            // What an unprefixed name resolves to here is the default namespace at `metadata`.
+            fields_namespace = Some(namespace(&reader, QName(b"id"))?);
+        }
         let parents: Vec<&[u8]> = path.iter().map(Vec::as_slice).collect();
         match (parents.as_slice(), name.as_slice()) {
-            (
-                [b"package", b"metadata"],
-                field @ (b"id" | b"version" | b"description" | b"authors"),
-            ) if !empty => {
+            ([b"package", b"metadata"], field @ (b"id" | b"version")) => {
+                let in_fields_namespace =
+                    Some(namespace(&reader, element.name())?) == fields_namespace;
+                let text = if empty {
+                    String::new()
+                } else {
+                    let raw = reader.read_text(element.name())?.decode()?.into_owned();
+                    // NuGet reads the text of every node inside; NORA reads text alone.
+                    if raw.contains('<') {
+                        return Err(Nuspec("the id or version holds markup"));
+                    }
+                    quick_xml::escape::unescape(&raw)?.into_owned()
+                };
+                let slot = &mut identity[usize::from(field == b"version")];
+                slot.0 += 1;
+                if in_fields_namespace {
+                    slot.1 = Some(text);
+                }
+                // `read_text` consumed the end tag; an empty element has none.
+                continue;
+            }
+            ([b"package", b"metadata"], field @ (b"description" | b"authors")) if !empty => {
                 let text = reader.read_text(element.name())?.decode()?.into_owned();
                 let text = quick_xml::escape::unescape(&text)?.trim().to_string();
                 match field {
-                    b"id" => record.id = text,
-                    b"version" => record.version = text,
                     b"description" => record.description = text,
                     _ => record.authors = text,
                 }
-                // `read_text` consumed the end tag.
                 continue;
             }
             ([b"package", b"metadata", b"dependencies"], b"group") => {
@@ -3398,6 +3781,18 @@ fn parse_nuspec(nuspec: &[u8]) -> Result<HostedRecord, ImportedPackageError> {
             path.push(name);
         }
     }
+    let [(ids, id), (versions, version)] = identity;
+    if ids != 1 || versions != 1 {
+        return Err(Nuspec("names its id or its version other than once"));
+    }
+    let (Some(id), Some(version)) = (id, version) else {
+        return Err(Nuspec("names its id or its version in another namespace"));
+    };
+    // NuGet keeps the id as written and trims the version.
+    record.id = id;
+    record.version = version
+        .trim_matches(|c| matches!(c, ' ' | '\t' | '\n' | '\r'))
+        .to_string();
     let normalized = crate::curation::nuget_version_key(&record.version)
         .ok_or(Nuspec("names no NuGet version"))?;
     if record.id.is_empty() || !is_valid_package_id(&record.id.to_lowercase()) {
@@ -3590,8 +3985,36 @@ mod nuget_release_dates;
 #[cfg(test)]
 mod imported_memo_tests;
 
+/// The fork's storage layout across the upstream 1.4.10 merge (#1210).
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod layout_compat_tests;
+
 /// Two servers over one bucket (a rolling update): the hosted feed's writes hold across
 /// processes, by the store's conditional writes (audit A033).
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 pub(crate) mod two_process_tests;
+
+#[cfg(test)]
+mod url_fold;
+
+/// Search and autocomplete go to their own hosts (`nuget.search_service`, `nuget.autocomplete`,
+/// for nuget.org not `api.nuget.org`), so each reports to the breaker of that host, not to the
+/// one restore goes through: a failing search host does not stop restore from a healthy
+/// package source, and the reverse.
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod search_breaker;
+
+/// Проверка находок ревью #1233 (session-3): каждый тест описывает ожидаемое поведение и падает,
+/// если находка верна.
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod review_1233_findings;
+
+/// Second pass over #1233 (review of f5b3fbe): autocomplete versions of a hosted package, the leaf
+/// when hosted records cannot be listed, the leaf's upstream auth, and the upstream leaf branch.
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod review_1233_second_pass;

@@ -17,9 +17,9 @@
 //! `{storage.path}/quarantine.jsonl` is imported at every boot.
 //! Fail-open: unreadable entries or a failed listing → those digests unknown.
 
+use crate::datetime::now_unix;
 use crate::log_redact::RecordedUrl;
 use axum::body::Bytes;
-use chrono::Utc;
 use futures::StreamExt;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
@@ -239,7 +239,7 @@ impl DigestStore {
             let started = std::time::Instant::now();
             match tokio::time::timeout(LOAD_DEADLINE, load_entries(&storage, &legacy)).await {
                 Ok((loaded, whole)) => {
-                    let cutoff = Utc::now().timestamp() - PRUNE_TTL_SECS;
+                    let cutoff = now_unix() - PRUNE_TTL_SECS;
                     let mut map = entries.write();
                     for (key, entry) in loaded {
                         // An entry recorded meanwhile keeps the older first_seen.
@@ -372,7 +372,7 @@ impl DigestStore {
         let entry = DigestEntry {
             registry: registry.to_string(),
             digest: digest.to_string(),
-            first_seen: first_seen.unwrap_or_else(|| Utc::now().timestamp()),
+            first_seen: first_seen.unwrap_or_else(now_unix),
             upstream: RecordedUrl::new(upstream),
             written: None,
         };
@@ -382,7 +382,7 @@ impl DigestStore {
         // A trusted upstream date past the prune TTL is Mature from the start:
         // the object would only be read and deleted again by the next boot walk
         // (563 of them on 20.10.2026 made that walk outlive the startup probe).
-        if entry.first_seen >= Utc::now().timestamp() - PRUNE_TTL_SECS {
+        if entry.first_seen >= now_unix() - PRUNE_TTL_SECS {
             self.persist(entry.clone());
         }
         entry
@@ -507,7 +507,7 @@ impl DigestStore {
         match entries.get(&key) {
             None => QuarantineStatus::New,
             Some(entry) => {
-                let age = Utc::now().timestamp() - entry.first_seen;
+                let age = now_unix() - entry.first_seen;
                 if age >= quarantine_secs {
                     QuarantineStatus::Mature
                 } else {
@@ -732,7 +732,7 @@ pub async fn ledger_ready(
 ) -> bool {
     let unknown = || matches!(store.check(registry, digest, 0), QuarantineStatus::New);
     if !matches!(mode, QuarantineMode::Enforce)
-        || first_seen.is_some_and(|at| Utc::now().timestamp() - at >= quarantine_secs)
+        || first_seen.is_some_and(|at| now_unix() - at >= quarantine_secs)
         || !unknown()
     {
         return true;
@@ -811,7 +811,7 @@ pub async fn cached_first_seen(
     if let Some(at) = carried {
         written = written.min(at);
     }
-    (written < Utc::now().timestamp() - PRUNE_TTL_SECS).then_some(written)
+    (written < now_unix() - PRUNE_TTL_SECS).then_some(written)
 }
 
 /// Pseudo-registry of the write times `nora restore` and `nora migrate` carry: one entry per
@@ -873,7 +873,7 @@ impl CarriedWrites {
     /// Write one [`WRITTEN`] entry per digest into `storage`, `first_seen` now. Returns how
     /// many writes failed.
     pub(crate) async fn write(self, storage: &Storage) -> usize {
-        let now = Utc::now().timestamp();
+        let now = now_unix();
         let todo = self.0.into_iter().filter(|(_, at)| *at < now);
         futures::stream::iter(todo)
             .map(|(digest, at)| async move {
@@ -951,7 +951,7 @@ fn quarantine_forbidden(
         QuarantineStatus::Pending { remaining_secs } => *remaining_secs,
         QuarantineStatus::Mature => 0,
     };
-    let quarantine_until = Utc::now().timestamp() + remaining;
+    let quarantine_until = now_unix() + remaining;
     let body = serde_json::json!({
         "error": "quarantine",
         "message": format!(
@@ -1106,7 +1106,7 @@ pub(crate) async fn import_jsonl(
     present: &HashSet<String>,
     overwrite: bool,
 ) -> (Vec<DigestEntry>, usize, usize) {
-    let cutoff = Utc::now().timestamp() - PRUNE_TTL_SECS;
+    let cutoff = now_unix() - PRUNE_TTL_SECS;
     let mut seen = HashSet::new();
     let mut todo = Vec::new();
     let mut already = 0;
@@ -1216,7 +1216,7 @@ async fn load_entries(storage: &Storage, legacy: &Path) -> (HashMap<String, Dige
 
     // A digest's entry object and its `.dated` move: the earliest date is the entry, and
     // both go once that is past the prune line.
-    let cutoff = Utc::now().timestamp() - PRUNE_TTL_SECS;
+    let cutoff = now_unix() - PRUNE_TTL_SECS;
     let mut by_digest: HashMap<String, (Vec<String>, DigestEntry)> = HashMap::new();
     let mut unread = 0usize;
     for key in listed {
@@ -1290,7 +1290,7 @@ async fn load_entries(storage: &Storage, legacy: &Path) -> (HashMap<String, Dige
     }
 
     let snapshot = Snapshot {
-        as_of: Utc::now().timestamp(),
+        as_of: now_unix(),
         entries: entries.values().cloned().collect(),
         masked: all_masked,
     };
@@ -1606,12 +1606,12 @@ mod tests {
         let st = storage(&tmp);
         let ledger = tmp.path().join("quarantine.jsonl");
         let line = serde_json::json!({
-            "registry": "npm", "digest": "sha256:abc", "first_seen": Utc::now().timestamp(),
+            "registry": "npm", "digest": "sha256:abc", "first_seen": now_unix(),
             "upstream": "https://ci-user:s3cret@npm.example/pkg/-/pkg-1.0.0.tgz",
         });
         std::fs::write(&ledger, format!("{line}\n")).unwrap();
         let object = serde_json::json!({
-            "registry": "docker", "digest": "sha256:def", "first_seen": Utc::now().timestamp(),
+            "registry": "docker", "digest": "sha256:def", "first_seen": now_unix(),
             "upstream": "https://ci-user:s3cret@registry.example/v2/app/manifests/1",
         });
         let object_key = ".nora-quarantine/docker/sha256:def";
@@ -1664,7 +1664,7 @@ mod tests {
         // Mature (served), not held as "new to this mirror".
         let tmp = TempDir::new().unwrap();
         let store = DigestStore::empty(storage(&tmp));
-        let two_years_ago = Utc::now().timestamp() - 2 * 365 * 86400;
+        let two_years_ago = now_unix() - 2 * 365 * 86400;
 
         store.record(
             "pypi",
@@ -1683,7 +1683,7 @@ mod tests {
             "pypi",
             "sha256:fresh",
             "files.pythonhosted.org",
-            Some(Utc::now().timestamp()),
+            Some(now_unix()),
         );
         assert!(matches!(
             store.check("pypi", "sha256:fresh", 14 * 86400),
@@ -1700,7 +1700,7 @@ mod tests {
     async fn a_refused_persist_is_retried_and_adopts_the_ledger_date() {
         let (st, outage) = crate::test_helpers::outage_storage();
         let ttl = 3 * 86400;
-        let old = entry("sha256:old", Utc::now().timestamp() - 30 * 86400);
+        let old = entry("sha256:old", now_unix() - 30 * 86400);
         st.put(&entry_key(&old), &serde_json::to_vec(&old).unwrap())
             .await
             .unwrap();
@@ -1729,7 +1729,7 @@ mod tests {
         let path = tmp.path().to_str().unwrap();
         let jsonl_path = tmp.path().join("quarantine.jsonl");
 
-        let now = Utc::now().timestamp();
+        let now = now_unix();
         let entries = [
             DigestEntry {
                 registry: "docker".into(),
@@ -1820,7 +1820,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let path = tmp.path().join("quarantine.jsonl");
 
-        let now = Utc::now().timestamp();
+        let now = now_unix();
         let valid = serde_json::json!({
             "registry": "docker",
             "digest": "sha256:good",
@@ -1838,7 +1838,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let path = tmp.path().join("quarantine.jsonl");
 
-        let now = Utc::now().timestamp();
+        let now = now_unix();
         let old_ts = now - (91 * 24 * 3600); // 91 days — stale
         let fresh_ts = now - (10 * 24 * 3600); // 10 days — kept
 
@@ -2012,7 +2012,7 @@ mod tests {
         let pending = tokio::spawn(gate(QuarantineMode::Enforce));
         tokio::time::sleep(LOAD_WAIT / 2).await;
         assert!(!pending.is_finished(), "waits for the load");
-        let mut known = entry("sha256:known", Utc::now().timestamp() - 30 * 86400);
+        let mut known = entry("sha256:known", now_unix() - 30 * 86400);
         known.registry = "nuget".into();
         store
             .entries
@@ -2049,7 +2049,7 @@ mod tests {
         assert!(store.is_empty(), "a 503 records nothing");
 
         let started = tokio::time::Instant::now();
-        let old = Utc::now().timestamp() - 30 * 86400;
+        let old = now_unix() - 30 * 86400;
         assert!(gate(QuarantineMode::Enforce, "sha256:dated", Some(old))
             .await
             .is_none());
@@ -2086,7 +2086,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn an_incomplete_ledger_reads_the_digest_entry() {
         let (st, ops) = crate::test_helpers::op_counting_storage();
-        let old = Utc::now().timestamp() - 30 * 86400;
+        let old = now_unix() - 30 * 86400;
         let mut known = entry("sha256:known", old);
         known.registry = "nuget".into();
         st.put(&entry_key(&known), &entry_body(&known).unwrap())
@@ -2200,7 +2200,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let path = tmp.path().join("quarantine.jsonl");
 
-        let now = Utc::now().timestamp();
+        let now = now_unix();
         let first = serde_json::json!({
             "registry": "docker", "digest": "sha256:dup",
             "first_seen": now - 100, "upstream": "up"
@@ -2233,7 +2233,7 @@ mod tests {
     #[tokio::test]
     async fn test_record_survives_a_new_store() {
         let tmp = TempDir::new().unwrap();
-        let first_seen = Utc::now().timestamp() - 3600;
+        let first_seen = now_unix() - 3600;
         let store = DigestStore::empty(storage(&tmp));
         store.record("npm", "sha256:aa", "registry.npmjs.org", Some(first_seen));
         wait_for(&storage(&tmp), ".nora-quarantine/npm/sha256:aa").await;
@@ -2262,7 +2262,7 @@ mod tests {
     #[tokio::test]
     async fn a_backdate_survives_a_restart() {
         let tmp = TempDir::new().unwrap();
-        let now = Utc::now().timestamp();
+        let now = now_unix();
         let store = DigestStore::empty(storage(&tmp));
         for digest in ["sha256:aa", "sha256:bb"] {
             store.record("docker", digest, "up", None);
@@ -2328,7 +2328,7 @@ mod tests {
     #[tokio::test]
     async fn test_second_writer_adopts_the_stored_first_seen() {
         let tmp = TempDir::new().unwrap();
-        let early = Utc::now().timestamp() - 5 * 86400;
+        let early = now_unix() - 5 * 86400;
         let a = DigestStore::empty(storage(&tmp));
         a.record("docker", "sha256:bb", "up", Some(early));
         wait_for(&storage(&tmp), ".nora-quarantine/docker/sha256:bb").await;
@@ -2350,7 +2350,7 @@ mod tests {
     async fn test_boot_import_is_idempotent() {
         let tmp = TempDir::new().unwrap();
         let dir = tmp.path().to_str().unwrap();
-        let original = Utc::now().timestamp() - 2 * 86400;
+        let original = now_unix() - 2 * 86400;
         std::fs::write(
             tmp.path().join(LEDGER_FILE),
             format!(
@@ -2380,7 +2380,7 @@ mod tests {
         let (written, present, failed) = import_jsonl(&storage(&tmp), &data, &listed, false).await;
         assert_eq!((written.len(), present, failed), (0, 1, 0));
         // Without the listing, put_if_absent keeps the stored object.
-        let newer = entry("sha256:cc", Utc::now().timestamp());
+        let newer = entry("sha256:cc", now_unix());
         let line = serde_json::to_vec(&newer).unwrap();
         let (written, present, _) =
             import_jsonl(&storage(&tmp), &line, &HashSet::new(), false).await;
@@ -2395,7 +2395,7 @@ mod tests {
     async fn test_prune_deletes_object_and_snapshot_omits_it() {
         let tmp = TempDir::new().unwrap();
         let st = storage(&tmp);
-        let now = Utc::now().timestamp();
+        let now = now_unix();
         for e in [
             entry("sha256:old", now - 91 * 86400),
             entry("sha256:new", now),
@@ -2452,7 +2452,7 @@ mod tests {
     async fn every_credential_already_in_the_ledger_is_masked_on_load() {
         let tmp = TempDir::new().unwrap();
         let ledger = tmp.path().join("quarantine.jsonl");
-        let now = Utc::now().timestamp();
+        let now = now_unix();
         let mut text = String::new();
         for (digest, user) in [("sha256:aaa", "first-user"), ("sha256:bbb", "second-user")] {
             let line = serde_json::json!({
@@ -2510,7 +2510,7 @@ mod tests {
             ),
         ];
         let secrets = ["s3cret", "ci-user", "p@ss", "w0rd", "only-user", "second"];
-        let now = Utc::now().timestamp();
+        let now = now_unix();
         for reversed in [false, true] {
             let mut lines: Vec<_> = rows.iter().collect();
             if reversed {
@@ -2624,5 +2624,43 @@ mod tests {
         );
         // Outside a request.
         assert_eq!(hold_client().class, "consumer");
+    }
+
+    /// The ledger line and the snapshot keep the bytes NORA wrote before its dates left chrono
+    /// (1.4.6 sync head): whole unix seconds, and an old line reads back to the same instants.
+    #[test]
+    fn a_ledger_line_and_snapshot_keep_their_stored_spelling() {
+        let entry = DigestEntry {
+            registry: "docker".into(),
+            digest: "sha256:aa".into(),
+            first_seen: 1_700_000_000,
+            upstream: RecordedUrl::new("https://registry-1.docker.io"),
+            written: Some(1_699_999_000),
+        };
+        let line = r#"{"registry":"docker","digest":"sha256:aa","first_seen":1700000000,"upstream":"https://registry-1.docker.io","written":1699999000}"#;
+        assert_eq!(serde_json::to_string(&entry).unwrap(), line);
+        let read: DigestEntry = serde_json::from_str(line).unwrap();
+        assert_eq!(
+            (read.first_seen, read.written),
+            (1_700_000_000, Some(1_699_999_000))
+        );
+        let unwritten: DigestEntry = serde_json::from_str(
+            r#"{"registry":"npm","digest":"sha256:bb","first_seen":0,"upstream":""}"#,
+        )
+        .unwrap();
+        assert_eq!((unwritten.first_seen, unwritten.written), (0, None));
+
+        let snapshot = Snapshot {
+            as_of: 1_700_000_001,
+            entries: vec![entry],
+            masked: true,
+        };
+        let stored = format!(r#"{{"as_of":1700000001,"entries":[{line}],"masked":true}}"#);
+        assert_eq!(serde_json::to_string(&snapshot).unwrap(), stored);
+        let read: Snapshot = serde_json::from_str(&stored).unwrap();
+        assert_eq!(
+            (read.as_of, read.entries[0].first_seen),
+            (1_700_000_001, 1_700_000_000)
+        );
     }
 }

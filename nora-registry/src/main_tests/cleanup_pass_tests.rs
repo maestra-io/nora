@@ -23,6 +23,7 @@ fn docker_proxy_namespaces_follow_the_resolved_enable_set() {
         namespace: Some("docker.io".into()),
         prefix: Some("docker-hub".into()),
         namespaces: Vec::new(),
+        metadata_ttl: None,
     }];
     config.registries = Some(config::RegistriesSection {
         enable: Some(config::EnableSpec::from_env_str("npm")),
@@ -143,7 +144,11 @@ async fn a_retention_pass_that_deletes_marks_the_index_stale() {
     let (storage, index) = (&ctx.state.storage, &ctx.state.repo_index);
     let before = counted(&ctx.state, "go").await;
     assert!(before >= 3, "{before}");
-    let audit = AuditLog::new(dir.path().to_str().unwrap(), audit::AuditMode::Off);
+    let audit = AuditLog::new(
+        dir.path().to_str().unwrap(),
+        audit::AuditMode::Off,
+        supervise::recorded_exit(),
+    );
     let result = retention_pass(storage, &locks(), index, None, &rules, false, &audit).await;
     assert_eq!(result.planned, 2);
     let after = counted(&ctx.state, "go").await;
@@ -181,7 +186,11 @@ async fn audited_actions(
     dry_run: bool,
     audit_dir: &Path,
 ) -> Vec<String> {
-    let audit = AuditLog::new(audit_dir.to_str().unwrap(), audit::AuditMode::File);
+    let audit = AuditLog::new(
+        audit_dir.to_str().unwrap(),
+        audit::AuditMode::File,
+        supervise::recorded_exit(),
+    );
     let result = retention_pass(
         storage,
         &locks(),

@@ -816,6 +816,7 @@ pub async fn run_gc(
         "apk/",
         "github/",
         "hashicorp/",
+        "composer/",
     ] {
         let count = gc_list(storage, prefix).await.len();
         if count > 0 {
@@ -6742,5 +6743,55 @@ mod fail_closed_tests {
         assert!(storage.stat(&key).await.is_none());
         let intents = storage.list_internal(GC_DELETING_PREFIX).await.unwrap();
         assert!(intents.is_empty(), "{intents:?}");
+    }
+
+    /// An intent and a confirmation keep the bodies NORA wrote before its dates left chrono
+    /// (1.4.6 sync head): whole unix seconds first, then the intent's writer. An intent in that
+    /// spelling is read by its seconds: a live one is not taken over, one past the TTL is.
+    #[tokio::test]
+    async fn intents_and_confirmations_keep_their_stored_spelling() {
+        let (storage, _outage) = outage_storage();
+        let key = "docker/stored-spelling/blobs/sha256:one";
+        put_all(&storage, &[key]).await;
+        let path = format!("{GC_DELETING_PREFIX}{key}");
+        let secs = |body: &[u8]| -> u64 {
+            let body = std::str::from_utf8(body).unwrap();
+            body.split(' ').next().unwrap().parse().unwrap()
+        };
+
+        let before = now_unix_secs();
+        let intent = Intent::write(&storage, key).await.unwrap().unwrap();
+        let body = storage.get(&path).await.unwrap();
+        let (at, writer) = std::str::from_utf8(&body).unwrap().split_once(' ').unwrap();
+        assert!((before..=now_unix_secs()).contains(&at.parse().unwrap()));
+        assert!(uuid::Uuid::parse_str(writer).is_ok(), "{writer}");
+        intent.drop(&storage).await;
+
+        let live = format!("{} 6f9619ff-8b86-d011-b42d-00c04fc964ff", now_unix_secs());
+        storage.put(&path, live.as_bytes()).await.unwrap();
+        assert!(Intent::write(&storage, key).await.unwrap().is_none());
+        let expired = format!(
+            "{} 6f9619ff-8b86-d011-b42d-00c04fc964ff",
+            before - GC_INTENT_TTL_SECS
+        );
+        storage.put(&path, expired.as_bytes()).await.unwrap();
+        Intent::write(&storage, key)
+            .await
+            .unwrap()
+            .unwrap()
+            .drop(&storage)
+            .await;
+
+        let before = now_unix_secs();
+        assert!(durably_confirmed(&storage, key, 7 * DAY).await);
+        let marker = storage
+            .get(&format!("{GC_CONFIRMED_PREFIX}{key}"))
+            .await
+            .unwrap();
+        assert!((before..=now_unix_secs()).contains(&secs(&marker)));
+        assert!(std::str::from_utf8(&marker)
+            .unwrap()
+            .bytes()
+            .all(|b| b.is_ascii_digit()));
     }
 }

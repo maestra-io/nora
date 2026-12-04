@@ -130,6 +130,7 @@ async fn fx(upstream_ns: bool, local: bool) -> Fx {
                 namespace: Some("docker.io".into()),
                 prefix: None,
                 namespaces: Vec::new(),
+                metadata_ttl: None,
             }]
         } else {
             vec![]
@@ -210,6 +211,7 @@ async fn pull(state: &crate::AppState, reference: &str) {
         State(state.clone()),
         axum::http::HeaderMap::new(),
         Path(("race-img".to_string(), reference.to_string())),
+        false,
     )
     .await;
     assert_eq!(r.status(), StatusCode::OK);

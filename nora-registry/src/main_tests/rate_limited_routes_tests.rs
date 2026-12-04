@@ -79,6 +79,7 @@ async fn every_registry_answer_carries_a_sandbox_policy() {
         (RegistryType::Rpm, "/rpm/x/x.html"),
         (RegistryType::Deb, "/deb/x/x.html"),
         (RegistryType::Cpan, "/cpan/modules/03modlist.data.gz"),
+        (RegistryType::Composer, "/composer/packages.json"),
         (RegistryType::HuggingFace, "/hf/api/models/x/y"),
         (RegistryType::Helm, "/helm/x/index.yaml"),
         (
@@ -205,5 +206,66 @@ fn the_routes_enforce_the_quotas_they_are_given() {
             config::TrustedProxies::default_loopback(),
         );
         assert_eq!(enforced, quotas, "{auth} {upload} {general}");
+    }
+}
+
+// Upstream #1205 (1.4.4) spends reads from the general_* bucket; adapted to the fork's policy,
+// under which registry reads are not limited: a client that has spent its writes still reads,
+// GET and HEAD alike, and only a write announces a burst.
+#[tokio::test]
+async fn a_client_that_has_spent_its_writes_still_reads() {
+    let rl = config::RateLimitConfig {
+        enabled: true,
+        auth_rps: 1,
+        auth_burst: 1,
+        upload_rps: 1,
+        upload_burst: 2,
+        general_rps: 1,
+        general_burst: 1,
+    };
+    let ok = || async { "ok" };
+    let registry = Router::new().route("/v2/{*rest}", axum::routing::any(ok));
+    let quotas = rate_limit::limiter_quotas(&rl);
+    let (app, _, _) = rate_limited_routes(
+        Router::new(),
+        registry,
+        &quotas,
+        config::TrustedProxies::default_loopback(),
+    );
+    let send = |method: &'static str| {
+        let app = app.clone();
+        async move {
+            let mut req = axum::http::Request::builder()
+                .method(method)
+                .uri("/v2/x/manifests/1")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            req.extensions_mut()
+                .insert(axum::extract::ConnectInfo(SocketAddr::from((
+                    [127, 0, 0, 1],
+                    4000,
+                ))));
+            app.oneshot(req).await.unwrap()
+        }
+    };
+    let first = send("PUT").await;
+    assert_eq!(
+        first.headers()["x-ratelimit-limit"],
+        "2",
+        "a write announces"
+    );
+    assert_eq!(send("PUT").await.status().as_u16(), 200);
+    assert_eq!(send("PUT").await.status().as_u16(), 429, "writes spent");
+    for method in ["GET", "HEAD", "GET", "HEAD", "GET"] {
+        let read = send(method).await;
+        assert_eq!(
+            read.status().as_u16(),
+            200,
+            "{method} once the writes are spent"
+        );
+        assert!(
+            !read.headers().contains_key("x-ratelimit-limit"),
+            "{method}"
+        );
     }
 }

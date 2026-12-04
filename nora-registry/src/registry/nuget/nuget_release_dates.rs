@@ -16,7 +16,7 @@ const REGISTRATION: &str = "/v3/registration5-gz-semver2/repro.pkg/index.json";
 const UNLISTED: &str = "1900-01-01T00:00:00+00:00";
 
 fn minutes_ago(minutes: i64) -> String {
-    (chrono::Utc::now() - chrono::Duration::minutes(minutes)).to_rfc3339()
+    crate::datetime::ago(minutes * 60).rfc3339()
 }
 
 fn leaf(version: &str, published: &str) -> serde_json::Value {
@@ -42,7 +42,7 @@ fn remote_page(elsewhere: &str, lower: &str, upper: &str) -> serde_json::Value {
 /// Tests count only its registration requests: wiremock hands a dropped server on to the
 /// next one started, and a background request of an earlier context may still reach it.
 async fn elsewhere() -> MockServer {
-    let elsewhere = MockServer::start().await;
+    let elsewhere = MockServer::builder().start().await;
     Mock::given(method("GET"))
         .and(path_regex(r"/page/[^/]+/[^/]+\.json$"))
         .respond_with(|req: &wiremock::Request| {

@@ -25,17 +25,19 @@ serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
-tracing-appender.workspace = true
 reqwest.workspace = true
 sha2.workspace = true
 jsonwebtoken = { version = "10", features = ["rust_crypto"] }
 sha1 = "0.11"
 md-5 = "0.11"
-# Terraform signed download URLs; 0.13 shares digest 0.11 with sha2 0.11.
+# Terraform signed download URLs and docker tokens (#1226); 0.13 shares digest 0.11 with sha2 0.11.
 hmac = "0.13"
 async-trait.workspace = true
 hex.workspace = true
-object_store = { version = "0.13", features = ["aws", "gcp"] }
+object_store = { version = "0.14", default-features = false, features = ["aws-base", "gcp-base", "reqwest", "ring"] }
+# object_store's reqwest without its aws-lc-rs provider; storage/object.rs installs ring.
+reqwest13 = { package = "reqwest", version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 futures = "0.3"
 toml = "1.1"
 # Lists config keys no field reads, so a typo is reported instead of ignored.
@@ -44,12 +46,15 @@ uuid = { version = "1", features = ["v4"] }
 bcrypt = "0.19"
 base64 = "0.22"
 prometheus = "0.14"
-utoipa = { version = "5", features = ["axum_extras", "chrono"] }
+utoipa = { version = "5", features = ["axum_extras"] }
 clap = { version = "4", features = ["derive"] }
 tar = "0.4"
 flate2 = "1.1"
 indicatif = "0.18"
-chrono = { version = "0.4", features = ["serde"] }
+# HTTP-date in its three forms (RFC 9110 5.6.7) for If-Modified-Since (#1315); already in the graph through hyper.
+httpdate = "1"
+# Calendar math for NORA's dates (src/datetime.rs); years up to ±262143, as before #1282.
+time = { version = "0.3", default-features = false, features = ["std", "large-dates"] }
 thiserror = "2"
 # axum only: the default features add tonic (gRPC), which nora does not serve.
 tower_governor = { version = "0.8", default-features = false, features = ["axum"] }
@@ -65,7 +70,7 @@ hyper-util = { version = "0.1", features = ["http1", "http2", "server-graceful",
 tower = { version = "0.5", features = ["util"] }
 percent-encoding = "2"
 subtle = "2"
-tokio-util = "0.7"
+tokio-util = { version = "0.7", features = ["rt"] }
 arc-swap = "1"
 memchr = "2"
 quick-xml = "0.41"
@@ -93,9 +98,9 @@ rand = "0.8"
 mimalloc = { version = "0.1", features = ["no_thp"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
-# flock(2) on the local backend's staging lock, without unsafe; already in the tree
-# through tempfile.
-rustix = { version = "1", default-features = false, features = ["std", "fs"] }
+# flock(2) on the local backend's staging lock and setrlimit(2) for the open-file limit at
+# startup (#1321), without unsafe; already in the tree through tempfile.
+rustix = { version = "1", default-features = false, features = ["std", "fs", "process"] }
 
 [dev-dependencies]
 # Paused clock for the tests of timers measured in seconds and minutes.
@@ -126,7 +131,7 @@ harness = false
 workspace = true
 
 [package.metadata.cargo-machete]
-ignored = ["md-5"]
+ignored = ["md-5", "reqwest13"]
 
 [features]
 default = ["rpm", "deb", "mimalloc"]

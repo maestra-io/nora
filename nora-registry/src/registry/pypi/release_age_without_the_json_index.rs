@@ -122,7 +122,7 @@ async fn cached_listing(ctx: &TestContext, body: &str, days: u64) {
 }
 
 fn hour_ago() -> String {
-    (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339()
+    crate::datetime::ago(3_600).rfc3339()
 }
 
 #[tokio::test]

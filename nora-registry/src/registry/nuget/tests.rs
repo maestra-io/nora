@@ -251,6 +251,84 @@ fn test_generate_service_index_only_implemented_resources() {
     assert!(!types.iter().any(|t| t.contains("RepositorySignatures")));
     assert!(!types.iter().any(|t| t.contains("Vulnerability")));
 }
+/// A client finds each resource by one of the `@type`s it knows, not by the bare name:
+/// NuGet.Client `ServiceTypes.cs` (`SearchQueryService`, `SearchAutocompleteService`,
+/// `RegistrationsBaseUrl`, `PackageBaseAddress`). With only a bare `SearchQueryService`,
+/// `dotnet package search` and Visual Studio said "The source does not have a Search
+/// service!" while `/v3/query` answered (#1215).
+#[test]
+fn every_resource_resolves_by_a_type_the_client_knows() {
+    let result = generate_service_index("http://nora:4000");
+    let json: serde_json::Value = serde_json::from_str(&result).unwrap();
+    let resources: Vec<(&str, &str)> = json["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| (r["@type"].as_str().unwrap(), r["@id"].as_str().unwrap()))
+        .collect();
+    let resolve = |known: &[&str]| -> Option<&str> {
+        known
+            .iter()
+            .find_map(|k| resources.iter().find(|(t, _)| t == k).map(|(_, id)| *id))
+    };
+    let base = "http://nora:4000/nuget/v3";
+    for (known, id) in [
+        (
+            &[
+                "SearchQueryService/Versioned",
+                "SearchQueryService/3.4.0",
+                "SearchQueryService/3.0.0-beta",
+            ][..],
+            format!("{base}/query"),
+        ),
+        (
+            &[
+                "SearchAutocompleteService/Versioned",
+                "SearchAutocompleteService/3.0.0-beta",
+            ][..],
+            format!("{base}/autocomplete"),
+        ),
+        (
+            &[
+                "RegistrationsBaseUrl/Versioned",
+                "RegistrationsBaseUrl/3.6.0",
+                "RegistrationsBaseUrl/3.4.0",
+                "RegistrationsBaseUrl/3.0.0-rc",
+                "RegistrationsBaseUrl/3.0.0-beta",
+                "RegistrationsBaseUrl",
+            ][..],
+            format!("{base}/registration/"),
+        ),
+        (
+            &["PackageBaseAddress/Versioned", "PackageBaseAddress/3.0.0"][..],
+            format!("{base}/flatcontainer/"),
+        ),
+    ] {
+        assert_eq!(resolve(known), Some(id.as_str()), "{known:?}");
+    }
+    // Fork: the hosted search applies the packageType filter, so `/3.5.0` is listed too.
+    assert!(resources.iter().any(|(t, _)| t.ends_with("/3.5.0")));
+}
+
+/// The whole index, type by type: what a client is told is a reviewed artifact.
+#[test]
+fn test_generated_service_index_resources_snapshot() {
+    let generated = generate_service_index("http://nora:4000");
+    let json: serde_json::Value = serde_json::from_str(&generated).unwrap();
+    let resources: Vec<String> = json["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            format!(
+                "{} {}",
+                r["@type"].as_str().unwrap(),
+                r["@id"].as_str().unwrap()
+            )
+        })
+        .collect();
+    insta::assert_json_snapshot!("nuget_service_index_resources", resources);
+}
 
 #[test]
 fn test_generate_service_index_registration_aliases() {
@@ -573,4 +651,56 @@ async fn a_refused_search_endpoint_answers_locally() {
         assert_eq!(resp.status(), axum::http::StatusCode::OK, "{uri}");
     }
     assert!(up.received_requests().await.unwrap().is_empty());
+}
+
+/// Contract nuget-hosted-id-not-upstream (upstream #1355; Maestra: the fork's search reads
+/// the imported records of an exact id, so its listing failure is the one that answers): when NORA cannot list a package's records (or
+/// every record, for search), it cannot tell a hosted id from a proxied one, so it answers
+/// an error and asks no upstream: downloads, metadata, search and autocomplete.
+#[tokio::test]
+async fn an_unlisted_store_sends_no_id_upstream() {
+    use crate::test_helpers::{create_test_context_with_storage_and_config, outage_storage, send};
+    use axum::http::Method;
+    use wiremock::matchers::any;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let upstream = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+        .mount(&upstream)
+        .await;
+    let (storage, outage) = outage_storage();
+    let uri = upstream.uri();
+    let ctx = create_test_context_with_storage_and_config(storage, move |c| {
+        c.nuget.enabled = true;
+        c.nuget.proxy = Some(uri.clone());
+        c.nuget.search_service = format!("{uri}/query");
+        c.nuget.autocomplete = format!("{uri}/autocomplete");
+    });
+    outage.fail_listings_of("nuget/hosted/corp.lib/");
+    outage.fail_listings_of("nuget/hosted/");
+    let mut wrong = Vec::new();
+    for path in [
+        "/nuget/v3/flatcontainer/corp.lib/index.json",
+        "/nuget/v3/flatcontainer/corp.lib/1.0.0/corp.lib.1.0.0.nupkg",
+        "/nuget/v3/registration/corp.lib/index.json",
+        "/nuget/v3/query?q=corp.lib",
+        "/nuget/v3/autocomplete?q=corp.lib",
+    ] {
+        let status = send(&ctx.app, Method::GET, path, "").await.status();
+        if !status.is_server_error() {
+            wrong.push(format!("{path}: {status}, want an error"));
+        }
+    }
+    let asked: Vec<String> = upstream
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.url.to_string())
+        .collect();
+    if !asked.is_empty() {
+        wrong.push(format!("the upstream was asked: {asked:?}"));
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }

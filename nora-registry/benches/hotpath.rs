@@ -80,6 +80,7 @@ fn bench_packument(c: &mut Criterion) {
                     Some("pkg"),
                     Links::Served,
                     &|_| true,
+                    &|_| false,
                 )
                 .map(|placed| placed.body.len())
                 .unwrap_or_default()

@@ -679,6 +679,7 @@ fn curation_name(rt: crate::registry_type::RegistryType, art: &ArtifactRef, key:
         | crate::registry_type::RegistryType::Rpm
         | crate::registry_type::RegistryType::Deb
         | crate::registry_type::RegistryType::Cpan
+        | crate::registry_type::RegistryType::Composer
         | crate::registry_type::RegistryType::HuggingFace
         | crate::registry_type::RegistryType::Helm
         | crate::registry_type::RegistryType::Apk
@@ -1656,6 +1657,19 @@ mod integration_tests {
         arts: Vec<(String, Vec<u8>)>,
         state: &std::path::Path,
     ) -> ImportResult {
+        import_as_on(storage, rt, format, arts, state, false).await
+    }
+
+    /// [`import_as`], taking the S3 branch of the transfer (no `stat` before it) when `on_s3`, as
+    /// `nora import` does on an S3 store.
+    async fn import_as_on(
+        storage: &crate::storage::Storage,
+        rt: crate::registry_type::RegistryType,
+        format: &str,
+        arts: Vec<(String, Vec<u8>)>,
+        state: &std::path::Path,
+        on_s3: bool,
+    ) -> ImportResult {
         let src = FakeSource {
             arts,
             stream_err: false,
@@ -1679,7 +1693,7 @@ mod integration_tests {
             &resume,
             opts(false),
             4,
-            false,
+            on_s3,
         )
         .await
         .unwrap()
@@ -2072,7 +2086,7 @@ mod integration_tests {
             cfg.curation.min_release_age = Some("3d".to_string());
         });
         let wheel = "corppkg-1.0.0-py3-none-any.whl";
-        let hour_ago = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+        let hour_ago = crate::datetime::ago(3600).rfc3339();
         ctx.state
             .storage
             .put(
@@ -2158,6 +2172,527 @@ mod integration_tests {
             asked(&upstream).await,
             vec!["/simple/otherpkg/".to_string()]
         );
+    }
+
+    /// #1210 review, on the fork's layout (imports stay under the flat-container keys with
+    /// `<version>.json` records: `nuget/hosted/<id>/<version>/` is the pushed feed's): the exact
+    /// id of a package NORA hosts by its records is not sent to a search host (search or
+    /// autocomplete); a hosted download writes nothing under the proxy's flat-container prefix;
+    /// an import over a copy the proxy served under the same id and version goes ahead and is
+    /// what a client gets. Maestra: upstream's "a reserved id shows no version from an old proxy
+    /// listing" is not ported (a reserved id is an internal namespace of NuGet here, and the
+    /// fork's local search shows what the cache lists for those).
+    #[tokio::test]
+    async fn a_hosted_package_stays_nora_own_beyond_its_keys() {
+        use crate::test_helpers::{body_bytes, create_test_context_with_config, send};
+        use axum::http::{Method, StatusCode};
+        use wiremock::matchers::any;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let upstream = MockServer::start().await;
+        Mock::given(wiremock::matchers::path("/query"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "totalHits": 1,
+                "data": [{"id": "Other.Lib", "version": "1.0.0", "versions": [{"version": "1.0.0"}]}]
+            })))
+            .mount(&upstream)
+            .await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&upstream)
+            .await;
+        let uri = upstream.uri();
+        let ctx = create_test_context_with_config(move |cfg| {
+            cfg.nuget.enabled = true;
+            cfg.nuget.proxy = Some(uri.clone());
+            cfg.nuget.search_service = format!("{uri}/query");
+            cfg.nuget.autocomplete = format!("{uri}/autocomplete");
+            cfg.nuget.hosted_ids = vec!["corp.reserved".to_string()];
+        });
+        // What the proxy served before: Corp.Dup 1.0.0 (other bytes).
+        ctx.state
+            .storage
+            .put(
+                "nuget/flatcontainer/corp.dup/1.0.0/corp.dup.1.0.0.nupkg",
+                b"served by the proxy",
+            )
+            .await
+            .unwrap();
+        let same = nupkg("Corp.Same", "1.0");
+        ctx.state
+            .storage
+            .put(
+                "nuget/flatcontainer/corp.same/1.0.0/corp.same.1.0.0.nupkg",
+                &same,
+            )
+            .await
+            .unwrap();
+        let dup = nupkg("Corp.Dup", "1.0");
+        let state = tempfile::tempdir().unwrap();
+        let res = import_as(
+            &ctx.state.storage,
+            crate::registry_type::RegistryType::Nuget,
+            "nuget",
+            vec![
+                ("Corp.Lib.1.0.nupkg".into(), nupkg("Corp.Lib", "1.0")),
+                ("Corp.Dup.1.0.nupkg".into(), dup.clone()),
+                ("Corp.Same.1.0.nupkg".into(), same.clone()),
+            ],
+            state.path(),
+        )
+        .await;
+        let mut wrong = Vec::new();
+        if (res.imported, res.failed) != (3, 0) {
+            wrong.push(format!("import: {res:?}, want all three in"));
+        }
+        ctx.state.repo_index.invalidate("nuget");
+        let get = |path: &'static str| {
+            let app = ctx.app.clone();
+            async move {
+                let resp = send(&app, Method::GET, path, "").await;
+                (resp.status(), body_bytes(resp).await.to_vec())
+            }
+        };
+        for path in [
+            "/nuget/v3/query?q=corp.lib",
+            "/nuget/v3/query?q=Corp.Lib",
+            "/nuget/v3/autocomplete?q=corp.lib",
+            "/nuget/v3/autocomplete?id=corp.lib",
+        ] {
+            let (status, _) = get(path).await;
+            if status != StatusCode::OK {
+                wrong.push(format!("{path}: {status}"));
+            }
+        }
+        let sent: Vec<String> = upstream
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .flat_map(|r| {
+                r.url
+                    .query_pairs()
+                    .map(|(_, v)| v.to_lowercase())
+                    .collect::<Vec<_>>()
+            })
+            .filter(|v| v.contains("corp.lib"))
+            .collect();
+        if !sent.is_empty() {
+            wrong.push(format!("an imported id sent to a search host: {sent:?}"));
+        }
+        let (status, body) =
+            get("/nuget/v3/flatcontainer/corp.dup/1.0.0/corp.dup.1.0.0.nupkg").await;
+        if status != StatusCode::OK || body != dup {
+            wrong.push(format!(
+                "an import over a proxy copy: {status}, the proxy's bytes"
+            ));
+        }
+        let before = ctx
+            .state
+            .storage
+            .stat("nuget/flatcontainer/corp.lib/.nora-meta.json")
+            .await
+            .is_some();
+        let (status, _) = get("/nuget/v3/flatcontainer/corp.lib/1.0.0/corp.lib.1.0.0.nupkg").await;
+        // Deterministic: every write a response started has finished (no sleep).
+        ctx.state.cache_writes.settled().await;
+        let after = ctx
+            .state
+            .storage
+            .stat("nuget/flatcontainer/corp.lib/.nora-meta.json")
+            .await
+            .is_some();
+        if status != StatusCode::OK || (!before && after) {
+            wrong.push(format!(
+                "hosted download: {status}, wrote flat-container meta: {}",
+                !before && after
+            ));
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// #1210 on the fork's layout: an imported version is stored under the flat-container keys
+    /// with a `<version>.json` record beside the `imported` marker (Maestra: upstream 1.4.10 moved
+    /// it to `nuget/hosted/<id>/<version>/`, which is the pushed feed's blob dir here, so the key
+    /// assertions are the fork's): a copy an upstream served under the same id and version before
+    /// the import is never what a client gets, and no file but the version's own is served. A
+    /// package imported before is still served. An id in `nuget.hosted_ids` is NORA's own before
+    /// anything of it is imported: no upstream is asked for it, by downloads, metadata, search or
+    /// autocomplete.
+    #[tokio::test]
+    async fn an_imported_nupkg_is_nora_own_in_the_fork_layout() {
+        use crate::test_helpers::{body_bytes, create_test_context_with_config, send};
+        use axum::http::{Method, StatusCode};
+        use wiremock::matchers::any;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let upstream = MockServer::start().await;
+        Mock::given(wiremock::matchers::path("/query"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "totalHits": 1,
+                "data": [{"id": "Other.Lib", "version": "1.0.0", "versions": [{"version": "1.0.0"}]}]
+            })))
+            .mount(&upstream)
+            .await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(200).set_body_string("from the upstream"))
+            .mount(&upstream)
+            .await;
+        let uri = upstream.uri();
+        let ctx = create_test_context_with_config(move |cfg| {
+            cfg.nuget.enabled = true;
+            cfg.nuget.proxy = Some(uri.clone());
+            cfg.nuget.search_service = format!("{uri}/query");
+            cfg.nuget.autocomplete = format!("{uri}/autocomplete");
+            cfg.nuget.hosted_ids = vec!["Corp.Reserved*".to_string()];
+        });
+        let put = |key: &'static str, data: &'static [u8]| {
+            let storage = ctx.state.storage.clone();
+            async move { storage.put(key, data).await.unwrap() }
+        };
+        put(
+            "nuget/flatcontainer/corp.lib/1.0.0/corp.lib.1.0.0.nupkg",
+            b"squatted",
+        )
+        .await;
+        put("nuget/flatcontainer/corp.lib/1.0.0/extra.nuspec", b"extra").await;
+        let old = nupkg("Corp.Old", "2.0.0");
+        ctx.state
+            .storage
+            .put(
+                "nuget/flatcontainer/corp.old/2.0.0/corp.old.2.0.0.nupkg",
+                &old,
+            )
+            .await
+            .unwrap();
+        put("nuget/hosted/corp.old/imported", b"").await;
+        put(
+            "nuget/hosted/corp.old/2.0.0.json",
+            br#"{"id":"Corp.Old","version":"2.0.0"}"#,
+        )
+        .await;
+
+        let state = tempfile::tempdir().unwrap();
+        let lib = nupkg("Corp.Lib", "1.0");
+        let res = import_as(
+            &ctx.state.storage,
+            crate::registry_type::RegistryType::Nuget,
+            "nuget",
+            vec![("Corp.Lib.1.0.nupkg".into(), lib.clone())],
+            state.path(),
+        )
+        .await;
+        assert_eq!((res.imported, res.failed), (1, 0), "{res:?}");
+        ctx.state.repo_index.invalidate("nuget");
+
+        let mut wrong = Vec::new();
+        let held = |key: &'static str| {
+            let storage = ctx.state.storage.clone();
+            async move { storage.get(key).await.ok() }
+        };
+        for key in [
+            "nuget/flatcontainer/corp.lib/1.0.0/corp.lib.1.0.0.nupkg",
+            "nuget/flatcontainer/corp.lib/1.0.0/corp.lib.nuspec",
+            "nuget/hosted/corp.lib/1.0.0.json",
+            "nuget/hosted/corp.lib/imported",
+        ] {
+            if held(key).await.is_none() {
+                wrong.push(format!("not stored: {key}"));
+            }
+        }
+        // Nothing in the pushed feed's blob dir, and no record of upstream 1.4.10's layout.
+        let under = ctx
+            .state
+            .storage
+            .list("nuget/hosted/corp.lib/1.0.0/")
+            .await
+            .unwrap();
+        if !under.is_empty() {
+            wrong.push(format!("written under the pushed feed's dir: {under:?}"));
+        }
+        let get = |path: &'static str| {
+            let app = ctx.app.clone();
+            async move {
+                let resp = send(&app, Method::GET, path, "").await;
+                (resp.status(), body_bytes(resp).await.to_vec())
+            }
+        };
+        let (status, body) =
+            get("/nuget/v3/flatcontainer/corp.lib/1.0.0/corp.lib.1.0.0.nupkg").await;
+        if status != StatusCode::OK || body != lib {
+            wrong.push(format!(".nupkg: {status}, {} bytes", body.len()));
+        }
+        let (status, body) = get("/nuget/v3/flatcontainer/corp.lib/1.0.0/corp.lib.nuspec").await;
+        if status != StatusCode::OK || !String::from_utf8_lossy(&body).contains("<id>Corp.Lib</id>")
+        {
+            wrong.push(format!(".nuspec: {status}"));
+        }
+        // Maestra: a file name that is not the version's own is refused before any lookup
+        // (400, upstream 404).
+        for stray in [
+            "/nuget/v3/flatcontainer/corp.lib/1.0.0/extra.nuspec",
+            "/nuget/v3/flatcontainer/corp.old/2.0.0/extra.nuspec",
+        ] {
+            let (status, _) = get(stray).await;
+            if status != StatusCode::BAD_REQUEST {
+                wrong.push(format!("a stray file of the version, {stray}: {status}"));
+            }
+        }
+        for (path, version) in [
+            ("/nuget/v3/registration/corp.lib/index.json", "1.0.0"),
+            ("/nuget/v3/registration/corp.old/index.json", "2.0.0"),
+        ] {
+            let (status, body) = get(path).await;
+            let mut doc = String::new();
+            let _ = std::io::Read::read_to_string(
+                &mut flate2::read::GzDecoder::new(&body[..]),
+                &mut doc,
+            );
+            if status != StatusCode::OK || !doc.contains(version) {
+                wrong.push(format!("{path}: {status} {doc}"));
+            }
+        }
+        let (status, body) = get("/nuget/v3/query?q=lib").await;
+        if status != StatusCode::OK || !String::from_utf8_lossy(&body).contains("Other.Lib") {
+            wrong.push(format!("broad search: {status}"));
+        }
+        let (status, body) =
+            get("/nuget/v3/flatcontainer/corp.old/2.0.0/corp.old.2.0.0.nupkg").await;
+        if status != StatusCode::OK || body != old {
+            wrong.push(format!("an earlier import: {status}"));
+        }
+        let (status, body) = get("/nuget/v3/flatcontainer/corp.lib/index.json").await;
+        if status != StatusCode::OK || !String::from_utf8_lossy(&body).contains("1.0.0") {
+            wrong.push(format!("index: {status}"));
+        }
+        // A reserved id: nothing imported, and no upstream is asked.
+        for path in [
+            "/nuget/v3/flatcontainer/corp.reserved.app/index.json",
+            "/nuget/v3/flatcontainer/corp.reserved.app/1.0.0/corp.reserved.app.1.0.0.nupkg",
+            "/nuget/v3/registration/corp.reserved.app/index.json",
+            "/nuget/v3/query?q=corp.reserved.app",
+            "/nuget/v3/autocomplete?id=corp.reserved.app",
+            "/nuget/v3/autocomplete?q=corp.reserved.app",
+        ] {
+            let (status, body) = get(path).await;
+            if String::from_utf8_lossy(&body).contains("from the upstream") {
+                wrong.push(format!("{path}: the upstream's answer ({status})"));
+            }
+        }
+        let asked = asked(&upstream).await;
+        let leaked: Vec<&String> = asked
+            .iter()
+            .filter(|p| {
+                p.contains("corp.lib") || p.contains("corp.old") || p.contains("corp.reserved")
+            })
+            .collect();
+        if !leaked.is_empty() {
+            wrong.push(format!("asked of the upstream: {leaked:?}"));
+        }
+        let queries: Vec<String> = upstream
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter_map(|r| r.url.query().map(str::to_string))
+            .filter(|q| q.to_lowercase().contains("corp.reserved"))
+            .collect();
+        if !queries.is_empty() {
+            wrong.push(format!("a reserved id sent to a search host: {queries:?}"));
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// A search repeated over imported packages reads their versions from the index NORA keeps,
+    /// not by listing every package's records again: the records are listed when the index is
+    /// rebuilt, after a write or a reindex, once for the whole repository.
+    #[tokio::test]
+    async fn a_repeated_search_does_not_list_the_records_again() {
+        use crate::test_helpers::{
+            create_test_context_with_storage_and_config, op_counting_storage, send,
+        };
+        use axum::http::{Method, StatusCode};
+
+        let (storage, counts) = op_counting_storage();
+        let ctx = create_test_context_with_storage_and_config(storage, |cfg| {
+            cfg.nuget.enabled = true;
+            cfg.nuget.proxy = None;
+        });
+        let state = tempfile::tempdir().unwrap();
+        let packages = (0..5)
+            .map(|i| {
+                let id = format!("Corp.Lib{i}");
+                (format!("{id}.1.0.nupkg"), nupkg(&id, "1.0"))
+            })
+            .collect();
+        let res = import_as(
+            &ctx.state.storage,
+            crate::registry_type::RegistryType::Nuget,
+            "nuget",
+            packages,
+            state.path(),
+        )
+        .await;
+        assert_eq!((res.imported, res.failed), (5, 0), "{res:?}");
+        ctx.state.repo_index.invalidate("nuget");
+        for path in ["/nuget/v3/query?q=corp", "/nuget/v3/autocomplete?q=corp"] {
+            // The first search builds the index.
+            let resp = send(&ctx.app, Method::GET, path, "").await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            counts.reset();
+            let resp = send(&ctx.app, Method::GET, path, "").await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let ops = counts.snapshot();
+            assert_eq!(
+                ops.get("list").copied().unwrap_or(0)
+                    + ops.get("list_with_meta").copied().unwrap_or(0),
+                0,
+                "{path}: listed again: {ops:?}"
+            );
+        }
+    }
+
+    /// A search host that pages as it is asked (`skip`, `take`) over `host_ids`, and counts the
+    /// requests it answers.
+    async fn paging_search_host(host_ids: &'static [&'static str]) -> MockServer {
+        let search = MockServer::builder().start().await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(move |request: &wiremock::Request| {
+                let param = |name: &str| {
+                    request
+                        .url
+                        .query_pairs()
+                        .find(|(key, _)| key == name)
+                        .and_then(|(_, value)| value.parse::<usize>().ok())
+                };
+                let (skip, take) = (param("skip").unwrap_or(0), param("take").unwrap_or(20));
+                let data: Vec<serde_json::Value> = host_ids
+                    .iter()
+                    .skip(skip)
+                    .take(take)
+                    .map(|id| json!({ "id": id, "version": "9.9.9", "versions": [{ "version": "9.9.9" }] }))
+                    .collect();
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({ "totalHits": host_ids.len(), "data": data }))
+            })
+            .mount(&search)
+            .await;
+        search
+    }
+
+    /// Walks a search page by page (`take` a page) until a page comes back short, as a client
+    /// does: the ids in order, and every `totalHits` seen.
+    async fn walk_search(
+        app: &axum::Router,
+        query: &str,
+        take: usize,
+    ) -> (Vec<String>, std::collections::BTreeSet<u64>) {
+        use crate::test_helpers::{body_bytes, send};
+        use axum::http::{Method, StatusCode};
+        let (mut ids, mut totals) = (Vec::new(), std::collections::BTreeSet::new());
+        let mut ended = false;
+        for skip in (0..).step_by(take).take(200) {
+            let path = format!("/nuget/v3/query?q={query}&skip={skip}&take={take}");
+            let resp = send(app, Method::GET, &path, "").await;
+            assert_eq!(resp.status(), StatusCode::OK, "{path}");
+            let page: serde_json::Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+            totals.insert(page["totalHits"].as_u64().unwrap());
+            let data = page["data"].as_array().unwrap();
+            ids.extend(
+                data.iter()
+                    .map(|e| e["id"].as_str().unwrap().to_lowercase()),
+            );
+            if data.len() < take {
+                ended = true;
+                break;
+            }
+        }
+        assert!(ended, "{query}: no short page in 200 pages of {take}");
+        (ids, totals)
+    }
+
+    /// A host result too large to read whole: the pages still hold every entry once and have no
+    /// gap, `totalHits` is the same on every page and not fewer than the pages hold, and a page
+    /// near the start asks the host little.
+    #[tokio::test]
+    async fn a_large_host_result_pages_without_a_gap_and_a_total_not_below_it() {
+        use crate::test_helpers::create_test_context_with_config;
+
+        let mut host_ids: Vec<&'static str> = vec!["Corp.Lib"];
+        host_ids.extend((0..150).map(|n| &*Box::leak(format!("Lib{n:03}").into_boxed_str())));
+        let search = paging_search_host(Box::leak(host_ids.into_boxed_slice())).await;
+        let uri = search.uri();
+        let ctx = create_test_context_with_config(move |cfg| {
+            cfg.nuget.enabled = true;
+            cfg.nuget.proxy = Some(uri.clone());
+            cfg.nuget.search_service = format!("{uri}/query");
+        });
+        let state = tempfile::tempdir().unwrap();
+        let res = import_as(
+            &ctx.state.storage,
+            crate::registry_type::RegistryType::Nuget,
+            "nuget",
+            vec![("Corp.Lib.1.0.nupkg".into(), nupkg("Corp.Lib", "1.0"))],
+            state.path(),
+        )
+        .await;
+        assert_eq!((res.imported, res.failed), (1, 0), "{res:?}");
+        ctx.state.repo_index.invalidate("nuget");
+
+        use crate::test_helpers::{body_bytes, send};
+        use axum::http::Method;
+        let resp = send(&ctx.app, Method::GET, "/nuget/v3/query?q=lib&take=20", "").await;
+        let first: serde_json::Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+        assert_eq!(first["data"].as_array().unwrap().len(), 20, "{first}");
+        let asked: Vec<String> = search
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.url.query().unwrap_or_default().to_string())
+            .collect();
+        assert!(asked.len() <= 2, "the first page asked the host {asked:?}");
+
+        let (ids, totals) = walk_search(&ctx.app, "lib", 20).await;
+        let mut want = vec!["corp.lib".to_string()];
+        want.extend((0..150).map(|n| format!("lib{n:03}")));
+        assert_eq!(ids, want);
+        let totals: Vec<u64> = totals.into_iter().collect();
+        assert_eq!(
+            totals.len(),
+            1,
+            "totalHits changes with the page: {totals:?}"
+        );
+        assert!(totals[0] >= ids.len() as u64, "{totals:?} < {}", ids.len());
+    }
+
+    /// The review's example as it stands: NORA hosts Corp.Lib, the host answers [Corp.Lib,
+    /// A.Lib]; with take=1 the pages are [Corp.Lib] and [A.Lib], and totalHits is 2 on both.
+    #[tokio::test]
+    async fn the_review_example_pages_as_two_entries() {
+        use crate::test_helpers::create_test_context_with_config;
+
+        let search = paging_search_host(&["Corp.Lib", "A.Lib"]).await;
+        let uri = search.uri();
+        let ctx = create_test_context_with_config(move |cfg| {
+            cfg.nuget.enabled = true;
+            cfg.nuget.proxy = Some(uri.clone());
+            cfg.nuget.search_service = format!("{uri}/query");
+        });
+        let state = tempfile::tempdir().unwrap();
+        let res = import_as(
+            &ctx.state.storage,
+            crate::registry_type::RegistryType::Nuget,
+            "nuget",
+            vec![("Corp.Lib.1.0.nupkg".into(), nupkg("Corp.Lib", "1.0"))],
+            state.path(),
+        )
+        .await;
+        assert_eq!((res.imported, res.failed), (1, 0), "{res:?}");
+        ctx.state.repo_index.invalidate("nuget");
+        let (ids, totals) = walk_search(&ctx.app, "lib", 1).await;
+        assert_eq!(ids, ["corp.lib", "a.lib"]);
+        assert_eq!(totals.into_iter().collect::<Vec<_>>(), [2]);
     }
 
     /// A .nupkg imported from a hosted repository is NORA's own: the flat container lists and
@@ -3114,6 +3649,162 @@ mod integration_tests {
             h.storage.list("nuget/").await.unwrap(),
             Vec::<String>::new()
         );
+    }
+
+    /// A .nupkg NuGet would read as another package than NORA is not imported (#1210): one whose
+    /// .nuspec has a second `metadata`, or whose only .nuspec is named with a `\` (a path in a
+    /// folder to NuGet). Each fails on its own, leaving none of its keys; the valid package beside
+    /// them is imported; and the same run again ends the same way and changes nothing stored.
+    #[tokio::test]
+    async fn a_nupkg_nuget_reads_as_another_package_is_not_imported() {
+        let ns = "http://schemas.microsoft.com/packaging/2013/05/nuspec.xsd";
+        let two_metadata = format!(
+            r#"<package xmlns="{ns}" xmlns:x="urn:x"><x:metadata><id>Public.B</id><version>9.9.9</version></x:metadata><metadata><id>Corp.A</id><version>1.0.0</version><authors>a</authors><description>d</description></metadata></package>"#
+        );
+        let plain = |id: &str| {
+            format!(
+                r#"<package xmlns="{ns}"><metadata><id>{id}</id><version>1.0.0</version><authors>a</authors><description>d</description></metadata></package>"#
+            )
+        };
+        let arts = || {
+            vec![
+                (
+                    "Corp.A/Corp.A.1.0.0.nupkg".to_string(),
+                    zip(&[("Corp.A.nuspec", two_metadata.as_bytes(), true)]),
+                ),
+                (
+                    "Public.B/Public.B.1.0.0.nupkg".to_string(),
+                    zip(&[("sub\\Public.B.nuspec", plain("Public.B").as_bytes(), true)]),
+                ),
+                ("Good/Good.1.0.0.nupkg".to_string(), nupkg("Good", "1.0.0")),
+            ]
+        };
+        let rt = crate::registry_type::RegistryType::Nuget;
+        // Local; S3, whose transfer writes without a `stat` first; GCS, which takes the other
+        // branch. What the store holds is read from the raw store where there is one.
+        let h = harness("nuget-identity").await;
+        let (s3, s3_raw, _) = crate::test_helpers::list_counting_storage("s3");
+        let (gcs, gcs_raw, _) = crate::test_helpers::list_counting_storage("gcs");
+        let raw_keys = |raw: &std::sync::Arc<object_store::memory::InMemory>| {
+            let raw = std::sync::Arc::clone(raw);
+            async move {
+                use futures::TryStreamExt;
+                use object_store::ObjectStore;
+                let mut keys: Vec<String> = raw
+                    .list(None)
+                    .map_ok(|m| m.location.to_string())
+                    .try_collect()
+                    .await
+                    .unwrap();
+                keys.sort();
+                keys
+            }
+        };
+        for (backend, storage, on_s3, raw) in [
+            ("local", &h.storage, false, None),
+            ("s3", &s3, true, Some(&s3_raw)),
+            ("gcs", &gcs, false, Some(&gcs_raw)),
+        ] {
+            let state = tempfile::tempdir().unwrap();
+            let stored = || async {
+                match raw {
+                    Some(raw) => raw_keys(raw).await,
+                    None => storage.list("nuget/").await.unwrap(),
+                }
+            };
+            let res = import_as_on(storage, rt, "nuget", arts(), state.path(), on_s3).await;
+            assert_eq!((res.imported, res.failed), (1, 2), "{backend}: {res:?}");
+            let first = stored().await;
+            assert!(!first.is_empty(), "{backend}");
+            for key in &first {
+                let lower = key.to_lowercase();
+                assert!(
+                    !lower.contains("corp.a") && !lower.contains("public.b"),
+                    "{backend}: {key}: {first:?}"
+                );
+            }
+            let again = import_as_on(storage, rt, "nuget", arts(), state.path(), on_s3).await;
+            assert_eq!(again.failed, 2, "{backend}: {again:?}");
+            assert_eq!(stored().await, first, "{backend}");
+        }
+    }
+
+    /// A package an earlier NORA imported is not read again by a later run (#1210): with the
+    /// repository marked finished, or with the package in the journal of an unfinished run, the
+    /// run skips it without downloading it and leaves what is stored as it is. Only from a clean
+    /// state is the package read, and refused. What an earlier writer stored is not re-checked.
+    #[tokio::test]
+    async fn a_package_an_earlier_run_imported_is_not_read_again() {
+        let ns = "http://schemas.microsoft.com/packaging/2013/05/nuspec.xsd";
+        let two_metadata = format!(
+            r#"<package xmlns="{ns}" xmlns:x="urn:x"><x:metadata><id>Public.B</id><version>9.9.9</version></x:metadata><metadata><id>Corp.A</id><version>1.0.0</version><authors>a</authors><description>d</description></metadata></package>"#
+        );
+        let path = "Corp.A/Corp.A.1.0.0.nupkg";
+        let body = zip(&[("Corp.A.nuspec", two_metadata.as_bytes(), true)]);
+        let rt = crate::registry_type::RegistryType::Nuget;
+        let art = ArtifactRef {
+            repo: "nuget-local".into(),
+            path: path.into(),
+            name: "Corp.A.1.0.0.nupkg".into(),
+            size: Some(body.len() as u64),
+            sha256: Some(hex::encode(Sha256::digest(&body))),
+            sha1: None,
+        };
+        let layout::Mapping::Key(key) = layout::map_artifact(rt, &art) else {
+            panic!("no key for {path}");
+        };
+        for state in ["done", "progress", "clean"] {
+            let h = harness(&format!("nuget-earlier-{state}")).await;
+            // What an earlier writer left under the key.
+            h.storage.put(&key, b"earlier bytes").await.unwrap();
+            let source = ReposSource {
+                repos: vec![(
+                    RepoRef {
+                        name: "nuget-local".into(),
+                        format: "nuget".into(),
+                    },
+                    vec![(path.to_string(), body.clone())],
+                )],
+            };
+            match state {
+                "done" => h
+                    .resume
+                    .mark_repo_done("nuget-local", layout::LAYOUT)
+                    .await
+                    .unwrap(),
+                "progress" => {
+                    let mut journal = h.resume.open_journal("nuget-local").await.unwrap();
+                    journal
+                        .record(&key, art.sha256.as_deref().unwrap())
+                        .await
+                        .unwrap();
+                    journal.sync().await.unwrap();
+                }
+                _ => {}
+            }
+            let run = RunContext {
+                source: &source,
+                host: "host",
+                storage: &h.storage,
+                locks: &h.locks,
+                curation: &h.curation,
+                temp_dir: &h.temp_dir,
+                resume: &h.resume,
+                opts: opts(false),
+                concurrency: 1,
+                on_s3: false,
+            };
+            let repos = source.list_repositories().await.unwrap();
+            let res = import_repos(&run, &repos).await;
+            assert_eq!(res.imported, 0, "{state}: {res:?}");
+            let expected_failed = usize::from(state == "clean");
+            assert_eq!(res.failed, expected_failed, "{state}: {res:?}");
+            assert_eq!(
+                h.storage.get(&key).await.unwrap().as_ref(),
+                b"earlier bytes",
+                "{state}"
+            );
+        }
     }
 
     /// What makes a name hosted is read before an upstream is asked for it: a store that cannot

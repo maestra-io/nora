@@ -283,7 +283,7 @@ mod tests {
         // 8.0.0 is published: the kept answer lacks it, so the next request past the retry
         // window asks once more, and dates it.
         upstream.reset().await;
-        let now = chrono::Utc::now().to_rfc3339();
+        let now = crate::datetime::UtcTime::now().rfc3339();
         Mock::given(method("GET"))
             .and(path(API))
             .respond_with(versions(&[("7.0.0", old), ("8.0.0", now)]))
@@ -448,7 +448,7 @@ mod tests {
 
         // 9.9.9 is published seconds later.
         upstream.reset().await;
-        let now = chrono::Utc::now().to_rfc3339();
+        let now = crate::datetime::UtcTime::now().rfc3339();
         Mock::given(method("GET"))
             .and(path(API))
             .respond_with(versions(&[("7.0.0", old), ("9.9.9", now)]))
@@ -491,7 +491,7 @@ mod tests {
         );
 
         central.reset().await;
-        let now = chrono::Utc::now().to_rfc2822();
+        let now = crate::datetime::UtcTime::now().http_date();
         Mock::given(any())
             .respond_with(
                 ResponseTemplate::new(200)

@@ -56,6 +56,7 @@ pub fn imported_since(rt: RegistryType) -> u32 {
         | RegistryType::Rpm
         | RegistryType::Deb
         | RegistryType::Cpan
+        | RegistryType::Composer
         | RegistryType::HuggingFace
         | RegistryType::Helm
         | RegistryType::Apk
@@ -89,6 +90,7 @@ pub fn compat(rt: RegistryType) -> Compat {
         | RegistryType::Rpm
         | RegistryType::Deb
         | RegistryType::Cpan
+        | RegistryType::Composer
         | RegistryType::HuggingFace
         | RegistryType::Helm
         | RegistryType::Apk
@@ -117,6 +119,7 @@ pub fn note(rt: RegistryType) -> &'static str {
         | RegistryType::Rpm
         | RegistryType::Deb
         | RegistryType::Cpan
+        | RegistryType::Composer
         | RegistryType::HuggingFace
         | RegistryType::Helm
         | RegistryType::Apk
@@ -195,6 +198,7 @@ pub(super) fn action(rt: RegistryType, under: UnderKey) -> Action {
         | RegistryType::Rpm
         | RegistryType::Deb
         | RegistryType::Cpan
+        | RegistryType::Composer
         | RegistryType::HuggingFace
         | RegistryType::Helm
         | RegistryType::Apk
@@ -238,6 +242,7 @@ pub(super) fn own_by(rt: RegistryType, key: &str) -> Own {
         | RegistryType::Rpm
         | RegistryType::Deb
         | RegistryType::Cpan
+        | RegistryType::Composer
         | RegistryType::HuggingFace
         | RegistryType::Helm
         | RegistryType::Apk
@@ -308,6 +313,7 @@ pub fn map_artifact(rt: RegistryType, art: &ArtifactRef) -> Mapping {
         | RegistryType::Rpm
         | RegistryType::Deb
         | RegistryType::Cpan
+        | RegistryType::Composer
         | RegistryType::HuggingFace
         | RegistryType::Helm
         | RegistryType::Apk
@@ -480,6 +486,7 @@ mod tests {
             (R::Apk, [Transfer, Transfer, Transfer, Transfer]),
             (R::Github, [Transfer, Transfer, Transfer, Transfer]),
             (R::Hashicorp, [Transfer, Transfer, Transfer, Transfer]),
+            (R::Composer, [Transfer, Transfer, Transfer, Transfer]),
             (R::HuggingFace, [Transfer, Transfer, Transfer, Transfer]),
         ];
         let states = [
@@ -581,6 +588,7 @@ mod tests {
             (R::Apk, Unsupported, 1, false),
             (R::Github, Unsupported, 1, false),
             (R::Hashicorp, Unsupported, 1, false),
+            (R::Composer, Unsupported, 1, false),
             (R::HuggingFace, Unsupported, 1, false),
         ];
         let rows: Vec<RegistryType> = table.iter().map(|row| row.0).collect();

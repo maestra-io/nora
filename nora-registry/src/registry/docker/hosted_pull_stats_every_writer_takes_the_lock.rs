@@ -119,6 +119,7 @@ async fn fx(local: bool, held_key: impl Fn(&str) -> String) -> Fx {
             namespace: Some("docker.io".into()),
             prefix: None,
             namespaces: Vec::new(),
+            metadata_ttl: None,
         }];
     });
     let manifest = Bytes::from(
@@ -188,6 +189,7 @@ async fn pull(state: &crate::AppState, reference: &str) {
         State(state.clone()),
         axum::http::HeaderMap::new(),
         Path(("race-img".to_string(), reference.to_string())),
+        false,
     )
     .await;
     assert_eq!(r.status(), StatusCode::OK);
@@ -214,6 +216,7 @@ async fn set_push_ts(state: &crate::AppState, key: &str, ts: u64) {
 async fn date(state: &crate::AppState, reference: &str) -> Option<i64> {
     super::extract_docker_publish_date(
         &state.storage,
+        "race-img",
         "race-img",
         reference,
         false,

@@ -5,7 +5,8 @@
 
 pub(crate) mod ansible;
 pub(crate) mod apk;
-mod cargo_registry;
+pub(crate) mod cargo_registry;
+pub(crate) mod composer;
 mod conan;
 pub(crate) mod cpan;
 #[cfg(feature = "deb")]
@@ -46,6 +47,7 @@ pub use apk::routes as apk_routes;
 pub(crate) use cargo_registry::canonical_crate_name;
 pub use cargo_registry::rebuild_crate_name_records as rebuild_cargo_name_records;
 pub use cargo_registry::routes as cargo_routes;
+pub use composer::routes as composer_routes;
 pub use conan::routes as conan_routes;
 pub use cpan::routes as cpan_routes;
 #[cfg(feature = "deb")]
@@ -55,6 +57,7 @@ pub use docker_auth::DockerAuth;
 pub use docker_dates::Walks as DockerDateWalks;
 pub use gems::routes as gems_routes;
 pub use github::routes as github_routes;
+pub(crate) use go::is_canonical_go_version;
 pub use go::routes as go_routes;
 pub use hashicorp::routes as hashicorp_routes;
 pub use helm::routes as helm_routes;
@@ -66,7 +69,11 @@ pub use upstream_dates::Memo as UpstreamDateMemo;
 // Storage-key builders reused by `nora import` so imported keys are
 // byte-identical to the keys these handlers serve — GC/retention/UI browse walk
 // keys as strings (review R7, contract `import-key-format-equals-handler-key-format`).
+pub(crate) use maven::artifact_metadata_lock_key as maven_artifact_metadata_lock_key;
+pub(crate) use maven::reconcile_metadata_after_retention as maven_reconcile_metadata_after_retention;
+pub(crate) use maven::reconcile_version_metadata_after_retention as maven_reconcile_version_metadata_after_retention;
 pub(crate) use maven::storage_key as maven_storage_key;
+pub(crate) use maven::MavenVersionFile;
 pub use nuget::alias_routes as nuget_alias_routes;
 pub use nuget::routes as nuget_routes;
 pub(crate) use nuget::HostedIndex as NugetHostedIndex;
@@ -102,7 +109,7 @@ use axum::response::{IntoResponse, Response};
 use futures::StreamExt;
 use std::time::{Duration, Instant};
 
-/// The body of a publish handler that needs it whole in memory (npm, Maven, Cargo,
+/// The body of a publish handler that needs it whole in memory (npm, Maven, Cargo, Composer,
 /// deb, rpm), capped at `server.publish_body_limit_mb` instead of the global
 /// `body_limit_mb` that streamed Docker uploads need. A bigger body is a 413 as soon
 /// as the cap is crossed, before it is buffered whole. All of them together hold at most
@@ -371,8 +378,10 @@ pub(crate) enum ProxyError {
     CircuitOpen(String),
     /// The request (connect, headers or body) exceeded its timeout.
     Timeout(#[allow(dead_code)] String),
-    /// Upstream answered 429; carries its `Retry-After` value, if any.
-    RateLimited(Option<String>),
+    /// Upstream answered 429 (or a 403 that says it is a rate limit) to a fetch that does not
+    /// keep a rate-limit window; carries its `Retry-After` value, if any. Answered 503 +
+    /// `Retry-After` (fork). Upstream's windowed 429 (#1191) is `RateLimited`.
+    Throttled(Option<String>),
     /// Upstream answered 401/403: a credential or policy refusal, not a missing artifact.
     /// With the reason its body gives, when it is a JSON error with a `message`
     /// (GitHub's API: `message` and `documentation_url`).
@@ -382,6 +391,16 @@ pub(crate) enum ProxyError {
     /// The upstream answered and would not let NORA in: it refused the credential configured
     /// for it, or asked for one and none is configured (#1196). Alive, not down.
     CredentialsRefused,
+    /// The upstream answered 429, or is still inside the window of an earlier 429: alive, said
+    /// nothing about the artifact, and may be asked again at `until`, `retry_after` seconds from
+    /// when the error was made (#1191). A miss answers from `until` (#1339).
+    RateLimited {
+        key: String,
+        /// What the upstream said; answers are made from `until` (read by tests).
+        #[cfg_attr(not(test), allow(dead_code))]
+        retry_after: u64,
+        until: tokio::time::Instant,
+    },
 }
 
 /// Classify a transport-level reqwest failure.
@@ -402,12 +421,12 @@ pub(crate) fn upstream_4xx(status: u16, headers: &reqwest::header::HeaderMap) ->
     let retry_after = header(reqwest::header::RETRY_AFTER.as_str()).map(str::to_owned);
     let exhausted = header("x-ratelimit-remaining").is_some_and(|v| v.trim() == "0");
     match status {
-        429 => ProxyError::RateLimited(retry_after),
+        429 => ProxyError::Throttled(retry_after),
         403 if retry_after.is_some() || exhausted => {
-            ProxyError::RateLimited(retry_after.or_else(|| {
+            ProxyError::Throttled(retry_after.or_else(|| {
                 // `x-ratelimit-reset` is the unix second the budget refills.
                 let reset: i64 = header("x-ratelimit-reset")?.trim().parse().ok()?;
-                Some((reset - chrono::Utc::now().timestamp()).max(1).to_string())
+                Some((reset - crate::datetime::now_unix()).max(1).to_string())
             }))
         }
         401 | 403 => ProxyError::Denied(status, None),
@@ -445,7 +464,9 @@ pub(crate) fn proxy_error_response(registry: &str, url: &str, err: &ProxyError) 
         ProxyError::NotFound => return StatusCode::NOT_FOUND.into_response(),
         ProxyError::CircuitOpen(reg) => return circuit_open_response(reg),
         ProxyError::Spool(e) => return e.response(registry),
-        ProxyError::RateLimited(retry_after) => {
+        // #1191: answered as a miss of that upstream is, 429 with its Retry-After.
+        ProxyError::RateLimited { .. } => return UpstreamMiss::of(err).response(registry, url),
+        ProxyError::Throttled(retry_after) => {
             tracing::warn!(
                 registry,
                 url,
@@ -456,10 +477,16 @@ pub(crate) fn proxy_error_response(registry: &str, url: &str, err: &ProxyError) 
                 .as_deref()
                 .and_then(|v| HeaderValue::from_str(v).ok())
                 .unwrap_or_else(|| HeaderValue::from_static("30"));
+            // The body follows #1335's wording and names no upstream; an HTTP-date Retry-After
+            // is not spelled out in it.
+            let body = match value.to_str().ok().and_then(|v| v.trim().parse().ok()) {
+                Some(secs) => rate_limited_body(secs),
+                None => RATE_LIMITED_BODY.to_string(),
+            };
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
                 [(header::RETRY_AFTER, value)],
-                format!("upstream {registry} rate limited"),
+                body,
             )
                 .into_response();
         }
@@ -532,7 +559,10 @@ fn upstream_auth_header(
 /// was not asked: with no answer from another upstream the miss is the 503 an open breaker is,
 /// with `Retry-After` (#1198). An upstream whose body NORA itself could not take (over the size
 /// cap, spool busy or failing) has the artifact: that miss is the spool's answer, never a 404
-/// another upstream's "not found" decides (a 641 MB Maven jar was a 404).
+/// another upstream's "not found" decides (a 641 MB Maven jar was a 404). Otherwise an upstream
+/// that rate-limited NORA may have the artifact and can be asked again soon: that decides the
+/// miss over every other answer, as a 429 with the shortest `Retry-After` among them, since
+/// clients retry a 429 and not a 5xx (#1191).
 #[derive(Debug, Default)]
 pub(crate) struct UpstreamMiss {
     not_found: bool,
@@ -544,6 +574,9 @@ pub(crate) struct UpstreamMiss {
     open: Option<String>,
     /// `upstream: answer` of each upstream asked through [`Self::record_from`], for the log.
     answers: Vec<String>,
+    /// The rate-limited upstreams and the end of each one's window (the latest seen for a key);
+    /// the miss answers with the one that ends first, at the time it answers (#1339).
+    limited: Vec<(String, tokio::time::Instant)>,
 }
 
 impl UpstreamMiss {
@@ -574,12 +607,21 @@ impl UpstreamMiss {
             ProxyError::Upstream(_)
             | ProxyError::Network(_)
             | ProxyError::Timeout(_)
-            | ProxyError::RateLimited(_)
+            | ProxyError::Throttled(_)
             | ProxyError::Denied(..) => self.failed = true,
             ProxyError::CredentialsRefused => self.refused = true,
             ProxyError::CircuitOpen(key) => {
                 self.open.get_or_insert_with(|| key.clone());
             }
+            ProxyError::RateLimited { key, until, .. } => self.limit(key, *until),
+        }
+    }
+
+    /// Record the end of `key`'s window: for one upstream the latest (a window only grows).
+    fn limit(&mut self, key: &str, until: tokio::time::Instant) {
+        match self.limited.iter_mut().find(|(k, _)| k == key) {
+            Some((_, held)) => *held = (*held).max(until),
+            None => self.limited.push((key.to_string(), until)),
         }
     }
 
@@ -591,25 +633,31 @@ impl UpstreamMiss {
         if self.spool.is_none() {
             self.spool.clone_from(&asked.spool);
         }
+        // A rate limit under one name is no "not found" for the other either (#1191).
+        for (key, until) in &asked.limited {
+            self.limit(key, *until);
+        }
         if asked.failed || asked.refused || asked.open.is_some() {
             self.failed |= asked.failed;
             self.refused |= asked.refused;
             if self.open.is_none() {
                 self.open.clone_from(&asked.open);
             }
-        } else if asked.not_found {
+        } else if asked.not_found && asked.limited.is_empty() {
             self.not_found = true;
         }
     }
 
     /// The status for the miss: the spool's ([`SpoolError::response`]: 507 over NORA's size cap
     /// `server.proxy_max_buffered_mb` / `proxy_max_artifact_mb` or a full volume, 503 busy, 500)
-    /// when NORA refused an upstream's body; else 404 when an upstream said "not found" or none
-    /// was asked; otherwise 503 when one was skipped for its open breaker, 502 when every one
-    /// failed or refused NORA's credentials.
+    /// when NORA refused an upstream's body; else 429 when an upstream rate-limited NORA; else
+    /// 404 when an upstream said "not found" or none was asked; otherwise 503 when one was
+    /// skipped for its open breaker, 502 when every one failed or refused NORA's credentials.
     pub(crate) fn status(&self) -> StatusCode {
         if let Some(e) = &self.spool {
             e.status()
+        } else if !self.limited.is_empty() {
+            StatusCode::TOO_MANY_REQUESTS
         } else if self.not_found {
             StatusCode::NOT_FOUND
         } else if self.open.is_some() {
@@ -619,6 +667,34 @@ impl UpstreamMiss {
         } else {
             StatusCode::NOT_FOUND
         }
+    }
+
+    /// Whether no upstream answered at all: every one asked failed (5xx, unreachable, timed out)
+    /// or was skipped for its open breaker, and none said "not found", refused NORA's credentials
+    /// or rate-limited it. The miss is then an outage, and says nothing of the artifact.
+    pub(crate) fn unanswered(&self) -> bool {
+        (self.failed || self.open.is_some())
+            && !self.not_found
+            && !self.refused
+            && self.limited.is_empty()
+    }
+
+    /// Whether an upstream rate-limited NORA and every other one asked said "not found": none
+    /// failed, was skipped for its open breaker or refused NORA's credentials (#1332). Such a
+    /// miss is a rate limit alone, which no other kind of failure hides.
+    pub(crate) fn only_rate_limited(&self) -> bool {
+        !self.limited.is_empty() && !self.failed && !self.refused && self.open.is_none()
+    }
+
+    /// Whether every upstream asked said "not found", and none failed, was skipped for its open
+    /// breaker, refused NORA's credentials or rate-limited it: a miss that is safe to remember,
+    /// since no upstream that may hold the artifact went unasked or unanswered (#1192).
+    pub(crate) fn all_not_found(&self) -> bool {
+        self.not_found
+            && !self.failed
+            && !self.refused
+            && self.open.is_none()
+            && self.limited.is_empty()
     }
 
     /// The breaker key of the first upstream skipped for its open breaker, when that made the
@@ -634,8 +710,37 @@ impl UpstreamMiss {
         self.refused && self.status() == StatusCode::BAD_GATEWAY
     }
 
+    /// The rate-limited upstream that made the miss a 429, and the seconds left of its window
+    /// now: of several, the one whose window ends first (#1339). Read once per answer: two reads
+    /// across a second boundary differ.
+    pub(crate) fn rate_limited(&self) -> Option<(&str, u64)> {
+        if self.status() != StatusCode::TOO_MANY_REQUESTS {
+            return None;
+        }
+        let now = tokio::time::Instant::now();
+        self.limited
+            .iter()
+            .min_by_key(|(_, until)| *until)
+            .map(|(key, until)| (key.as_str(), crate::circuit_breaker::secs_left(*until, now)))
+    }
+
     /// The response for the miss, logging a gateway failure for the operator.
     pub(crate) fn response(&self, registry: &str, path: &str) -> Response {
+        if let Some((key, secs)) = self.rate_limited() {
+            tracing::warn!(
+                registry,
+                path,
+                upstream = key,
+                retry_after = secs,
+                "an upstream rate-limited NORA and none served the request, returning 429"
+            );
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                [(header::RETRY_AFTER, secs.to_string())],
+                rate_limited_body(secs),
+            )
+                .into_response();
+        }
         let status = self.status();
         // Every miss leaves a line with what each upstream answered (debug alone hid the
         // 641 MB jar's 404).
@@ -772,18 +877,31 @@ pub(crate) fn local_copy_unreadable(
     storage_unavailable(registry, key)
 }
 
-/// 503 response for circuit breaker open state with Retry-After header.
+/// 503 response for circuit breaker open state with Retry-After header. The body does not name
+/// the upstream: its address (a private mirror's host) is the operator's, and goes to the log
+/// only (#1335).
 pub(crate) fn circuit_open_response(key: &str) -> Response {
-    // A per-upstream breaker key is `<registry>:<url>` (upstream_key): its host, path and
-    // query are the operator's, never the client's. Only the registry is named.
-    let registry = key.split_once(':').map_or(key, |(registry, _)| registry);
+    tracing::debug!(upstream = key, "circuit breaker open, returning 503");
     (
         StatusCode::SERVICE_UNAVAILABLE,
         [("retry-after", "30")],
-        format!("upstream {} temporarily unavailable", registry),
+        CIRCUIT_OPEN_BODY,
     )
         .into_response()
 }
+
+/// The body of a 503 for an open breaker.
+pub(crate) const CIRCUIT_OPEN_BODY: &str = "upstream temporarily unavailable";
+
+/// The body of a 429 for a rate-limited upstream: what to do and when, without the upstream's
+/// address (#1335).
+pub(crate) fn rate_limited_body(secs: u64) -> String {
+    format!("upstream is rate-limiting NORA, retry after {secs} seconds")
+}
+
+/// [`rate_limited_body`] when the wait is not a number of seconds (fork: a `Retry-After` date).
+pub(crate) const RATE_LIMITED_BODY: &str =
+    "upstream is rate-limiting NORA, retry after the Retry-After interval";
 
 /// Detect a policy/geo block signature on an upstream 4xx response, returning a
 /// bounded reason label (low metric cardinality) or `None` for a genuine 4xx.
@@ -836,7 +954,7 @@ where
     proxy_fetch_core_with(
         client,
         url,
-        timeout,
+        (timeout, Retry::Once, On429::NotFound),
         headers_only,
         auth,
         extra_headers,
@@ -847,6 +965,48 @@ where
     .await
 }
 
+/// What an upstream `429` is to the caller of the plain fetch (#1325).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum On429 {
+    /// A "not found", like any other 4xx: the caller answers it as missing (the 1.4.8 behaviour,
+    /// kept for every format not yet moved).
+    NotFound,
+    /// A rate limit: the upstream's window is recorded, every attempt checks it first, and the
+    /// caller's miss answers `429` with `Retry-After`.
+    RateLimited,
+}
+
+/// Whether an upstream request that failed — a 5xx, a network error, a timeout — is sent once
+/// more, a second later, before the caller gets the failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Retry {
+    /// Sent once more: the caller has nothing else to answer with.
+    Once,
+    /// Not sent again: the caller answers from a stored copy when the upstream fails, and a
+    /// second attempt would hold that answer back by another timeout (#1230).
+    Never,
+}
+
+impl Retry {
+    /// [`Retry::Never`] for a caller that falls back to a stored copy when the upstream fails,
+    /// [`Retry::Once`] for one that has nothing to fall back to.
+    pub(crate) fn unless_fallback(fallback: bool) -> Self {
+        if fallback {
+            Retry::Never
+        } else {
+            Retry::Once
+        }
+    }
+
+    /// How many times a request is sent at most.
+    fn attempts(self) -> u32 {
+        match self {
+            Retry::Once => 2,
+            Retry::Never => 1,
+        }
+    }
+}
+
 /// [`proxy_fetch_core`] reading a response with `(extract, redirected)`: a redirect handed back
 /// unfollowed is answered by `redirected` when it makes something of it, else an `Upstream`
 /// error of its status.
@@ -854,7 +1014,7 @@ where
 async fn proxy_fetch_core_with<T, F, Fut, R>(
     client: &reqwest::Client,
     url: &str,
-    timeout: Duration,
+    (timeout, retry, on_429): (Duration, Retry, On429),
     headers_only: bool,
     auth: Option<UpstreamAuth<'_>>,
     extra_headers: Option<(&str, &str)>,
@@ -871,7 +1031,7 @@ where
     proxy_fetch_prepared(
         client,
         url,
-        timeout,
+        (timeout, retry, on_429),
         headers_only,
         auth_header,
         extra_headers,
@@ -890,7 +1050,7 @@ where
 async fn proxy_fetch_prepared<T, F, Fut, R>(
     client: &reqwest::Client,
     url: &str,
-    timeout: Duration,
+    (timeout, retry, on_429): (Duration, Retry, On429),
     headers_only: bool,
     auth_header: Option<reqwest::header::HeaderValue>,
     extra_headers: Option<(&str, &str)>,
@@ -905,9 +1065,23 @@ where
 {
     let registry_str = scope.registry().as_str();
     let cb_key = scope.key();
+    let limited = on_429 == On429::RateLimited;
+    if limited {
+        cb.rate_limits().check(&cb_key)?;
+    }
     let probe = cb.check(&cb_key)?;
+    let attempts = retry.attempts();
 
-    for attempt in 0..2 {
+    for attempt in 0..attempts {
+        let last = attempt + 1 == attempts;
+        // A second attempt follows a 5xx or a network error a second later; a 429 another request
+        // got from this upstream meanwhile opened its window, which this attempt respects too.
+        if limited && attempt > 0 {
+            if let Err(e) = cb.rate_limits().check(&cb_key) {
+                cb.record_failure(&cb_key, probe);
+                return Err(e);
+            }
+        }
         let mut request = client.get(url);
         if !headers_only {
             request = request.timeout(timeout);
@@ -990,11 +1164,21 @@ where
                     // from HalfOpen (so it recovers instead of slow-probing) but
                     // is a no-op in Closed, so a 4xx never clears a real failure
                     // tally (#606). A 429 is the exception: back off.
+                    if limited && status == 429 {
+                        // #1325: the window goes up before the breaker lets the next probe
+                        // through, and the miss answers 429 (not the fork's Throttled 503).
+                        let retry_after = response.headers().get(header::RETRY_AFTER);
+                        let e = cb
+                            .rate_limits()
+                            .limited(&cb_key, retry_after.map(|v| v.as_bytes()));
+                        cb.record_alive(&cb_key, probe);
+                        return Err(e);
+                    }
                     let mut err = upstream_4xx(status, response.headers());
                     if only_404 && status != 404 && matches!(err, ProxyError::NotFound) {
                         err = ProxyError::Upstream(status);
                     }
-                    if matches!(err, ProxyError::RateLimited(_)) {
+                    if matches!(err, ProxyError::Throttled(_)) {
                         cb.record_failure(&cb_key, probe);
                     } else {
                         cb.record_alive(&cb_key, probe);
@@ -1006,7 +1190,7 @@ where
                     }
                     return Err(err);
                 }
-                if attempt == 0 {
+                if !last {
                     UPSTREAM_REQUEST_DURATION
                         .with_label_values(&[registry_str, "5xx"])
                         .observe(elapsed);
@@ -1030,7 +1214,7 @@ where
                 UPSTREAM_REQUEST_DURATION
                     .with_label_values(&[registry_str, status_label])
                     .observe(elapsed);
-                if attempt == 0 {
+                if !last {
                     tracing::debug!(url, error = ?e, "upstream error, retrying in 1s");
                     tokio::time::sleep(Duration::from_secs(1)).await;
                     continue;
@@ -1127,6 +1311,103 @@ pub(crate) async fn proxy_fetch(
     .await
 }
 
+/// [`proxy_fetch`] with what an upstream `429` is chosen by the caller (#1325).
+pub(crate) async fn proxy_fetch_on_429(
+    client: &reqwest::Client,
+    url: &str,
+    timeout: Duration,
+    auth: Option<UpstreamAuth<'_>>,
+    cb: &CircuitBreakerRegistry,
+    scope: impl Into<BreakerScope<'_>>,
+    on_429: On429,
+) -> Result<Vec<u8>, ProxyError> {
+    proxy_fetch_core_with(
+        client,
+        url,
+        (timeout, Retry::Once, on_429),
+        false,
+        auth,
+        None,
+        (read_buffered, |_: &reqwest::Response| None),
+        (cb, scope.into()),
+        false,
+    )
+    .await
+}
+
+/// [`proxy_fetch_text`] with the retry the caller chooses: a caller that
+/// answers from a stored copy when the upstream fails asks it once ([`Retry::Never`]), so the copy
+/// comes within one timeout (#1230).
+pub(crate) async fn proxy_fetch_text_with_retry(
+    client: &reqwest::Client,
+    url: &str,
+    (timeout, retry): (Duration, Retry),
+    auth: Option<UpstreamAuth<'_>>,
+    extra_headers: Option<(&str, &str)>,
+    cb: &CircuitBreakerRegistry,
+    scope: impl Into<BreakerScope<'_>>,
+) -> Result<String, ProxyError> {
+    proxy_fetch_core_with(
+        client,
+        url,
+        (timeout, retry, On429::NotFound),
+        false,
+        auth,
+        extra_headers,
+        (
+            // As `proxy_fetch_text`: a UTF-8 body, capped.
+            |r: reqwest::Response| async {
+                let body = read_buffered(r).await?;
+                Ok(match String::from_utf8(body) {
+                    Ok(text) => text,
+                    Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+                })
+            },
+            |_: &reqwest::Response| None,
+        ),
+        (cb, scope.into()),
+        false,
+    )
+    .await
+}
+
+/// What one request of a redirect chain NORA walks itself gave, with a client that follows no
+/// redirect (`build_no_redirect_client`).
+#[derive(Debug)]
+pub(crate) enum Hopped {
+    /// The body.
+    Body(Vec<u8>),
+    /// A redirect, to this URL, not followed: the caller decides on the next hop.
+    Redirect(reqwest::Url),
+}
+
+/// [`proxy_fetch`] of one URL of a redirect chain: a redirect the client hands back is the
+/// answer, [`Hopped::Redirect`].
+pub(crate) async fn proxy_fetch_hop(
+    client: &reqwest::Client,
+    url: &str,
+    timeout: Duration,
+    auth: Option<UpstreamAuth<'_>>,
+    cb: &CircuitBreakerRegistry,
+    scope: impl Into<BreakerScope<'_>>,
+) -> Result<Hopped, ProxyError> {
+    proxy_fetch_core_with(
+        client,
+        url,
+        (timeout, Retry::Once, On429::NotFound),
+        false,
+        auth,
+        None,
+        (
+            |r: reqwest::Response| async { read_buffered(r).await.map(Hopped::Body) },
+            |r: &reqwest::Response| unfollowed_redirect(r).map(Hopped::Redirect),
+        ),
+        (cb, scope.into()),
+        false,
+    )
+    .await
+}
+
 /// [`proxy_fetch_bytes`] refusing a body above `cap` bytes, on its `Content-Length` or
 /// as soon as the running count crosses it, instead of buffering it whole.
 pub(crate) async fn proxy_fetch_capped(
@@ -1155,7 +1436,7 @@ pub(crate) async fn proxy_fetch_capped_as(
     proxy_fetch_core_with(
         client,
         url,
-        timeout,
+        (timeout, Retry::Once, On429::NotFound),
         false,
         auth,
         None,
@@ -1195,6 +1476,31 @@ pub(crate) async fn proxy_fetch_bytes(
         scope,
     )
     .await
+}
+
+/// The upstream URL is `{upstream}/{path}`: a control byte, `?` or `#` in the path ends that
+/// URL, and the upstream fetches another file. So a proxied path holds only the bytes of its
+/// format, checked before the upstream is asked. Both formats admit ASCII letters, digits, `.` and
+/// `/`, and the bytes their check lists beside them.
+fn path_bytes_within(path: &str, extra: &[u8]) -> bool {
+    path.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'/' || extra.contains(&b))
+}
+
+/// A proxied Debian path. dpkg's version grammar (`Dpkg/Version.pm`: `[-+:.0-9a-zA-Z~]`) admits
+/// `- + : . ~` and alphanumerics; package names add `+`, and `_` separates the fields of a pool
+/// file name. `^` is not a Debian version byte and stays refused.
+pub(crate) fn deb_upstream_path_ok(path: &str) -> bool {
+    path_bytes_within(path, b"-_+~:")
+}
+
+/// A proxied RPM path. The rpm library's version and release check (`rpm-0.25.1` `src/rpm/util.rs`,
+/// `validate_version`) admits alphanumerics and `._+%{}~^`. `^` is the RPM snapshot operator, which
+/// the URL parser keeps, so it is admitted here. `%` and `{}` are not: a `%` past the edge check is
+/// refused anyway, and `{}` are spec-macro bytes that no lead or measurement asked for.
+#[cfg(feature = "rpm")]
+pub(crate) fn rpm_upstream_path_ok(path: &str) -> bool {
+    path_bytes_within(path, b"-_+~:^")
 }
 
 /// Run a cold-miss artifact `fetch` for storage `key` under single-flight (#595):
@@ -2003,6 +2309,7 @@ fn owned_artifact_fetch(
     redirects: bool,
     live: Option<LiveTx>,
     cap: Option<u64>,
+    on_429: On429,
 ) -> Result<
     impl std::future::Future<Output = Result<Fetched, ProxyError>> + Send + 'static,
     ProxyError,
@@ -2032,7 +2339,7 @@ fn owned_artifact_fetch(
         proxy_fetch_prepared(
             &client,
             &url,
-            timeout,
+            (timeout, Retry::Once, on_429),
             true,
             auth_header,
             None,
@@ -2241,7 +2548,7 @@ pub(crate) fn content_url_client(
 
 /// A file URL [`content_url_client`] refuses: an IP literal never reaches the guard's
 /// resolver, and the resolver lets the outbound proxies' names through.
-fn refused_content_host(url: &str, proxy_hosts: &[String]) -> bool {
+pub(crate) fn refused_content_host(url: &str, proxy_hosts: &[String]) -> bool {
     let host = reqwest::Url::parse(url)
         .ok()
         .and_then(|u| u.host_str().map(str::to_string));
@@ -2277,6 +2584,31 @@ pub(crate) async fn proxy_fetch_artifact_with(
     auth: Option<UpstreamAuth<'_>>,
     scope: impl Into<BreakerScope<'_>>,
 ) -> Result<(ProxyBody, CacheDuty), ProxyError> {
+    proxy_fetch_artifact_on_429(
+        state,
+        client,
+        key,
+        registry,
+        (url, timeout_secs),
+        auth,
+        scope,
+        On429::NotFound,
+    )
+    .await
+}
+
+/// [`proxy_fetch_artifact_with`] with what an upstream `429` is chosen by the caller (#1325).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn proxy_fetch_artifact_on_429(
+    state: &AppState,
+    client: &reqwest::Client,
+    key: &str,
+    registry: &'static str,
+    (url, timeout_secs): (&str, u64),
+    auth: Option<UpstreamAuth<'_>>,
+    scope: impl Into<BreakerScope<'_>>,
+    on_429: On429,
+) -> Result<(ProxyBody, CacheDuty), ProxyError> {
     let fetch = owned_artifact_fetch(
         state,
         client,
@@ -2287,6 +2619,7 @@ pub(crate) async fn proxy_fetch_artifact_with(
         false,
         None,
         None,
+        on_429,
     )?;
     run_artifact_fill(state, key, registry, timeout_secs, fetch).await
 }
@@ -2318,6 +2651,7 @@ pub(crate) async fn proxy_fetch_artifact_capped(
         false,
         None,
         Some(cap),
+        On429::NotFound,
     )?;
     run_artifact_fill(state, key, registry, timeout_secs, fetch).await
 }
@@ -2513,6 +2847,7 @@ where
         false,
         Some(live),
         None,
+        On429::NotFound,
     )?;
     let (whole_tx, whole_rx) = tokio::sync::oneshot::channel();
     let (state, key) = (state.clone(), key.to_string());
@@ -2612,6 +2947,7 @@ pub(crate) async fn proxy_fetch_artifact_hop(
             true,
             None,
             None,
+            On429::NotFound,
         )
     };
     let hop = |fetched: Fetched, duty: CacheDuty| match fetched {
@@ -2815,7 +3151,8 @@ pub(crate) fn spawn_cache_body(
     body: ProxyBody,
 ) {
     let state = state.clone();
-    tokio::spawn(async move {
+    let writes = state.cache_writes.clone();
+    writes.spawn(registry, async move {
         match body.cache(&state, &key, true).await {
             Ok(true) => state.repo_index.invalidate(registry),
             Ok(false) => {}
@@ -2876,7 +3213,8 @@ impl CachedArtifact {
                         .with_label_values(&["get", "integrity_fail"])
                         .inc();
                     if !internal {
-                        tokio::spawn(async move {
+                        let writes = state.cache_writes.clone();
+                        writes.spawn(registry, async move {
                             drop_proxied_copy(&state, registry, &heal_key).await;
                         });
                     }
@@ -3386,18 +3724,24 @@ pub(crate) async fn proxy_forward_post(
                     UPSTREAM_REQUEST_DURATION
                         .with_label_values(&[registry_str, "2xx"])
                         .observe(elapsed);
-                    match response.bytes().await {
+                    // Read up to `server.proxy_max_buffered_mb`, as every buffered fetch.
+                    match read_buffered(response).await {
                         Ok(b) => {
                             cb.record_success(&cb_key, probe);
-                            return Ok((code, b.to_vec(), content_type));
+                            return Ok((code, b, content_type));
+                        }
+                        // Refused for its size: NORA's limit, the upstream is alive.
+                        Err(e @ ProxyError::Spool(_)) => {
+                            cb.record_success(&cb_key, probe);
+                            return Err(e);
+                        }
+                        Err(ProxyError::Timeout(e)) => {
+                            body_timeout_is_alive(cb, &cb_key, probe, url);
+                            return Err(ProxyError::Network(e));
                         }
                         Err(e) => {
-                            if e.is_timeout() {
-                                body_timeout_is_alive(cb, &cb_key, probe, url);
-                            } else {
-                                cb.record_failure(&cb_key, probe);
-                            }
-                            return Err(ProxyError::Network(e.to_string()));
+                            cb.record_failure(&cb_key, probe);
+                            return Err(e);
                         }
                     }
                 }
@@ -3408,11 +3752,11 @@ pub(crate) async fn proxy_forward_post(
                     // Upstream is alive and answered — a 4xx audit response is a real
                     // answer, forward it verbatim (not an availability failure). #606.
                     cb.record_alive(&cb_key, probe);
-                    let b = response
-                        .bytes()
-                        .await
-                        .map(|b| b.to_vec())
-                        .unwrap_or_default();
+                    let b = match read_buffered(response).await {
+                        Ok(b) => b,
+                        Err(e @ ProxyError::Spool(_)) => return Err(e),
+                        Err(_) => Vec::new(),
+                    };
                     return Ok((code, b, content_type));
                 }
                 UPSTREAM_REQUEST_DURATION
@@ -3750,10 +4094,54 @@ pub(crate) async fn proxy_fetch_conditional(
     cb: &CircuitBreakerRegistry,
     scope: impl Into<BreakerScope<'_>>,
 ) -> Result<Revalidation, ProxyError> {
+    conditional_fetch(
+        client,
+        url,
+        (timeout, auth, validators),
+        (cb, scope.into()),
+        false,
+    )
+    .await
+}
+
+/// [`proxy_fetch_conditional`] keeping what a 4xx other than "not found" says in upstream's
+/// terms: a 401 or 403 is the upstream refusing NORA's credential, or asking for one
+/// (`CredentialsRefused`, #1196); a 429 is a rate limit (`RateLimited`, #1191), recorded so the
+/// upstream is not asked again before its `Retry-After`, and an upstream still inside such a
+/// window is not asked at all. For a format whose callers tell those apart from a missing
+/// document (Composer).
+pub(crate) async fn proxy_fetch_conditional_refusals(
+    client: &reqwest::Client,
+    url: &str,
+    timeout: Duration,
+    auth: Option<UpstreamAuth<'_>>,
+    validators: &Validators,
+    cb: &CircuitBreakerRegistry,
+    scope: impl Into<BreakerScope<'_>>,
+) -> Result<Revalidation, ProxyError> {
+    conditional_fetch(
+        client,
+        url,
+        (timeout, auth, validators),
+        (cb, scope.into()),
+        true,
+    )
+    .await
+}
+
+async fn conditional_fetch(
+    client: &reqwest::Client,
+    url: &str,
+    (timeout, auth, validators): (Duration, Option<UpstreamAuth<'_>>, &Validators),
+    (cb, scope): (&CircuitBreakerRegistry, BreakerScope<'_>),
+    refusals: bool,
+) -> Result<Revalidation, ProxyError> {
     let auth_header = upstream_auth_header(auth)?;
-    let scope = scope.into();
     let registry_str = scope.registry().as_str();
     let cb_key = scope.key();
+    if refusals {
+        cb.rate_limits().check(&cb_key)?;
+    }
     let probe = cb.check(&cb_key)?;
     // Observed like proxy_fetch_core. Without it every NuGet metadata upstream call
     // (all of them come through here) was missing from
@@ -3825,8 +4213,32 @@ pub(crate) async fn proxy_fetch_conditional(
                     observe("4xx", started);
                     // 4xx — upstream alive; recover the breaker without clearing a
                     // real failure tally, consistent with proxy_fetch_core (#606).
+                    if refusals {
+                        match code {
+                            401 | 403 => {
+                                cb.record_alive(&cb_key, probe);
+                                return Err(ProxyError::CredentialsRefused);
+                            }
+                            429 => {
+                                cb.record_alive(&cb_key, probe);
+                                let retry_after = response.headers().get(header::RETRY_AFTER);
+                                return Err(cb
+                                    .rate_limits()
+                                    .limited(&cb_key, retry_after.map(|v| v.as_bytes())));
+                            }
+                            404 => {}
+                            // Any other 4xx is no "not found" either: Composer accepts only a
+                            // 404 as one and stops at a repository answering anything else.
+                            _ => {
+                                cb.record_alive(&cb_key, probe);
+                                return Err(ProxyError::Network(format!(
+                                    "upstream answered {code}"
+                                )));
+                            }
+                        }
+                    }
                     let mut err = upstream_4xx(code, response.headers());
-                    if matches!(err, ProxyError::RateLimited(_)) {
+                    if matches!(err, ProxyError::Throttled(_)) {
                         cb.record_failure(&cb_key, probe);
                     } else {
                         cb.record_alive(&cb_key, probe);
@@ -3928,13 +4340,13 @@ mod tests {
             }
             h
         };
-        let reset = (chrono::Utc::now().timestamp() + 120).to_string();
+        let reset = (crate::datetime::now_unix() + 120).to_string();
         let exhausted = headers(&[
             ("x-ratelimit-remaining", "0".into()),
             ("x-ratelimit-reset", reset),
         ]);
         match upstream_4xx(403, &exhausted) {
-            ProxyError::RateLimited(Some(v)) => {
+            ProxyError::Throttled(Some(v)) => {
                 let secs: i64 = v.parse().unwrap();
                 assert!((100..=120).contains(&secs), "{secs}");
             }
@@ -3942,11 +4354,11 @@ mod tests {
         }
         assert!(matches!(
             upstream_4xx(403, &headers(&[("x-ratelimit-remaining", "0".into())])),
-            ProxyError::RateLimited(None)
+            ProxyError::Throttled(None)
         ));
         assert!(matches!(
             upstream_4xx(403, &headers(&[("retry-after", "60".into())])),
-            ProxyError::RateLimited(Some(ref v)) if v == "60"
+            ProxyError::Throttled(Some(ref v)) if v == "60"
         ));
         for plain in [
             headers(&[]),
@@ -3973,6 +4385,7 @@ mod tests {
             c.server.publish_body_limit_mb = 1;
             c.deb.enabled = true;
             c.rpm.enabled = true;
+            c.composer.enabled = true;
         });
         let over = vec![b'x'; 1024 * 1024 + 1];
         #[allow(unused_mut)]
@@ -3980,6 +4393,8 @@ mod tests {
             "/npm/pkg",
             "/maven2/com/acme/lib/1.0/lib-1.0.jar",
             "/cargo/api/v1/crates/new",
+            // Fork: Composer uploads too.
+            "/composer/packages/upload/acme/lib/1.0.0",
         ];
         // Not mounted on a --no-default-features (release) build.
         #[cfg(feature = "deb")]
@@ -4021,7 +4436,10 @@ mod tests {
         use crate::test_helpers::{create_test_context_with_config, send};
         use axum::http::Method;
         use std::sync::atomic::{AtomicUsize, Ordering};
-        let ctx = create_test_context_with_config(|c| c.server.publish_inflight_mb = 2);
+        let ctx = create_test_context_with_config(|c| {
+            c.server.publish_inflight_mb = 2;
+            c.composer.enabled = true;
+        });
         let pulled = std::sync::Arc::new(AtomicUsize::new(0));
         let (close, open) = tokio::sync::oneshot::channel();
         let app = ctx.app.clone();
@@ -4039,9 +4457,11 @@ mod tests {
         while pulled.load(Ordering::SeqCst) < 2 * MIB as usize {
             tokio::task::yield_now().await;
         }
-        let resp = send(&ctx.app, Method::PUT, "/npm/pkg", vec![b'x'; 16]).await;
-        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(resp.headers()[header::RETRY_AFTER], "10");
+        for uri in ["/npm/pkg", "/composer/packages/upload/acme/lib/1.0.0"] {
+            let resp = send(&ctx.app, Method::PUT, uri, vec![b'x'; 16]).await;
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{uri}");
+            assert_eq!(resp.headers()[header::RETRY_AFTER], "10");
+        }
 
         drop(close);
         assert_eq!(first.await.unwrap(), StatusCode::CREATED);
@@ -4268,6 +4688,41 @@ mod tests {
 
     /// 404 only when an upstream said "not found"; 502 when upstreams were asked and every
     /// one failed; 404 with no upstream at all.
+    /// #1335: a 429 or 503 a client gets never names the upstream; its address is the operator's.
+    #[tokio::test(start_paused = true)]
+    async fn the_answer_to_a_client_names_no_upstream() {
+        let key = "maven:https://mirror.internal.example/maven2";
+        let body = |r: Response| async move {
+            String::from_utf8(
+                axum::body::to_bytes(r.into_body(), 1 << 16)
+                    .await
+                    .unwrap()
+                    .to_vec(),
+            )
+            .unwrap()
+        };
+        let mut limited = UpstreamMiss::default();
+        limited.record(&ProxyError::RateLimited {
+            key: key.into(),
+            retry_after: 7,
+            until: tokio::time::Instant::now() + std::time::Duration::from_secs(7),
+        });
+        let r = limited.response("maven", "com/example/x.jar");
+        assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
+        let text = body(r).await;
+        assert_eq!(
+            text,
+            "upstream is rate-limiting NORA, retry after 7 seconds"
+        );
+        let mut open = UpstreamMiss::default();
+        open.record(&ProxyError::CircuitOpen(key.into()));
+        let r = open.response("maven", "com/example/x.jar");
+        assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let text = body(r).await;
+        assert!(!text.contains("mirror.internal"), "{text}");
+        assert_eq!(body(circuit_open_response(key)).await, CIRCUIT_OPEN_BODY);
+    }
+
     #[test]
     fn a_miss_is_not_found_only_when_an_upstream_said_so() {
         use axum::http::StatusCode;
@@ -4323,6 +4778,55 @@ mod tests {
             folded(&[hub, asked(&[ProxyError::NotFound])]),
             StatusCode::NOT_FOUND
         );
+    }
+
+    /// A miss is unanswered only when every upstream asked failed or was skipped for its open
+    /// breaker: one "not found", one refused credential or one rate limit is an answer, and a miss
+    /// that asked nobody is not an outage.
+    #[test]
+    fn a_miss_is_unanswered_only_when_every_upstream_failed_or_was_skipped() {
+        let miss = |answers: &[ProxyError]| {
+            let mut m = UpstreamMiss::default();
+            for a in answers {
+                m.record(a);
+            }
+            m
+        };
+        let down = || ProxyError::Upstream(503);
+        let unreachable = || ProxyError::Network("refused".into());
+        let open = || ProxyError::CircuitOpen("docker".into());
+        let limited = || ProxyError::RateLimited {
+            key: "docker".into(),
+            retry_after: 7,
+            until: tokio::time::Instant::now() + std::time::Duration::from_secs(7),
+        };
+        for answers in [
+            vec![down()],
+            vec![unreachable()],
+            vec![open()],
+            vec![down(), open()],
+            vec![unreachable(), down()],
+        ] {
+            assert!(miss(&answers).unanswered(), "{answers:?}");
+        }
+        for answers in [
+            vec![],
+            vec![ProxyError::NotFound],
+            vec![ProxyError::Upstream(404)],
+            vec![down(), ProxyError::NotFound],
+            vec![ProxyError::CredentialsRefused],
+            vec![down(), ProxyError::CredentialsRefused],
+            vec![open(), ProxyError::CredentialsRefused],
+            vec![limited()],
+            vec![unreachable(), limited()],
+        ] {
+            assert!(!miss(&answers).unanswered(), "{answers:?}");
+        }
+        // Folded over the names one upstream was asked under: a failure under one name and
+        // "not found" under the other is a failed upstream, so still no answer.
+        let mut folded = UpstreamMiss::default();
+        folded.record_upstream(&miss(&[ProxyError::NotFound, down()]));
+        assert!(folded.unanswered());
     }
 
     /// #1196: an upstream that refused NORA's credentials did not say "not found": alone it is
@@ -4425,34 +4929,36 @@ mod tests {
                 let body = axum::body::to_bytes(response.into_body(), 1 << 16)
                     .await
                     .unwrap();
-                // The key (an upstream URL) is logged, never answered.
+                // The body names no upstream (#1335); the key is only in the log.
                 assert_eq!(
                     body.as_ref(),
-                    b"upstream docker temporarily unavailable".as_slice(),
-                    "{upstreams:?} ({key})"
+                    CIRCUIT_OPEN_BODY.as_bytes(),
+                    "{upstreams:?} {key}"
                 );
             }
         }
     }
 
     /// Every caller hands `circuit_open_response` what `CircuitBreakerRegistry::check` put in
-    /// `CircuitOpen`: for a per-upstream breaker, the upstream's URL. The 503 names only the
-    /// registry, so an internal mirror's host, path or a token in its query never reaches a client.
+    /// `CircuitOpen`: for a per-upstream breaker, the upstream's URL. The 503 names no upstream at
+    /// all (#1335, which replaced the fork's registry-only wording), so an internal mirror's host,
+    /// path or a token in its query never reaches a client.
     #[tokio::test]
-    async fn the_circuit_open_503_names_only_the_registry() {
-        for (key, expected) in [
-            ("npm", "upstream npm temporarily unavailable"),
-            (
-                "maven:https://mirror.internal:8443/repo?token=s3cr3t",
-                "upstream maven temporarily unavailable",
-            ),
+    async fn the_circuit_open_503_names_no_upstream() {
+        for key in [
+            "npm",
+            "maven:https://mirror.internal:8443/repo?token=s3cr3t",
         ] {
             let response = circuit_open_response(key);
             assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
             let body = axum::body::to_bytes(response.into_body(), 1 << 16)
                 .await
                 .unwrap();
-            assert_eq!(body.as_ref(), expected.as_bytes(), "{key}");
+            assert_eq!(body.as_ref(), CIRCUIT_OPEN_BODY.as_bytes(), "{key}");
+            let body = String::from_utf8_lossy(&body);
+            for secret in ["mirror.internal", "8443", "token", "s3cr3t", "maven"] {
+                assert!(!body.contains(secret), "{key}: {body}");
+            }
         }
     }
 
@@ -4955,6 +5461,169 @@ mod tests {
         assert_eq!(mem(&body), b"artifact");
         assert!(duty.settle(), "the next request caches the fill");
         assert_eq!(upstream.received_requests().await.unwrap().len(), 1);
+    }
+
+    /// An upstream that answered 429 with `retry_after` seconds.
+    fn limited_for(retry_after: u64) -> ProxyError {
+        ProxyError::RateLimited {
+            key: format!("docker:http://limited-{retry_after}"),
+            retry_after,
+            until: tokio::time::Instant::now() + std::time::Duration::from_secs(retry_after),
+        }
+    }
+
+    /// #1339: the `Retry-After` of a rate-limited miss is what is left of the window when NORA
+    /// answers, not what the upstream said when it was asked: asking the other upstreams takes
+    /// time. Several upstreams: the one whose window ends first decides, by deadline, not by the
+    /// seconds each said. A miss folded in later (Docker's per-upstream misses) keeps its
+    /// deadline. A window that ran out before the answer is still a 429, with the 1 s minimum.
+    #[tokio::test(start_paused = true)]
+    async fn a_rate_limited_miss_answers_what_is_left_of_its_window() {
+        use crate::circuit_breaker::RateLimits;
+        use std::time::Duration;
+        let limits = RateLimits::default();
+        let left = |miss: &UpstreamMiss| {
+            miss.rate_limited()
+                .map(|(key, secs)| (key.to_string(), secs))
+        };
+        let mut wrong = Vec::new();
+
+        let mut miss = UpstreamMiss::default();
+        miss.record(&limits.limited("maven:http://a", Some(b"30")));
+        tokio::time::advance(Duration::from_secs(12)).await;
+        if left(&miss) != Some(("maven:http://a".into(), 18)) {
+            wrong.push(format!(
+                "12 s after a 30 s window: {:?}, want 18",
+                left(&miss)
+            ));
+        }
+
+        let mut miss = UpstreamMiss::default();
+        miss.record(&limits.limited("maven:http://b", Some(b"7")));
+        tokio::time::advance(Duration::from_secs(4)).await;
+        miss.record(&limits.limited("maven:http://c", Some(b"5")));
+        if left(&miss) != Some(("maven:http://b".into(), 3)) {
+            wrong.push(format!(
+                "7 s at t=0 and 5 s at t=4: {:?}, want b with 3",
+                left(&miss)
+            ));
+        }
+
+        // One upstream twice in a miss, its window grown meanwhile: the other one now ends first.
+        let mut miss = UpstreamMiss::default();
+        miss.record(&limits.limited("maven:http://f", Some(b"5")));
+        miss.record(&limits.limited("maven:http://g", Some(b"20")));
+        miss.record(&limits.limited("maven:http://f", Some(b"60")));
+        if left(&miss) != Some(("maven:http://g".into(), 20)) {
+            wrong.push(format!(
+                "a grown window and another: {:?}, want g with 20",
+                left(&miss)
+            ));
+        }
+
+        let asked = UpstreamMiss::of(&limits.limited("docker:http://d", Some(b"40")));
+        tokio::time::advance(Duration::from_secs(10)).await;
+        let mut miss = UpstreamMiss::default();
+        miss.record_upstream(&asked);
+        if left(&miss) != Some(("docker:http://d".into(), 30)) {
+            wrong.push(format!("folded in 10 s later: {:?}, want 30", left(&miss)));
+        }
+        // Maestra: no `for_listing` (the fork's Docker tags listing is its own, R4-R09).
+
+        let mut miss = UpstreamMiss::default();
+        miss.record(&limits.limited("maven:http://e", Some(b"1")));
+        tokio::time::advance(Duration::from_secs(3)).await;
+        if miss.status() != StatusCode::TOO_MANY_REQUESTS || left(&miss).map(|(_, s)| s) != Some(1)
+        {
+            wrong.push(format!(
+                "run out before the answer: {} {:?}",
+                miss.status(),
+                left(&miss)
+            ));
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// #1191: an upstream that rate-limited NORA said nothing about the artifact: alone it is a
+    /// 429, never 404, and an upstream asked under two names that answered 404 to one and 429
+    /// to the other did not say "not found" either. A real 404 stays 404.
+    #[test]
+    fn an_upstream_rate_limit_is_not_a_missing_artifact() {
+        use axum::http::StatusCode;
+        assert_eq!(
+            UpstreamMiss::of(&limited_for(7)).status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(
+            UpstreamMiss::of(&ProxyError::Upstream(404)).status(),
+            StatusCode::NOT_FOUND
+        );
+
+        let mut hub = UpstreamMiss::default();
+        hub.record(&ProxyError::Upstream(404));
+        hub.record(&limited_for(7));
+        let mut folded = UpstreamMiss::default();
+        folded.record_upstream(&hub);
+        assert_eq!(folded.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    /// #1191: a rate limit decides the miss over every other answer — "not found" (the
+    /// artifact may be on the limited upstream), a refused credential, an open breaker, a
+    /// failure — as a 429 with the shortest wait among the limited upstreams, folded or not.
+    /// Clients retry a 429 and not a 5xx (measured), and the limited upstream is the only one
+    /// whose answer can change soon.
+    // Paused time: the waits are deadlines from now, a slow runner must not shorten them (#1339).
+    #[tokio::test(start_paused = true)]
+    async fn a_rate_limit_decides_the_miss() {
+        use axum::http::StatusCode;
+        let asked = |answers: &[ProxyError]| {
+            let mut m = UpstreamMiss::default();
+            for a in answers {
+                m.record(a);
+            }
+            m
+        };
+        let limited = || limited_for(7);
+        let down = || ProxyError::Upstream(503);
+        let open = || ProxyError::CircuitOpen("docker:http://open".into());
+        let refused = || ProxyError::CredentialsRefused;
+        let missing = || ProxyError::NotFound;
+        let too_many = StatusCode::TOO_MANY_REQUESTS;
+        #[rustfmt::skip]
+        let rows: &[(&[&[ProxyError]], StatusCode, Option<u64>)] = &[
+            // per upstream, the answers under each name; status; Retry-After
+            (&[&[limited()]],                        too_many, Some(7)),
+            (&[&[missing()], &[limited()]],          too_many, Some(7)),
+            (&[&[limited()], &[missing()]],          too_many, Some(7)),
+            (&[&[missing(), limited()]],             too_many, Some(7)),
+            (&[&[refused()], &[limited()]],          too_many, Some(7)),
+            (&[&[open()], &[limited()]],             too_many, Some(7)),
+            (&[&[down()], &[limited()]],             too_many, Some(7)),
+            (&[&[limited_for(30)], &[limited_for(5)]], too_many, Some(5)),
+            (&[&[limited_for(5)], &[limited_for(30)]], too_many, Some(5)),
+            // without a rate limit, nothing changes
+            (&[&[missing()], &[down()]],             StatusCode::NOT_FOUND, None),
+            (&[&[refused()]],                        StatusCode::BAD_GATEWAY, None),
+            (&[&[open()]],                           StatusCode::SERVICE_UNAVAILABLE, None),
+        ];
+        for (upstreams, status, wait) in rows {
+            let mut miss = UpstreamMiss::default();
+            for names in upstreams.iter() {
+                miss.record_upstream(&asked(names));
+            }
+            assert_eq!(miss.status(), *status, "{upstreams:?}");
+            assert_eq!(miss.rate_limited().map(|(_, s)| s), *wait, "{upstreams:?}");
+            let response = miss.response("docker", "myorg/app:1");
+            assert_eq!(response.status(), *status, "{upstreams:?}");
+            if let Some(wait) = wait {
+                let header = response.headers().get(header::RETRY_AFTER);
+                assert_eq!(
+                    header.and_then(|v| v.to_str().ok()),
+                    Some(wait.to_string().as_str()),
+                    "{upstreams:?}"
+                );
+            }
+        }
     }
 
     /// A body refused by its request's gates is not handed on: the next cold miss asks
@@ -5737,6 +6406,42 @@ mod tests {
 
     const SLOW: Duration = Duration::from_millis(200);
 
+    /// An audit answer (npm, Composer) is read no further than any buffered upstream body:
+    /// one declaring more than `server.proxy_max_buffered_mb` is refused on its header, a 2xx
+    /// and a 4xx alike, before a byte of it is buffered.
+    #[tokio::test]
+    async fn a_forwarded_post_answer_over_the_buffered_cap_is_refused() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for status in ["200 OK", "400 Bad Request"] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut req = [0u8; 4096];
+                let _ = sock.read(&mut req).await;
+                let head = format!("HTTP/1.1 {status}\r\ncontent-length: 1099511627776\r\n\r\nx");
+                let _ = sock.write_all(head.as_bytes()).await;
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            });
+            let cb = half_open_test_cb();
+            let out = proxy_forward_post(
+                &reqwest::Client::new(),
+                &url,
+                Duration::from_secs(5),
+                None,
+                &[],
+                b"{}",
+                &cb,
+                RegistryType::Npm,
+            )
+            .await;
+            assert!(
+                matches!(out, Err(ProxyError::Spool(SpoolError::TooLarge(_)))),
+                "{status}: {out:?}"
+            );
+        }
+    }
+
     /// A026: a 2xx whose body outlives the whole-request deadline is the object's
     /// size and the link, not an unavailable upstream. Six in a row, through every
     /// buffered fetcher, leave a threshold-1 breaker closed with no failure counted.
@@ -6116,7 +6821,7 @@ mod tests {
         assert!(matches!(fetch("/gone").await, Err(ProxyError::NotFound)));
         assert!(matches!(
             fetch("/throttled").await,
-            Err(ProxyError::RateLimited(Some(ref v))) if v == "7"
+            Err(ProxyError::Throttled(Some(ref v))) if v == "7"
         ));
         assert!(matches!(
             fetch("/denied").await,
@@ -6132,9 +6837,21 @@ mod tests {
         }
         assert!(matches!(fetch("/slow").await, Err(ProxyError::Timeout(_))));
 
-        let resp = proxy_error_response("npm", "u", &ProxyError::RateLimited(Some("7".into())));
+        let resp = proxy_error_response("npm", "u", &ProxyError::Throttled(Some("7".into())));
         assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(resp.headers()[header::RETRY_AFTER], "7");
+        // #1335's wording, no upstream named; a date Retry-After is not spelled out.
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 16)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), rate_limited_body(7).as_bytes());
+        let date = "Wed, 21 Oct 2026 07:28:00 GMT";
+        let resp = proxy_error_response("npm", "u", &ProxyError::Throttled(Some(date.into())));
+        assert_eq!(resp.headers()[header::RETRY_AFTER], date);
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 16)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), RATE_LIMITED_BODY.as_bytes());
         for (err, want) in [
             (ProxyError::NotFound, StatusCode::NOT_FOUND),
             (ProxyError::Upstream(500), StatusCode::BAD_GATEWAY),
@@ -6468,6 +7185,7 @@ mod first_download_integrity {
                     trust_upstream_dates: false,
                     date_token_file: None,
                     token_hosts: Vec::new(),
+                    metadata_ttl: None,
                     url: u,
                     auth: None,
                     auth_env: None,
@@ -6567,6 +7285,7 @@ mod first_download_integrity {
                     trust_upstream_dates: false,
                     date_token_file: None,
                     token_hosts: Vec::new(),
+                    metadata_ttl: None,
                     url: u,
                     auth: None,
                     auth_env: None,
@@ -7702,6 +8421,7 @@ mod upstream_failure_matrix {
                 trust_upstream_dates: false,
                 date_token_file: None,
                 token_hosts: Vec::new(),
+                metadata_ttl: None,
                 url,
                 auth: None,
                 auth_env: None,
@@ -8007,7 +8727,7 @@ mod release_date_read {
             let reloaded = {
                 let _lock = crate::test_env::env_lock();
                 let held = crate::HeldQuarantine::of(&ctx.state.config.curation);
-                crate::reload_curation(&ctx.state.reloadable, &held, Some(file))
+                crate::reload_curation(&ctx.state.reloadable, &held, &[], Some(file))
             };
             assert_eq!(
                 reloaded.is_err(),
@@ -8057,6 +8777,11 @@ mod curation_label_whitelist {
             "cargo_registry.rs",
             RegistryType::Cargo,
             include_str!("cargo_registry.rs"),
+        ),
+        (
+            "composer.rs",
+            RegistryType::Composer,
+            include_str!("composer.rs"),
         ),
         ("conan.rs", RegistryType::Conan, include_str!("conan.rs")),
         ("cpan.rs", RegistryType::Cpan, include_str!("cpan.rs")),
@@ -8154,5 +8879,97 @@ mod curation_label_whitelist {
                 "{file} names another registry to curation"
             );
         }
+    }
+}
+
+/// The retry an upstream request gets is the caller's choice (#1230): asked once more after a
+/// failure by default — every format but Terraform's stale-capable metadata paths still is — and
+/// once only for a caller that falls back to a stored copy.
+#[cfg(test)]
+mod retry_choice {
+    #![allow(clippy::unwrap_used)]
+
+    use super::{proxy_fetch_text, proxy_fetch_text_with_retry, ProxyError, Retry};
+    use crate::circuit_breaker::CircuitBreakerRegistry;
+    use crate::registry_type::RegistryType;
+    use crate::test_helpers::{create_test_context_with_config, send};
+    use axum::http::{Method, StatusCode};
+    use std::time::Duration;
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    async fn failing() -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    async fn asked(server: &MockServer, ending: &str) -> usize {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.path().ends_with(ending))
+            .count()
+    }
+
+    #[tokio::test]
+    async fn a_failed_request_is_asked_again_unless_the_caller_has_a_copy() {
+        let cb = CircuitBreakerRegistry::new(crate::config::CircuitBreakerConfig::default());
+        let client = reqwest::Client::new();
+        for (retry, times) in [(None, 2), (Some(Retry::Once), 2), (Some(Retry::Never), 1)] {
+            let server = failing().await;
+            let url = format!("{}/thing", server.uri());
+            let timeout = Duration::from_secs(5);
+            let got = match retry {
+                None => {
+                    proxy_fetch_text(&client, &url, timeout, None, None, &cb, RegistryType::Maven)
+                        .await
+                }
+                Some(retry) => {
+                    proxy_fetch_text_with_retry(
+                        &client,
+                        &url,
+                        (timeout, retry),
+                        None,
+                        None,
+                        &cb,
+                        RegistryType::Maven,
+                    )
+                    .await
+                }
+            };
+            assert!(
+                matches!(got, Err(ProxyError::Upstream(503))),
+                "{retry:?}: {got:?}"
+            );
+            assert_eq!(asked(&server, "/thing").await, times, "{retry:?}");
+        }
+        assert_eq!(Retry::unless_fallback(true), Retry::Never);
+        assert_eq!(Retry::unless_fallback(false), Retry::Once);
+    }
+
+    /// Another format's cold miss is still asked of its upstream twice before the 502.
+    #[tokio::test]
+    async fn another_format_still_asks_twice() {
+        let server = failing().await;
+        let url = server.uri();
+        let ctx = create_test_context_with_config(move |cfg| {
+            cfg.maven.proxies = vec![crate::config::MavenProxyEntry::Simple(url)];
+            cfg.maven.proxy_timeout = 5;
+        });
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            "/maven2/com/example/lib/1.0/lib-1.0.jar",
+            "",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(asked(&server, "lib-1.0.jar").await, 2);
     }
 }

@@ -70,6 +70,7 @@ registry_types! {
     Apk       => "apk",       "/apk/",       "Alpine (apk)";
     Github    => "github",    "/github/",    "GitHub Releases";
     Hashicorp => "hashicorp", "/hashicorp/", "HashiCorp Releases";
+    Composer  => "composer",  "/composer/",  "Composer";
     HuggingFace => "hf",      "/hf/",        "Hugging Face";
 }
 
@@ -119,6 +120,7 @@ impl RegistryType {
             "apk" | "alpine" => Some(Self::Apk),
             "github" | "gh" => Some(Self::Github),
             "hashicorp" => Some(Self::Hashicorp),
+            "composer" | "packagist" => Some(Self::Composer),
             "hf" | "huggingface" => Some(Self::HuggingFace),
             _ => None,
         }

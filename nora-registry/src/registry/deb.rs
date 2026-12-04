@@ -83,6 +83,12 @@ fn release_key(repo: &str) -> String {
     format!("deb/{repo}/Release")
 }
 
+/// The publish lock of a repository: every upload, delete, reindex and index rebuild of it holds
+/// it, and so does retention while it deletes a version of it.
+pub(crate) fn repo_publish_lock_key(repo: &str) -> String {
+    release_key(repo)
+}
+
 /// apt resolves a flat-repo sources line (`deb <url>/deb/{repo} ./`) to
 /// literal `/deb/{repo}/./InRelease` etc. — strip that leading `./` on the
 /// read paths. Only the prefix apt produces; traversal stays rejected.
@@ -403,9 +409,7 @@ fn extract_record(
 
 /// RFC 1123 date as apt expects in Release (`Thu, 10 Jul 2026 12:00:00 UTC`).
 fn release_date() -> String {
-    chrono::Utc::now()
-        .format("%a, %d %b %Y %H:%M:%S UTC")
-        .to_string()
+    crate::datetime::UtcTime::now().apt_release_date()
 }
 
 fn hash_entry(data: &[u8], name: &str, hasher: fn(&[u8]) -> String) -> String {
@@ -671,13 +675,16 @@ impl OsRepo for Deb {
         sidecar_key(repo, path)
     }
     fn lock_key(repo: &str) -> String {
-        release_key(repo)
+        repo_publish_lock_key(repo)
     }
     fn content_type(path: &str) -> &'static str {
         content_type(path)
     }
     fn validate_package_path(repo: &str, path: &str) -> Result<(), &'static str> {
         validate_package_path(repo, path)
+    }
+    fn upstream_path_ok(path: &str) -> bool {
+        crate::registry::deb_upstream_path_ok(path)
     }
     fn is_package(lower: &str) -> bool {
         lower.ends_with(".deb") || lower.ends_with(".udeb")
@@ -832,6 +839,20 @@ fn content_type(path: &str) -> &'static str {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// A Release file's `Date:`, as NORA always wrote it: an RFC 1123 date in UTC (#1282).
+    #[test]
+    fn a_release_is_dated_as_before() {
+        let release = generate_release(b"", b"", "main");
+        let date = release
+            .lines()
+            .find_map(|l| l.strip_prefix("Date: "))
+            .unwrap();
+        let unix = crate::datetime::parse_rfc2822_to_unix(&date.replace(" UTC", " GMT")).unwrap();
+        let at = crate::datetime::UtcTime::from_unix(unix, 0).unwrap();
+        assert_eq!(date, at.apt_release_date(), "{release}");
+        assert!((crate::datetime::now_unix() - unix).abs() < 60, "{date}");
+    }
 
     #[test]
     fn test_validate_package_path() {
@@ -1368,22 +1389,27 @@ mod integration_tests {
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
         assert_eq!(packages().await, before);
 
-        // Keys written out of band: a repo and a package name with a line feed.
-        ctx.state
+        // Keys written out of band: a repo and a package name with a line feed. Storage refuses
+        // such a key since upstream 1.4.5 (#1249), so they are written to its directory directly,
+        // as an older release could have left them.
+        assert!(ctx
+            .state
             .storage
             .put("deb/lab\nx/a.deb", &build_test_deb("other", "1.0"))
             .await
-            .unwrap();
+            .is_err());
+        let out_of_band = |key: &str, data: Vec<u8>| {
+            let file = ctx._tempdir.path().join(key);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, data).unwrap();
+        };
+        out_of_band("deb/lab\nx/a.deb", build_test_deb("other", "1.0"));
         let resp = send(&ctx.app, Method::POST, "/deb/lab%0Ax/-/reindex", "").await;
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-        ctx.state
-            .storage
-            .put(
-                "deb/myrepo/pool/c.deb\n\nPackage: forged\nVersion: 99.0\nArchitecture: amd64\nX: y.deb",
-                &build_test_deb("carrier", "1.0"),
-            )
-            .await
-            .unwrap();
+        out_of_band(
+            "deb/myrepo/pool/c.deb\n\nPackage: forged\nVersion: 99.0\nArchitecture: amd64\nX: y.deb",
+            build_test_deb("carrier", "1.0"),
+        );
         let resp = send(&ctx.app, Method::POST, "/deb/myrepo/-/reindex", "").await;
         assert_eq!(resp.status(), StatusCode::OK);
         let after = packages().await;
@@ -2277,5 +2303,98 @@ mod proxy_tests {
         assert_eq!(resp.status(), StatusCode::CONFLICT);
         let resp = send(&ctx.app, Method::POST, "/deb/debian/-/reindex", "").await;
         assert_eq!(resp.status(), StatusCode::CONFLICT);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod url_fold {
+    //! A proxied path with a byte the upstream URL drops or cuts at (a control byte, `?`, `#`) is
+    //! refused with a 400 before the upstream is asked: the URL built from the path
+    //! (`{upstream}/{path}`) would otherwise end at that byte and fetch another file.
+    use crate::config::registry::RepoProxyEntry;
+    use crate::test_helpers::{create_test_context_with_config, send, upstream_paths, TestContext};
+    use axum::http::{Method, StatusCode};
+    use wiremock::matchers::any;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    async fn upstream() -> MockServer {
+        let up = MockServer::builder().start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"UP".to_vec()))
+            .mount(&up)
+            .await;
+        up
+    }
+
+    fn context(up: &str) -> TestContext {
+        let up = up.to_string();
+        create_test_context_with_config(move |cfg| {
+            cfg.deb.enabled = true;
+            cfg.deb
+                .proxies
+                .insert("debian".to_string(), RepoProxyEntry::Simple(up));
+        })
+    }
+
+    #[tokio::test]
+    async fn proxied_path_with_a_cut_or_control_byte_is_refused() {
+        let cases: [&str; 4] = [
+            "/deb/debian/pool/main/a/ev%23il_1.0_amd64.deb",
+            "/deb/debian/pool/main/a/ev%3Fil_1.0_amd64.deb",
+            "/deb/debian/dists/bookworm/In%23Release",
+            "/deb/debian/pool/main/a/ev%09il_1.0_amd64.deb",
+        ];
+        assert_eq!(cases.len(), 4);
+        for uri in cases {
+            let up = upstream().await;
+            let ctx = context(&up.uri());
+            let resp = send(&ctx.app, Method::GET, uri, "").await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{uri}");
+            let asked = upstream_paths(&up).await;
+            assert!(asked.is_empty(), "{uri} reached the upstream as {asked:?}");
+        }
+    }
+
+    /// Debian's version grammar admits `- + : . ~` and alphanumerics (dpkg `Dpkg/Version.pm`, the
+    /// check `[-+:.0-9a-zA-Z~]`): `^` is not one of them, so a `^` version stays refused.
+    #[tokio::test]
+    async fn caret_is_no_debian_version_byte_and_stays_refused() {
+        let up = upstream().await;
+        let ctx = context(&up.uri());
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            "/deb/debian/pool/main/p/pkg/pkg_1.0%5Egit1-1_amd64.deb",
+            "",
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert!(
+            upstream_paths(&up).await.is_empty(),
+            "caret path reached the upstream"
+        );
+    }
+
+    #[tokio::test]
+    async fn legitimate_proxied_path_still_reaches_upstream() {
+        let up = upstream().await;
+        let ctx = context(&up.uri());
+        let resp = send(
+            &ctx.app,
+            Method::GET,
+            "/deb/debian/pool/main/e/evil/evil_1.0-1+b1~rc:2_amd64.deb",
+            "",
+        )
+        .await;
+        assert_ne!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "legitimate path refused"
+        );
+        assert!(
+            !upstream_paths(&up).await.is_empty(),
+            "legitimate path never reached the upstream"
+        );
     }
 }

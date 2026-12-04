@@ -41,6 +41,7 @@ async fn failed_under_plain_name_404_under_library_is_502() {
                 namespace: None,
                 prefix: None,
                 namespaces: Vec::new(),
+                metadata_ttl: None,
             }];
         });
         let resp = send(&ctx.app, Method::GET, &uri, Body::empty()).await;

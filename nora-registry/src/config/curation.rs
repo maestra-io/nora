@@ -192,6 +192,8 @@ pub struct CurationConfig {
     pub github: RegistryCurationOverride,
     #[serde(default)]
     pub hashicorp: RegistryCurationOverride,
+    #[serde(default)]
+    pub composer: RegistryCurationOverride,
 }
 
 /// Per-registry curation override (used within `[curation.{registry}]`).
@@ -262,6 +264,7 @@ impl Default for CurationConfig {
             apk: RegistryCurationOverride::default(),
             github: RegistryCurationOverride::default(),
             hashicorp: RegistryCurationOverride::default(),
+            composer: RegistryCurationOverride::default(),
         }
     }
 }
@@ -296,6 +299,7 @@ impl CurationConfig {
             RegistryType::Apk => Some(&self.apk),
             RegistryType::Github => Some(&self.github),
             RegistryType::Hashicorp => Some(&self.hashicorp),
+            RegistryType::Composer => Some(&self.composer),
             RegistryType::HuggingFace => None,
         }
     }
@@ -348,6 +352,7 @@ impl CurationConfig {
             apk: _,
             github: _,
             hashicorp: _,
+            composer: _,
         } = self;
         let mut settings = vec![
             ("curation.quarantine".to_string(), format!("{quarantine:?}")),
@@ -417,6 +422,7 @@ impl CurationConfig {
             RegistryType::Apk => Some(&mut self.apk),
             RegistryType::Github => Some(&mut self.github),
             RegistryType::Hashicorp => Some(&mut self.hashicorp),
+            RegistryType::Composer => Some(&mut self.composer),
             RegistryType::HuggingFace => None,
         }
     }
@@ -504,6 +510,7 @@ impl CurationConfig {
             ("APK", &mut self.apk),
             ("GITHUB", &mut self.github),
             ("HASHICORP", &mut self.hashicorp),
+            ("COMPOSER", &mut self.composer),
         ] {
             if let Ok(val) = env::var(format!("NORA_CURATION_{}_MIN_RELEASE_AGE", env_suffix)) {
                 field.min_release_age = if val.is_empty() { None } else { Some(val) };

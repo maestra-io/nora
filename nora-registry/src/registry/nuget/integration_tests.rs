@@ -691,9 +691,7 @@ async fn test_nuget_publish_date_sparse_pages() {
 
 /// ISO 8601 for `secs_ago` seconds before now.
 fn iso_ago(secs_ago: i64) -> String {
-    (chrono::Utc::now() - chrono::Duration::seconds(secs_ago))
-        .format("%Y-%m-%dT%H:%M:%SZ")
-        .to_string()
+    crate::datetime::ago(secs_ago).rfc3339_secs()
 }
 
 fn leaf(version: &str, published: &str) -> serde_json::Value {
@@ -2209,6 +2207,13 @@ async fn test_search_response_format() {
     assert!(entry["versions"].is_array());
     assert_eq!(entry["version"].as_str().unwrap(), "2.0.0");
     assert_eq!(entry["versions"].as_array().unwrap().len(), 2);
+
+    // A query that names the package by its id field finds it locally (#1330).
+    for q in ["packageid:testpkg", "PackageId:%22TestPkg%22", "id:testpkg"] {
+        let resp = send(&ctx.app, Method::GET, &format!("/nuget/v3/query?q={q}"), "").await;
+        let json: serde_json::Value = serde_json::from_slice(&body_bytes(resp).await).unwrap();
+        assert_eq!(json["data"][0]["version"], "2.0.0", "{q}: {json}");
+    }
 }
 
 #[tokio::test]
@@ -2299,8 +2304,10 @@ async fn test_autocomplete_no_upstream_returns_empty() {
     assert!(json["data"].as_array().unwrap().is_empty());
 }
 
+/// Nothing local matches and the autocomplete host is unreachable: 503, not an empty
+/// list that says no package matches.
 #[tokio::test]
-async fn test_autocomplete_unreachable_upstream_returns_empty() {
+async fn test_autocomplete_unreachable_upstream_with_nothing_local_is_503() {
     let ctx = create_test_context_with_config(|cfg| {
         cfg.nuget.enabled = true;
         cfg.nuget.proxy = Some("http://127.0.0.1:1".to_string());
@@ -2315,11 +2322,7 @@ async fn test_autocomplete_unreachable_upstream_returns_empty() {
         "",
     )
     .await;
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = body_bytes(resp).await;
-    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(json["totalHits"].as_u64().unwrap(), 0);
-    assert!(json["data"].as_array().unwrap().is_empty());
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
 }
 
 #[tokio::test]
@@ -2368,6 +2371,23 @@ async fn test_registration_page_unreachable_upstream() {
     assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
 }
 
+/// A package held locally under the id `test.pkg`, for the stale fallbacks.
+async fn seed_test_package(ctx: &crate::test_helpers::TestContext) {
+    for (key, data) in [
+        (
+            "nuget/flatcontainer/test.pkg/1.0.0/test.pkg.1.0.0.nupkg",
+            &b"nupkg"[..],
+        ),
+        (
+            "nuget/flatcontainer/test.pkg/index.json",
+            br#"{"versions":["1.0.0"]}"#,
+        ),
+    ] {
+        ctx.state.storage.put(key, data).await.unwrap();
+    }
+    ctx.state.repo_index.invalidate("nuget");
+}
+
 /// Search fallback adds X-Nora-Stale header when upstream is unreachable (#422)
 #[tokio::test]
 async fn test_search_fallback_has_stale_header() {
@@ -2377,6 +2397,8 @@ async fn test_search_fallback_has_stale_header() {
         cfg.nuget.search_service = "http://127.0.0.1:1/query".to_string();
         cfg.nuget.serve_stale = true;
     });
+    // What NORA holds of the query is what it answers with, marked stale.
+    seed_test_package(&ctx).await;
     let resp = send(&ctx.app, Method::GET, "/nuget/v3/query?q=test", "").await;
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(
@@ -2408,6 +2430,8 @@ async fn test_autocomplete_fallback_has_stale_header() {
         cfg.nuget.autocomplete = "http://127.0.0.1:1/autocomplete".to_string();
         cfg.nuget.serve_stale = true;
     });
+    // What NORA holds of the query is what it answers with, marked stale.
+    seed_test_package(&ctx).await;
     let resp = send(&ctx.app, Method::GET, "/nuget/v3/autocomplete?q=test", "").await;
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(
@@ -2901,4 +2925,449 @@ async fn a_flatcontainer_download_judges_a_nuget_id_version_and_file() {
         let resp = send(&ctx.app, Method::GET, &format!("{base}/{path}"), "").await;
         assert_ne!(resp.status(), StatusCode::BAD_REQUEST, "{path}");
     }
+}
+
+/// #1329: an internal name in either autocomplete term stays local, in either order of the
+/// parameters, with the other term naming a public package; public terms are forwarded.
+#[tokio::test]
+async fn an_internal_name_in_either_autocomplete_term_is_not_forwarded() {
+    use wiremock::matchers::any;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let upstream = MockServer::builder().start().await;
+    Mock::given(any())
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({ "totalHits": 0, "data": [] })),
+        )
+        .mount(&upstream)
+        .await;
+    let uri = upstream.uri();
+    let ctx = create_test_context_with_config(move |cfg| {
+        cfg.nuget.enabled = true;
+        cfg.nuget.proxy = Some(uri.clone());
+        cfg.nuget.autocomplete = format!("{uri}/autocomplete");
+        cfg.nuget.search_service = format!("{uri}/query");
+        cfg.curation.internal_namespaces = vec!["corp*".to_string()];
+    });
+    for path in [
+        "/nuget/v3/autocomplete?id=public.pkg&q=corp.lib",
+        "/nuget/v3/autocomplete?q=corp.lib&id=public.pkg",
+        "/nuget/v3/autocomplete?id=corp.lib&q=public",
+        "/nuget/v3/autocomplete?q=corp.lib",
+        "/nuget/v3/autocomplete?q=public&packageType=corp.lib",
+        "/nuget/v3/query?q=public&packageType=corp.lib",
+    ] {
+        let resp = send(&ctx.app, Method::GET, path, "").await;
+        assert_eq!(resp.status(), StatusCode::OK, "{path}");
+        let asked = upstream.received_requests().await.unwrap_or_default();
+        assert!(asked.is_empty(), "{path} asked the upstream: {asked:?}");
+    }
+    let resp = send(
+        &ctx.app,
+        Method::GET,
+        "/nuget/v3/autocomplete?id=public.pkg&q=other",
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let asked = upstream.received_requests().await.unwrap_or_default();
+    assert_eq!(asked.len(), 1, "public terms are forwarded");
+    // Only the parameters of the protocol go to the host, never a term NORA did not check.
+    // Maestra fork: a query naming an internal ID in any pair stays local, as before 1.4.8, so
+    // these are answered here and the host is asked nothing more.
+    for path in [
+        "/nuget/v3/autocomplete?id=public.pkg&semVerLevel=corp.lib&prefix=corp.lib",
+        "/nuget/v3/autocomplete?q=public&extra=corp.lib",
+        "/nuget/v3/query?q=public&id=corp.lib&semVerLevel=2.0.0",
+    ] {
+        let resp = send(&ctx.app, Method::GET, path, "").await;
+        assert_eq!(resp.status(), StatusCode::OK, "{path}");
+    }
+    let asked = upstream.received_requests().await.unwrap_or_default();
+    assert_eq!(
+        asked.len(),
+        1,
+        "a query naming an internal ID was forwarded"
+    );
+    // A pair outside the protocol is not sent on a forwarded query either.
+    for path in [
+        "/nuget/v3/autocomplete?id=public.pkg&prefix=other",
+        "/nuget/v3/autocomplete?q=public&extra=other",
+        "/nuget/v3/query?q=public&id=other&semVerLevel=2.0.0",
+    ] {
+        let resp = send(&ctx.app, Method::GET, path, "").await;
+        assert_eq!(resp.status(), StatusCode::OK, "{path}");
+    }
+    let asked = upstream.received_requests().await.unwrap_or_default();
+    assert!(asked.len() >= 4, "each forwarded: {}", asked.len());
+    for request in &asked {
+        let query = request.url.query().unwrap_or_default();
+        assert!(
+            !query.contains("corp") && !query.contains("prefix") && !query.contains("extra"),
+            "{query}"
+        );
+    }
+    let last = asked.last().unwrap().url.query().unwrap().to_string();
+    assert!(
+        last.contains("semVerLevel=2.0.0") && !last.contains("id="),
+        "{last}"
+    );
+}
+
+/// An empty pattern among the internal namespaces matches no absent term: the versions of a
+/// public package are still asked of the host (#1329).
+#[tokio::test]
+async fn an_empty_internal_pattern_does_not_keep_a_public_versions_request_local() {
+    use wiremock::matchers::any;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let upstream = MockServer::builder().start().await;
+    Mock::given(any())
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "data": ["1.0.0"] })),
+        )
+        .mount(&upstream)
+        .await;
+    let uri = upstream.uri();
+    let ctx = create_test_context_with_config(move |cfg| {
+        cfg.nuget.enabled = true;
+        cfg.nuget.proxy = Some(uri.clone());
+        cfg.nuget.autocomplete = format!("{uri}/autocomplete");
+        cfg.curation.internal_namespaces = vec!["corp*".to_string(), String::new()];
+    });
+    let resp = send(
+        &ctx.app,
+        Method::GET,
+        "/nuget/v3/autocomplete?id=public.pkg",
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        upstream.received_requests().await.unwrap_or_default().len(),
+        1
+    );
+}
+
+#[test]
+fn the_host_query_carries_only_protocol_parameters_of_their_shape() {
+    use super::{host_query, is_sem_ver_level, HostQuery};
+    let q = |sem: Option<&'static str>, kind: Option<&'static str>| {
+        host_query(&HostQuery {
+            q: "json",
+            id: None,
+            skip: 0,
+            take: 20,
+            prerelease: true,
+            sem_ver_level: sem,
+            package_type: kind,
+            framework: None,
+        })
+    };
+    assert_eq!(
+        q(Some("2.0.0"), Some("DotnetTool")),
+        "q=json&skip=0&take=20&prerelease=true&semVerLevel=2.0.0&packageType=DotnetTool"
+    );
+    assert_eq!(
+        q(Some("2.0.0&x=y"), Some("a b")),
+        "q=json&skip=0&take=20&prerelease=true"
+    );
+    assert!(
+        is_sem_ver_level("2")
+            && is_sem_ver_level("1.0")
+            && !is_sem_ver_level("1.0.0.0")
+            && !is_sem_ver_level("")
+    );
+}
+
+#[test]
+fn long_sem_ver_levels_and_package_type_names_of_every_allowed_character_are_kept() {
+    use super::{is_package_type, is_sem_ver_level};
+    assert!(is_sem_ver_level("2.0.10000"));
+    assert!(is_package_type("Contoso-Extension_2.v1"));
+    assert!(is_package_type(&"a".repeat(100)) && !is_package_type(&"a".repeat(101)));
+    assert!(!is_package_type("a b") && !is_package_type("a&b=c"));
+}
+
+/// What NuGet read from each file of `testdata/nuget/identity` (see its `expected.tsv`):
+/// `Some((id, version))`, or `None` where NuGet refused the file.
+fn nuget_reads() -> Vec<(String, Option<(String, String)>)> {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/nuget/identity");
+    std::fs::read_to_string(dir.join("expected.tsv"))
+        .unwrap()
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .map(|line| {
+            let (name, read) = line.split_once('\t').unwrap();
+            let read = read.strip_prefix('[').map(|rest| {
+                let (id, rest) = rest.split_once("]|").unwrap();
+                let version = rest.split('|').next().unwrap();
+                (id.to_string(), version.to_string())
+            });
+            (name.to_string(), read)
+        })
+        .collect()
+}
+
+/// The identity NORA reads from fixture `name`: a manifest of `nuspec/`, or the manifest the
+/// archive of `nupkg/` carries.
+fn nora_reads(name: &str) -> Option<(String, String)> {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/nuget/identity");
+    let record = if name.starts_with('z') {
+        let file = std::fs::File::open(dir.join(format!("nupkg/{name}.nupkg"))).unwrap();
+        super::root_nuspec(std::io::BufReader::new(file))
+            .and_then(|nuspec| super::parse_nuspec(&nuspec))
+    } else {
+        super::parse_nuspec(&std::fs::read(dir.join(format!("nuspec/{name}.nuspec"))).unwrap())
+    };
+    record.ok().map(|r| (r.id, r.version))
+}
+
+/// A package's identity is the one NuGet reads from it (#1210): on every file NuGet was run on,
+/// NORA either refuses it or reads the same id, exactly, and the same version. Where NuGet would
+/// read another package than NORA authorizes — a second `metadata` or `id`, one in another
+/// namespace, a `\` or `%XX` in an archive entry name, a central directory that does not reach
+/// its end record — NORA refuses, also where the two happen to agree.
+#[test]
+fn a_package_identity_is_the_one_nuget_reads_or_none() {
+    let reads = nuget_reads();
+    assert!(reads.len() >= 64, "{}", reads.len());
+    for (name, nuget) in &reads {
+        if let Some(nora) = nora_reads(name) {
+            assert_eq!(
+                Some(&nora),
+                nuget.as_ref(),
+                "{name}: NORA reads {nora:?}, NuGet {nuget:?}"
+            );
+        }
+    }
+    let ambiguous = [
+        "04-two-metadata",
+        "05-two-id",
+        "06-id-other-ns",
+        "18-two-version",
+        "19-metadata-other-ns-first",
+        "21-id-own-xmlns",
+        "23-metadata-prefixed-root-default-other",
+        "30-metadata-after-xmetadata-ns-same",
+        "37-empty-other-metadata-first",
+        "38-doctype-plain",
+        "39-other-metadata-after",
+        "z13-percent-slash",
+        "z17-percent-ext",
+        "z21-body-into-directory",
+        "z22-percent-upper-ext",
+        "z23-entries-more",
+        "z24-zip64-neighbour",
+        "40-root-undeclared-prefix",
+    ];
+    for name in ambiguous {
+        assert!(reads.iter().any(|(n, _)| n == name), "{name}");
+        assert_eq!(nora_reads(name), None, "{name}");
+    }
+    let plain = [
+        "01-plain",
+        "02-old-ns",
+        "03-no-ns",
+        "13-version-four",
+        "20-id-attr-ns",
+        "22-metadata-prefixed-default-same",
+        "25-version-newline",
+        "32-version-label-case",
+        "z01-plain",
+        "z03-sub-and-root",
+        "z06-upper-ext",
+        "z10-other-name",
+        "z15-stored",
+        "z16-local-name-differs",
+    ];
+    for name in plain {
+        assert!(nora_reads(name).is_some(), "{name}");
+    }
+}
+
+/// A search names a package in the ways NuGet's search syntax allows — a field, a quoted value,
+/// one word among several — and every part of `q` that could be a package id is checked (#1330):
+/// an internal name written in any of them is answered locally and never reaches the host. That
+/// holds for a namespace pattern and for an exact reserved id, with punctuation around the name;
+/// a query of public words is still asked of the host.
+#[tokio::test]
+async fn an_internal_name_anywhere_in_q_is_not_sent_to_the_host() {
+    use wiremock::matchers::any;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let upstream = MockServer::builder().start().await;
+    Mock::given(any())
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({ "totalHits": 0, "data": [] })),
+        )
+        .mount(&upstream)
+        .await;
+    let uri = upstream.uri();
+    let ctx = create_test_context_with_config(move |cfg| {
+        cfg.nuget.enabled = true;
+        cfg.nuget.proxy = Some(uri.clone());
+        cfg.nuget.autocomplete = format!("{uri}/autocomplete");
+        cfg.nuget.search_service = format!("{uri}/query");
+        cfg.curation.internal_namespaces = vec!["corp*".to_string()];
+        cfg.nuget.hosted_ids = vec!["acme.tools".to_string(), "kite.lib".to_string()];
+    });
+    let named = [
+        "packageid:Kite.Lib",
+        "KITE.LIB",
+        "packageid:corp.lib",
+        "id:corp.lib",
+        "PackageId:Corp.Lib",
+        "%22corp.lib%22",
+        "json%20corp.lib",
+        "corp.lib,json",
+        "tags:x%20corp.lib",
+        "(corp.lib)",
+        "acme.tools",
+        "acme.tools.",
+        "id:acme.tools.",
+        "_acme.tools",
+        "acme.tools.extra",
+        "my.acme.tools",
+        "json%20%22acme.tools%22",
+    ];
+    for q in named {
+        for endpoint in ["query", "autocomplete"] {
+            let path = format!("/nuget/v3/{endpoint}?q={q}");
+            let resp = send(&ctx.app, Method::GET, &path, "").await;
+            assert_eq!(resp.status(), StatusCode::OK, "{path}");
+            let asked = upstream.received_requests().await.unwrap_or_default();
+            assert!(asked.is_empty(), "{path} asked the host: {asked:?}");
+        }
+    }
+    // A `q` with more parts than are checked is not sent at all.
+    let long = vec!["w"; super::Q_TERMS_MAX + 1].join("%20");
+    for endpoint in ["query", "autocomplete"] {
+        let path = format!("/nuget/v3/{endpoint}?q={long}");
+        let resp = send(&ctx.app, Method::GET, &path, "").await;
+        assert_eq!(resp.status(), StatusCode::OK, "{endpoint}");
+        let asked = upstream.received_requests().await.unwrap_or_default();
+        assert!(asked.is_empty(), "a long q asked the host: {asked:?}");
+    }
+    // The versions form names one package: an id that is not one is not sent either.
+    for id in [
+        "%22corp.lib%22",
+        "acme.tools.",
+        "x%20acme.tools",
+        "public%20pkg",
+    ] {
+        let path = format!("/nuget/v3/autocomplete?id={id}");
+        let resp = send(&ctx.app, Method::GET, &path, "").await;
+        assert_eq!(resp.status(), StatusCode::OK, "{path}");
+        let asked = upstream.received_requests().await.unwrap_or_default();
+        assert!(asked.is_empty(), "{path} asked the host: {asked:?}");
+    }
+    for path in [
+        "/nuget/v3/query?q=json",
+        "/nuget/v3/query?q=newtonsoft.json%20packageid:serilog",
+        "/nuget/v3/autocomplete?q=serilog",
+        "/nuget/v3/autocomplete?id=serilog",
+    ] {
+        let before = upstream.received_requests().await.unwrap_or_default().len();
+        let resp = send(&ctx.app, Method::GET, path, "").await;
+        assert_eq!(resp.status(), StatusCode::OK, "{path}");
+        let after = upstream.received_requests().await.unwrap_or_default().len();
+        assert_eq!(
+            after,
+            before + 1,
+            "{path} is a public search, asked of the host"
+        );
+    }
+}
+
+/// The parts of `q` checked are every run of id characters and every sequence of its segments;
+/// a `q` with too many of them is not split but kept local; a local search reads a leading
+/// `packageid:` or `id:` field as the id it names (#1330).
+#[test]
+fn q_terms_cover_every_id_a_query_can_hold() {
+    let terms = super::q_terms("packageid:\"a.b-c\" x_y").unwrap();
+    for expected in [
+        "packageid:\"a.b-c\" x_y",
+        "packageid",
+        "a.b-c",
+        "a.b",
+        "b-c",
+        "a",
+        "b",
+        "c",
+        "x_y",
+        "x",
+        "y",
+    ] {
+        assert!(terms.contains(&expected), "{expected}: {terms:?}");
+    }
+    assert!(!terms.contains(&""), "{terms:?}");
+    assert!(super::q_terms(&"a ".repeat(super::Q_TERMS_MAX + 1)).is_none());
+    assert!(super::q_terms(&"a.".repeat(super::Q_TERMS_MAX + 1)).is_none());
+    assert!(super::q_terms(&"a ".repeat(super::Q_TERMS_MAX)).is_some());
+    assert_eq!(super::local_query("PackageId:\"Corp.Lib\""), "Corp.Lib");
+    assert_eq!(super::local_query(" id:corp.lib "), "corp.lib");
+    assert_eq!(super::local_query("tags:corp"), "tags:corp");
+    assert_eq!(super::local_query("json"), "json");
+    assert_eq!(super::local_query(" \"corp.lib\" "), "corp.lib");
+}
+
+/// Turning the isolation off by its own setting leaves the others: with no internal namespaces a
+/// reserved id still stays local, and without an upstream nothing is sent at all (#1330).
+#[tokio::test]
+async fn each_rule_keeps_a_name_local_on_its_own() {
+    use wiremock::matchers::any;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let upstream = MockServer::builder().start().await;
+    Mock::given(any())
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({ "totalHits": 0, "data": [] })),
+        )
+        .mount(&upstream)
+        .await;
+    let uri = upstream.uri();
+    let ctx = create_test_context_with_config(move |cfg| {
+        cfg.nuget.enabled = true;
+        cfg.nuget.proxy = Some(uri.clone());
+        cfg.nuget.autocomplete = format!("{uri}/autocomplete");
+        cfg.nuget.search_service = format!("{uri}/query");
+        cfg.curation.internal_namespaces = Vec::new();
+        cfg.nuget.hosted_ids = vec!["acme.tools".to_string()];
+    });
+    let resp = send(
+        &ctx.app,
+        Method::GET,
+        "/nuget/v3/query?q=packageid:acme.tools",
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(upstream
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .is_empty());
+    let resp = send(
+        &ctx.app,
+        Method::GET,
+        "/nuget/v3/query?q=packageid:corp.lib",
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        upstream.received_requests().await.unwrap_or_default().len(),
+        1
+    );
+
+    let offline = create_test_context_with_config(|cfg| {
+        cfg.nuget.enabled = true;
+        cfg.nuget.proxy = None;
+    });
+    let resp = send(&offline.app, Method::GET, "/nuget/v3/query?q=json", "").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        upstream.received_requests().await.unwrap_or_default().len(),
+        1
+    );
 }

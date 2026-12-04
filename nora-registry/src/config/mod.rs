@@ -71,13 +71,10 @@ pub enum ConfigLoadError {
         #[source]
         source: std::io::Error,
     },
-    /// The config file (`NORA_CONFIG_PATH`, else `./config.toml`) is not valid TOML.
-    #[error("config file {path} contains invalid TOML: {source}")]
-    InvalidToml {
-        path: String,
-        #[source]
-        source: toml::de::Error,
-    },
+    /// The config file (`NORA_CONFIG_PATH`, else `./config.toml`) is not valid TOML. The
+    /// problem names the line and column without quoting the line (#1262).
+    #[error("config file {path} contains invalid TOML: {problem}")]
+    InvalidToml { path: String, problem: TomlProblem },
     /// An environment override has a value that cannot be applied.
     #[error("fatal env override error: {0}")]
     EnvOverride(String),
@@ -90,6 +87,66 @@ pub enum ConfigLoadError {
         .keys.join(", ")
     )]
     UnknownKeys { path: String, keys: Vec<String> },
+}
+
+/// Why a file is not a configuration, as it is reported: the line and column the parser
+/// stopped at and its message, never the line itself, which can hold a secret (the password of
+/// an upstream address). The message can quote a value (serde's `invalid type: string "…"`):
+/// the userinfo of every string of the file that the log filter would miss is masked in it.
+#[derive(Debug)]
+pub struct TomlProblem {
+    at: Option<(usize, usize)>,
+    message: String,
+}
+
+impl TomlProblem {
+    fn new(content: &str, error: &toml::de::Error) -> Self {
+        let at = error
+            .span()
+            .and_then(|span| content.get(..span.start))
+            .map(|before| {
+                let line = before.matches('\n').count() + 1;
+                let column = before.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+                (line, column)
+            });
+        let mask = crate::log_redact::KnownTexts::default();
+        mask.mask_also(
+            strings_of(content)
+                .iter()
+                .flat_map(|text| crate::url_userinfo::texts_the_filter_misses(text)),
+        );
+        Self {
+            at,
+            message: mask.redact_text(error.message()).into_owned(),
+        }
+    }
+}
+
+impl std::fmt::Display for TomlProblem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.at {
+            Some((line, column)) => write!(f, "line {line}, column {column}: {}", self.message),
+            None => f.write_str(&self.message),
+        }
+    }
+}
+
+/// Every string value of `content` read as TOML without the settings' types; none when it is
+/// not TOML (the parser's messages then quote no value).
+fn strings_of(content: &str) -> Vec<String> {
+    fn walk(value: &toml::Value, out: &mut Vec<String>) {
+        match value {
+            toml::Value::String(text) => out.push(text.clone()),
+            toml::Value::Array(values) => values.iter().for_each(|v| walk(v, out)),
+            toml::Value::Table(table) => table.values().for_each(|v| walk(v, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    if let Ok(table) = content.parse::<toml::Table>() {
+        table.values().for_each(|v| walk(v, &mut out));
+    }
+    out
 }
 
 /// The config file read from the working directory when `NORA_CONFIG_PATH` is unset.
@@ -377,6 +434,8 @@ pub struct Config {
     #[serde(default)]
     pub cpan: CpanConfig,
     #[serde(default)]
+    pub composer: ComposerConfig,
+    #[serde(default)]
     pub hf: HfConfig,
     #[serde(default)]
     pub helm: HelmConfig,
@@ -450,6 +509,7 @@ pub(crate) fn legacy_enable_var(rt: RegistryType) -> &'static str {
         RegistryType::Rpm => "NORA_RPM_ENABLED",
         RegistryType::Deb => "NORA_DEB_ENABLED",
         RegistryType::Cpan => "NORA_CPAN_ENABLED",
+        RegistryType::Composer => "NORA_COMPOSER_ENABLED",
         RegistryType::HuggingFace => "NORA_HF_ENABLED",
         RegistryType::Helm => "NORA_HELM_ENABLED",
         RegistryType::Apk => "NORA_APK_ENABLED",
@@ -483,7 +543,8 @@ pub(crate) fn release_date_check(rt: RegistryType) -> ReleaseDateCheck {
         | RegistryType::Helm
         | RegistryType::Apk
         | RegistryType::Github
-        | RegistryType::Hashicorp => ReleaseDateCheck::Dated,
+        | RegistryType::Hashicorp
+        | RegistryType::Composer => ReleaseDateCheck::Dated,
     }
 }
 
@@ -665,6 +726,7 @@ impl Config {
                 RegistryType::Rpm => self.rpm.enabled = on,
                 RegistryType::Deb => self.deb.enabled = on,
                 RegistryType::Cpan => self.cpan.enabled = on,
+                RegistryType::Composer => self.composer.enabled = on,
                 RegistryType::HuggingFace => self.hf.enabled = on,
                 RegistryType::Helm => self.helm.enabled = on,
                 RegistryType::Apk => self.apk.enabled = on,
@@ -724,6 +786,9 @@ impl Config {
         }
         if self.cpan.enabled {
             set.insert(RegistryType::Cpan);
+        }
+        if self.composer.enabled {
+            set.insert(RegistryType::Composer);
         }
         if self.hf.enabled {
             set.insert(RegistryType::HuggingFace);
@@ -794,6 +859,10 @@ impl Config {
             RegistryType::Rpm => self.rpm.enabled && !self.rpm.proxies.is_empty(),
             RegistryType::Deb => self.deb.enabled && !self.deb.proxies.is_empty(),
             RegistryType::Cpan => self.cpan.enabled && self.cpan.proxy.is_some(),
+            RegistryType::Composer => {
+                self.composer.enabled
+                    && (self.composer.proxy.is_some() || !self.composer.proxies.is_empty())
+            }
             RegistryType::HuggingFace => self.hf.enabled && self.hf.proxy.is_some(),
             RegistryType::Helm => self.helm.enabled && !self.helm.proxies.is_empty(),
             RegistryType::Apk => self.apk.enabled && !self.apk.proxies.is_empty(),
@@ -840,6 +909,7 @@ impl Config {
             // its handlers (quarantine gates proxy downloads).
             RegistryType::Raw => return QuarantineMode::Off,
             RegistryType::Cpan => self.curation.cpan.quarantine.as_ref(),
+            RegistryType::Composer => self.curation.composer.quarantine.as_ref(),
             // Hugging Face has no curation section and its handler no quarantine path
             // (files are kept by the digest the Hub names and checked on the way in), so
             // nothing in it enforces a quarantine; counting it would be the same phantom
@@ -967,6 +1037,24 @@ impl Config {
                 );
             }
         }
+        // Composer
+        if self.composer.proxy_auth.is_some() && std::env::var("NORA_COMPOSER_PROXY_AUTH").is_err()
+        {
+            tracing::warn!("Composer proxy credentials in config.toml are plaintext — consider NORA_COMPOSER_PROXY_AUTH env var");
+        }
+        for proxy in &self.composer.proxies {
+            if proxy.auth().is_some() && std::env::var("NORA_COMPOSER_PROXIES").is_err() {
+                tracing::warn!(
+                    url = %proxy.url(),
+                    "Composer upstream credentials in config.toml are plaintext — consider NORA_COMPOSER_PROXIES env var"
+                );
+            }
+        }
+        if self.composer.github_token.is_some()
+            && std::env::var("NORA_COMPOSER_GITHUB_TOKEN").is_err()
+        {
+            tracing::warn!("Composer GitHub token in config.toml is plaintext — consider NORA_COMPOSER_GITHUB_TOKEN env var");
+        }
         // Cargo
         if self.cargo.proxy_auth.is_some() && std::env::var("NORA_CARGO_PROXY_AUTH").is_err() {
             tracing::warn!("Cargo proxy credentials in config.toml are plaintext — consider NORA_CARGO_PROXY_AUTH env var");
@@ -996,18 +1084,101 @@ impl Config {
         }
     }
 
+    /// The upstream addresses configured for `reg`, as written: every one its proxy asks.
+    /// The match is exhaustive, so a new format has to say here where its upstreams are.
+    pub fn upstream_urls_of(&self, reg: RegistryType) -> Vec<String> {
+        match reg {
+            RegistryType::Docker => self
+                .docker
+                .upstreams
+                .iter()
+                .map(|u| u.url.clone())
+                .collect(),
+            RegistryType::Maven => self
+                .maven
+                .proxies
+                .iter()
+                .map(|p| p.url().to_string())
+                .collect(),
+            RegistryType::Npm => self
+                .npm
+                .upstream_urls()
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+            RegistryType::Cargo => self.cargo.proxy.clone().into_iter().collect(),
+            RegistryType::PyPI => self
+                .pypi
+                .upstreams()
+                .iter()
+                .map(|u| u.url().to_string())
+                .collect(),
+            RegistryType::Go => self.go.proxy.clone().into_iter().collect(),
+            RegistryType::Raw => vec![],
+            RegistryType::Gems => self.gems.proxy.clone().into_iter().collect(),
+            RegistryType::Terraform => self.terraform.proxy.clone().into_iter().collect(),
+            RegistryType::Ansible => self.ansible.proxy.clone().into_iter().collect(),
+            RegistryType::Nuget => self.nuget.proxy.clone().into_iter().collect(),
+            RegistryType::PubDart => self.pub_dart.proxy.clone().into_iter().collect(),
+            RegistryType::Conan => self.conan.proxy.clone().into_iter().collect(),
+            RegistryType::Rpm => self
+                .rpm
+                .proxies
+                .values()
+                .map(|p| p.url().to_string())
+                .collect(),
+            RegistryType::Deb => self
+                .deb
+                .proxies
+                .values()
+                .map(|p| p.url().to_string())
+                .collect(),
+            RegistryType::Cpan => self.cpan.proxy.clone().into_iter().collect(),
+            RegistryType::Composer => self
+                .composer
+                .upstreams()
+                .iter()
+                .map(|u| u.url().to_string())
+                .collect(),
+            RegistryType::HuggingFace => self.hf.proxy.clone().into_iter().collect(),
+            RegistryType::Github => vec![self.github.download_url.clone()],
+            RegistryType::Hashicorp => vec![self.hashicorp.download_url.clone()],
+            RegistryType::Helm => self
+                .helm
+                .proxies
+                .values()
+                .map(|p| p.url().to_string())
+                .collect(),
+            RegistryType::Apk => self
+                .apk
+                .proxies
+                .values()
+                .map(|p| p.url().to_string())
+                .collect(),
+        }
+    }
+
+    /// Every upstream address NORA may ask, as written: each format's
+    /// ([`Self::upstream_urls_of`]) and the NuGet search and autocomplete services.
+    pub fn every_upstream_url(&self) -> Vec<String> {
+        let mut urls: Vec<String> = RegistryType::all()
+            .iter()
+            .flat_map(|reg| self.upstream_urls_of(*reg))
+            .collect();
+        urls.push(self.nuget.search_service.clone());
+        urls.push(self.nuget.autocomplete.clone());
+        urls
+    }
+
     /// Collect all configured upstream hostnames for leak detection (#386).
     ///
     /// Returns `(registry_name, hostname)` pairs extracted from proxy URLs.
     /// Used once at startup to pre-compile substring searchers.
     pub fn upstream_hostnames(&self) -> Vec<(String, String)> {
+        // The host as written, read after the parser takes the userinfo out: a user is not a
+        // host to look for in served bodies, and must not be logged as one.
         let extract_host = |url: &str| -> Option<String> {
-            let without_scheme = url
-                .strip_prefix("https://")
-                .or_else(|| url.strip_prefix("http://"))
-                .unwrap_or(url);
-            let host = without_scheme.split('/').next()?;
-            let host = host.split(':').next()?;
+            let host = crate::url_userinfo::written_host(url)?;
             if host.is_empty() || host == "localhost" || host == "127.0.0.1" {
                 return None;
             }
@@ -1103,6 +1274,15 @@ impl Config {
         } else {
             result.extend(self.pypi.proxies.iter().map(|up| (pypi, up.url())));
         }
+
+        // Composer upstreams: every one, the single `proxy` included (borrowed, as for PyPI:
+        // `proxies` wins over the legacy `proxy`).
+        let composer = RegistryType::Composer.as_str();
+        if self.composer.proxies.is_empty() {
+            result.extend(self.composer.proxy.as_deref().map(|url| (composer, url)));
+        } else {
+            result.extend(self.composer.proxies.iter().map(|up| (composer, up.url())));
+        }
         result
     }
 
@@ -1196,6 +1376,15 @@ impl Config {
             if value == 0 {
                 errors.push(format!("{key} must not be 0"));
             }
+        }
+
+        // 1b. A zero revalidation ceiling would time out every request that has a stored copy:
+        // the copy would be served stale forever and never refreshed (#1230).
+        if self.terraform.revalidate_timeout == 0 {
+            errors.push(
+                "terraform.revalidate_timeout must not be 0: a stored copy would never be refreshed"
+                    .to_string(),
+            );
         }
 
         let keep_alive = self.server.keep_alive_timeout;
@@ -2065,7 +2254,7 @@ impl Config {
             let (cfg, unknown) =
                 parse_config(&content).map_err(|source| ConfigLoadError::InvalidToml {
                     path: config_path.clone(),
-                    source,
+                    problem: TomlProblem::new(&content, &source),
                 })?;
             refuse_hf_curation_keys(&config_path, &unknown)?;
             unknown_keys = surface_unknown_keys(&config_path, unknown, strict)?;
@@ -2079,7 +2268,7 @@ impl Config {
                     let (cfg, unknown) =
                         parse_config(&content).map_err(|source| ConfigLoadError::InvalidToml {
                             path: fallback.to_string(),
-                            source,
+                            problem: TomlProblem::new(&content, &source),
                         })?;
                     refuse_hf_curation_keys(fallback, &unknown)?;
                     unknown_keys = surface_unknown_keys(fallback, unknown, strict)?;
@@ -2113,18 +2302,42 @@ impl Config {
     }
 
     /// Validate: warnings are logged, errors reject the configuration.
+    ///
+    /// Each text is written with the userinfo of this configuration's upstreams masked: the
+    /// process's log filter learns it only once the configuration is accepted.
     fn checked(self) -> Result<Self, ConfigLoadError> {
         let (warnings, errors) = self.validate();
-        for w in &warnings {
+        let mask = self.userinfo_mask();
+        let masked = |text: String| mask.redact_text(&text).into_owned();
+        for w in warnings.into_iter().map(masked) {
             tracing::warn!("Config validation: {}", w);
         }
         if !errors.is_empty() {
+            let errors: Vec<String> = errors.into_iter().map(masked).collect();
             for e in &errors {
                 tracing::error!("Config validation: {}", e);
             }
             return Err(ConfigLoadError::Invalid(errors));
         }
         Ok(self)
+    }
+
+    /// The userinfo of the configured upstreams that the log filter cannot find by reading a
+    /// URL ([`crate::url_userinfo::texts_the_filter_misses`]): what the process masks in every
+    /// output once this configuration is read.
+    pub fn userinfo_the_filter_misses(&self) -> Vec<String> {
+        self.every_upstream_url()
+            .iter()
+            .flat_map(|url| crate::url_userinfo::texts_the_filter_misses(url))
+            .collect()
+    }
+
+    /// A mask of [`Self::userinfo_the_filter_misses`], for what is written before the process
+    /// learns it.
+    fn userinfo_mask(&self) -> crate::log_redact::KnownTexts {
+        let mask = crate::log_redact::KnownTexts::default();
+        mask.mask_also(self.userinfo_the_filter_misses());
+        mask
     }
 
     /// The configuration file `NORA_CONFIG_PATH` names; `None` reads `config.toml` of the
@@ -2170,8 +2383,13 @@ impl Config {
             None => Config::default(),
             Some(content) => {
                 // one path for both sources, so neither can skip the unknown-key check
-                let (config, unknown) = parse_config(&content)
-                    .map_err(|e| format!("Invalid TOML in {}: {}", path, e))?;
+                let (config, unknown) = parse_config(&content).map_err(|e| {
+                    format!(
+                        "Invalid TOML in {}: {}",
+                        path,
+                        TomlProblem::new(&content, &e)
+                    )
+                })?;
                 // As at start: `[curation.hf]` is refused, not ignored as an unknown key.
                 refuse_hf_curation_keys(&path, &unknown)
                     .map_err(|e| format!("Reload refused: {}", e))?;
@@ -2186,7 +2404,8 @@ impl Config {
         config.apply_enabled_registries(&set);
         let (_, errors) = config.validate();
         if !errors.is_empty() {
-            return Err(format!("Validation errors: {}", errors.join("; ")));
+            let text = format!("Validation errors: {}", errors.join("; "));
+            return Err(config.userinfo_mask().redact_text(&text).into_owned());
         }
         Ok(config)
     }
@@ -2224,6 +2443,7 @@ impl Config {
         self.rpm.apply_env_overrides();
         self.deb.apply_env_overrides();
         self.cpan.apply_env_overrides();
+        self.composer.apply_env_overrides();
         self.hf.apply_env_overrides();
         self.helm.apply_env_overrides();
         self.apk.apply_env_overrides();

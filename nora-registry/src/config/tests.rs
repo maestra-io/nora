@@ -239,8 +239,8 @@ fn test_rate_limit_default() {
     assert_eq!(config.auth_burst, 5);
     assert_eq!(config.upload_rps, 200);
     assert_eq!(config.upload_burst, 500);
-    assert_eq!(config.general_rps, 100);
-    assert_eq!(config.general_burst, 200);
+    assert_eq!(config.general_rps, 5000);
+    assert_eq!(config.general_burst, 50000);
 }
 
 // NORA_RATE_LIMIT_*_RPS/_BURST reach the config unchanged, also far
@@ -522,6 +522,7 @@ fn test_config_default() {
     assert_eq!(config.auth.htpasswd_file, "users.htpasswd");
     assert_eq!(config.auth.token_storage, "data/tokens");
     assert!(!config.cpan.enabled, "CPAN defaults to disabled");
+    assert!(!config.composer.enabled, "Composer defaults to disabled");
     assert!(!config.hf.enabled, "Hugging Face defaults to disabled");
 }
 
@@ -635,6 +636,18 @@ fn test_audit_rotation_defaults_toml_and_env() {
     assert_eq!(config.audit.max_size_mb, 7);
     assert_eq!(config.audit.max_files, 3);
     assert!(typo.unwrap_err().contains("NORA_AUDIT_MAX_SIZE_MB"));
+}
+
+/// Fork defaults where upstream's differ (both from the file and from `Default`):
+/// `[storage] answer_timeout_secs` 30 (upstream 10), `docker.head_tag_rate_limited_as_404`
+/// false (upstream true).
+#[test]
+fn fork_defaults_for_answer_timeout_and_head_tag_404() {
+    let config: Config = toml::from_str("[storage]\nmode = \"local\"").unwrap();
+    for config in [config, Config::default()] {
+        assert_eq!(config.storage.answer_timeout_secs, 30);
+        assert!(!config.docker.head_tag_rate_limited_as_404);
+    }
 }
 
 #[test]
@@ -1055,6 +1068,32 @@ fn test_s3_default_url() {
     assert_eq!(config.storage.s3_url, "http://127.0.0.1:9000");
 }
 
+/// The Terraform revalidation ceiling: 5 s by default, below the 10 s Terraform waits for a
+/// mirror request (#1230); `NORA_TF_REVALIDATE_TIMEOUT` sets it; a zero is refused, since every
+/// request with a stored copy would time out at once and the copy never be refreshed.
+#[test]
+fn terraform_revalidate_timeout_default_env_and_zero() {
+    let _lock = env_lock();
+    let config = Config::default();
+    assert_eq!(config.terraform.revalidate_timeout, 5);
+    let mut config = Config::default();
+    std::env::set_var("NORA_TF_REVALIDATE_TIMEOUT", "3");
+    let applied = config.apply_env_overrides();
+    std::env::remove_var("NORA_TF_REVALIDATE_TIMEOUT");
+    applied.unwrap();
+    assert_eq!(config.terraform.revalidate_timeout, 3);
+    let (_, errors) = config.validate();
+    assert!(errors.is_empty(), "{errors:?}");
+    config.terraform.revalidate_timeout = 0;
+    let (_, errors) = config.validate();
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("terraform.revalidate_timeout")),
+        "{errors:?}"
+    );
+}
+
 #[test]
 fn test_env_override_npm() {
     let _lock = env_lock();
@@ -1268,6 +1307,7 @@ fn test_serde_defaults_match_default_impl() {
     assert_serde_default_eq_default::<RpmConfig>("rpm");
     assert_serde_default_eq_default::<DebConfig>("deb");
     assert_serde_default_eq_default::<CpanConfig>("cpan");
+    assert_serde_default_eq_default::<ComposerConfig>("composer");
     assert_serde_default_eq_default::<HfConfig>("hf");
     assert_serde_default_eq_default::<SigningConfig>("signing");
 
@@ -1641,6 +1681,10 @@ fn known_keys_are_not_listed() {
             proxy_auth = "u:p"  # secret
             [cpan]
             proxy_auth = "u:p"  # secret
+            [composer]
+            proxy_auth = "u:p"  # secret
+            github_token = "t"  # secret
+            proxies = [{ url = "https://composer.example", auth = "u:p" }]  # secret
             [rpm.proxies]
             fedora = { url = "https://rpm.example", auth = "u:p" }  # secret
         "#;
@@ -2635,6 +2679,7 @@ fn docker_problems(
         .iter()
         .enumerate()
         .map(|(i, (prefix, masks))| DockerUpstream {
+            metadata_ttl: None,
             trust_upstream_dates: false,
             date_token_file: None,
             token_hosts: Vec::new(),
@@ -2667,6 +2712,7 @@ fn docker_namespaces_are_refused_unless_every_name_has_one_owner() {
         (&[(Some("team-?"), &[])],                         "matched literally"),
         (&[(None, &["v*"])],                               "reserved"),
         (&[(None, &["blob*"])],                            "reserved"),
+        (&[(Some("_"), &[])],                              "not an image name segment"),
     ];
     for (entries, want) in refused {
         let (_, errors) = docker_problems(entries, allow, &[]);
@@ -2708,6 +2754,61 @@ fn docker_namespaces_are_refused_unless_every_name_has_one_owner() {
         let (_, errors) = docker_problems(entries, allow, &[]);
         assert!(errors.is_empty(), "{entries:?}: {errors:?}");
     }
+}
+
+/// `_` holds the images pushed under a registry host or prefix: an upstream's copies may not
+/// be stored there, whether its namespace is set or derived from its url.
+#[test]
+fn docker_namespace_of_pushes_under_a_host_is_refused_to_an_upstream() {
+    let _lock = crate::test_env::env_lock();
+    let mut config = Config::default();
+    config.docker.upstreams = vec![DockerUpstream {
+        url: "https://r0.example".to_string(),
+        auth: None,
+        auth_env: None,
+        namespace: Some("_".to_string()),
+        prefix: None,
+        namespaces: Vec::new(),
+        trust_upstream_dates: false,
+        date_token_file: None,
+        token_hosts: Vec::new(),
+        metadata_ttl: None,
+    }];
+    let (_, errors) = config.validate();
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("images pushed under a registry host or prefix")),
+        "{errors:?}"
+    );
+    config.docker.upstreams[0].namespace = Some("r0".to_string());
+    let (_, errors) = config.validate();
+    assert!(!errors.iter().any(|e| e.contains("docker")), "{errors:?}");
+}
+
+/// #1271: a namespace with no dot is a namespace like any other — derived from a host
+/// (`http://harbor:5000`) or given explicitly, the config does not refuse it.
+#[test]
+fn a_dotless_docker_namespace_is_accepted() {
+    let _lock = crate::test_env::env_lock();
+    let mut config = Config::default();
+    config.docker.upstreams = vec![DockerUpstream {
+        url: "http://harbor:5000".to_string(),
+        auth: None,
+        auth_env: None,
+        namespace: None,
+        prefix: None,
+        namespaces: Vec::new(),
+        trust_upstream_dates: false,
+        date_token_file: None,
+        token_hosts: Vec::new(),
+        metadata_ttl: None,
+    }];
+    let (_, errors) = config.validate();
+    assert!(!errors.iter().any(|e| e.contains("docker")), "{errors:?}");
+    config.docker.upstreams[0].namespace = Some("harbor".to_string());
+    let (_, errors) = config.validate();
+    assert!(!errors.iter().any(|e| e.contains("docker")), "{errors:?}");
 }
 
 /// #1188 warnings: deny with only bound upstreams is not a deny-everything trap; every entry
@@ -3582,6 +3683,7 @@ fn test_any_quarantine_active_false_when_global_fully_overridden_off() {
         &mut config.curation.rpm,
         &mut config.curation.deb,
         &mut config.curation.cpan,
+        &mut config.curation.composer,
         &mut config.curation.helm,
         &mut config.curation.apk,
         &mut config.curation.github,
@@ -3799,6 +3901,7 @@ fn the_release_date_check_of_every_registry() {
         (RegistryType::Rpm, NoNameOrDate),
         (RegistryType::Deb, Dated),
         (RegistryType::Cpan, NoDate),
+        (RegistryType::Composer, Dated),
         (RegistryType::HuggingFace, NoDate),
         (RegistryType::Helm, Dated),
         (RegistryType::Apk, Dated),
@@ -3833,6 +3936,8 @@ fn proxy_forms() -> Vec<(RegistryType, &'static str, fn(&mut Config))> {
         (RegistryType::Rpm, "[rpm]\nenabled = true\n[rpm.proxies]\nfedora = \"https://repo.example.com/fedora\"\n", none),
         (RegistryType::Deb, "[deb]\nenabled = true\n[deb.proxies]\ndebian = \"https://deb.debian.org/debian\"\n", none),
         (RegistryType::Cpan, "[cpan]\nenabled = true\nproxy = \"https://www.cpan.org\"\n", none),
+        (RegistryType::Composer, "[composer]\nenabled = true\nproxy = \"https://repo.packagist.org\"\n", |c| c.composer.proxies.clear()),
+        (RegistryType::Composer, "[composer]\nenabled = true\nproxies = [\"https://repo.packagist.org\"]\n", |c| c.composer.proxy = None),
         (RegistryType::Helm, "[helm]\nenabled = true\n[helm.proxies]\njetstack = \"https://charts.jetstack.io\"\n", none),
         (RegistryType::Apk, "[apk]\nenabled = true\n[apk.proxies]\nalpine = \"https://dl-cdn.alpinelinux.org/alpine\"\n", none),
         (RegistryType::Github, "[github]\nenabled = true\n", none),
@@ -3858,6 +3963,9 @@ fn make_hosted(rt: RegistryType, c: &mut Config) {
         RegistryType::Rpm => (c.rpm.enabled, c.rpm.proxies) = (true, Default::default()),
         RegistryType::Deb => (c.deb.enabled, c.deb.proxies) = (true, Default::default()),
         RegistryType::Cpan => (c.cpan.enabled, c.cpan.proxy) = (true, None),
+        RegistryType::Composer => {
+            (c.composer.enabled, c.composer.proxy, c.composer.proxies) = (true, None, vec![])
+        }
         RegistryType::Raw => c.raw.enabled = true,
         RegistryType::HuggingFace => (c.hf.enabled, c.hf.proxy) = (true, None),
         RegistryType::Helm => (c.helm.enabled, c.helm.proxies) = (true, Default::default()),
@@ -3887,6 +3995,7 @@ fn make_disabled(rt: RegistryType, c: &mut Config) {
         RegistryType::Rpm => c.rpm.enabled = false,
         RegistryType::Deb => c.deb.enabled = false,
         RegistryType::Cpan => c.cpan.enabled = false,
+        RegistryType::Composer => c.composer.enabled = false,
         RegistryType::Raw => c.raw.enabled = false,
         RegistryType::HuggingFace => c.hf.enabled = false,
         RegistryType::Helm => c.helm.enabled = false,
@@ -4304,6 +4413,7 @@ fn curation_env_name(rt: RegistryType) -> Option<&'static str> {
         RegistryType::Rpm => Some("RPM"),
         RegistryType::Deb => Some("DEB"),
         RegistryType::Cpan => Some("CPAN"),
+        RegistryType::Composer => Some("COMPOSER"),
         RegistryType::HuggingFace => None,
         RegistryType::Helm => Some("HELM"),
         RegistryType::Apk => Some("APK"),
@@ -5452,6 +5562,7 @@ fn test_storage_config_debug_redacts_credentials() {
         s3_anonymous: false,
         gcs_service_account_path: None,
         gcs_base_url: None,
+        answer_timeout_secs: 10,
     };
     let debug_output = format!("{:?}", config);
     assert!(
@@ -5894,4 +6005,66 @@ fn quarantine_exempt_needs_a_reason_and_an_exact_repository() {
         toml::from_str::<Config>(&toml).is_err(),
         "a misspelt key is refused"
     );
+}
+
+#[allow(clippy::unwrap_used)]
+mod reload_userinfo_tests {
+    use super::Config;
+
+    /// A reload (SIGHUP) of a file that is not TOML, or that the settings cannot be read from,
+    /// says where without the line, and no value it quotes shows its userinfo.
+    #[test]
+    fn a_reload_of_a_broken_file_shows_no_userinfo() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        for password in ["s3cr3t", "pa ss", "pa %73s"] {
+            for text in [
+                format!("[npm]\nproxy = \"https://ci-bot:{password}@mirror.example/npm\" oops\n"),
+                format!("[server]\nport = \"https://ci-bot:{password}@mirror.example/npm\"\n"),
+            ] {
+                std::fs::write(&path, &text).unwrap();
+                let error = Config::try_load_from(Some(path.to_str().unwrap().to_string()))
+                    .expect_err("broken file");
+                assert!(error.contains("line 2, column"), "{text}: {error}");
+                for secret in ["ci-bot", password, "pa%20ss", "pa%20%73s"] {
+                    assert!(!error.contains(secret), "{text}: shows {secret}: {error}");
+                }
+            }
+        }
+    }
+}
+
+/// Fork: the config.toml the chart renders from ci/maestra-values.yaml (the mirror of the live
+/// values; CI checks the copy against `helm template`, see maestra/scripts/maestra-config.sh)
+/// loads through the real loader with unknown keys refused and passes validation: a key the
+/// chart writes that no setting reads, or a value this build refuses, fails here before deploy.
+#[test]
+fn the_chart_renders_a_config_the_loader_accepts() {
+    let _lock = env_lock();
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../maestra/charts/nora/ci/maestra-config.toml"
+    );
+    // The deployment fills every `auth_env` the file names from a secret.
+    let text = std::fs::read_to_string(path).unwrap();
+    let auth_envs: Vec<&str> = text
+        .lines()
+        .filter_map(|l| l.strip_prefix("auth_env = \""))
+        .filter_map(|l| l.strip_suffix('"'))
+        .collect();
+    for name in &auth_envs {
+        std::env::set_var(name, "user:placeholder");
+    }
+    let loaded = Config::load_from(Some(path.to_string()), NO_FALLBACK, true);
+    for name in &auth_envs {
+        std::env::remove_var(name);
+    }
+    let (config, unknown) = loaded.unwrap_or_else(|e| panic!("{path}: {e}"));
+    assert!(unknown.is_empty(), "{unknown:?}");
+    // Not an empty file loaded as defaults.
+    assert_eq!(
+        config.server.public_url.as_deref(),
+        Some("https://packages.maestra.io")
+    );
+    assert_eq!(config.storage.mode, StorageMode::S3);
 }

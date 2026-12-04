@@ -170,6 +170,20 @@ fn meta_key(id_lower: &str) -> String {
     format!("{META_PREFIX}{id_lower}.json")
 }
 
+/// Fork: whether `id_lower` has a state document (it was pushed here). Once it has, only the
+/// versions the document names are served, so `nora import` refuses a version of it rather
+/// than store one that no route answers.
+pub(crate) async fn has_state_document(
+    storage: &Storage,
+    id_lower: &str,
+) -> Result<bool, StorageError> {
+    match storage.get(&meta_key(id_lower)).await {
+        Ok(_) => Ok(true),
+        Err(StorageError::NotFound) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 #[derive(Debug, PartialEq)]
 enum LoadError {
     /// Storage did not answer: transient, retry.
@@ -432,15 +446,12 @@ pub(crate) async fn repo_summary(state: &AppState) -> Option<Vec<(String, usize,
                 let published = pkg
                     .versions
                     .iter()
-                    .filter_map(|v| chrono::DateTime::parse_from_rfc3339(&v.published).ok());
+                    .filter_map(|v| crate::datetime::parse_rfc3339_relaxed(&v.published));
                 (
                     id.clone(),
                     pkg.versions.len(),
                     pkg.versions.iter().map(|v| v.package_size).sum(),
-                    published
-                        .map(|t| t.timestamp().max(0) as u64)
-                        .max()
-                        .unwrap_or(0),
+                    published.map(|t| t.unix().max(0) as u64).max().unwrap_or(0),
                 )
             })
             .collect(),
@@ -869,7 +880,7 @@ async fn store(
     let entry = HostedVersion {
         version: version.clone(),
         listed: true,
-        published: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        published: crate::datetime::UtcTime::now().rfc3339_secs(),
         semver2,
         package_size: size,
         authors: spec.authors,
@@ -1326,12 +1337,12 @@ async fn registration_leaf(
     }
     match lookup(&state, &id_lower).await {
         Lookup::NotHosted => {
-            super::registration_leaf(
+            Box::pin(super::registration_leaf(
                 State(state),
                 headers,
                 Path((id, leaf_name)),
                 super::HIVE_SEMVER2,
-            )
+            ))
             .await
         }
         Lookup::Unavailable => unavailable(),
@@ -1536,6 +1547,8 @@ pub(super) struct HostedSearchParams {
     sem_ver_level: Option<String>,
     #[serde(rename = "packageType")]
     package_type: Option<String>,
+    /// A target framework filter, passed on to the upstream as the upstream handler takes it.
+    framework: Option<String>,
     /// Autocomplete version-enumeration mode (`?id=`).
     id: Option<String>,
 }
@@ -1546,7 +1559,8 @@ pub(super) async fn search_query(
     Query(p): Query<HostedSearchParams>,
     raw: RawQuery,
 ) -> Response {
-    merged_search(state, headers, p, raw, false).await
+    // Boxed: the merged search holds the upstream search and the imported-id check (#1210).
+    Box::pin(merged_search(state, headers, p, raw, false)).await
 }
 
 pub(super) async fn autocomplete_query(
@@ -1555,20 +1569,25 @@ pub(super) async fn autocomplete_query(
     Query(p): Query<HostedSearchParams>,
     raw: RawQuery,
 ) -> Response {
-    merged_search(state, headers, p, raw, true).await
+    // Boxed: the merged search holds the upstream search and the imported-id check (#1210).
+    Box::pin(merged_search(state, headers, p, raw, true)).await
 }
 
+/// The upstream handlers, which send a host only the protocol's parameters, rebuilt from
+/// `params` (#1329): the window below is shifted through `skip`/`take` there.
 async fn upstream_search(
     state: AppState,
     headers: HeaderMap,
     params: SearchParams,
-    raw: RawQuery,
+    raw: Option<String>,
     names: bool,
 ) -> Response {
+    // The raw query only keeps a request naming an internal ID local; the host is sent the
+    // rebuilt parameters.
     if names {
-        super::autocomplete_query(State(state), Query(params), raw).await
+        super::autocomplete_query(State(state), Query(params), RawQuery(raw)).await
     } else {
-        super::search_query(State(state), headers, Query(params), raw).await
+        super::search_query(State(state), headers, Query(params), RawQuery(raw)).await
     }
 }
 
@@ -1588,18 +1607,31 @@ async fn merged_search(
         prerelease: p.prerelease,
         sem_ver_level: p.sem_ver_level.clone(),
         id: p.id.clone(),
+        package_type: p.package_type.clone(),
+        framework: p.framework.clone(),
     };
 
     // Autocomplete `?id=`: versions of one package, never package IDs.
     if let (true, Some(id)) = (names, p.id.as_deref()) {
         let id_lower = id.to_lowercase();
         return match lookup(&state, &id_lower).await {
-            // An internal ID never goes upstream: an imported one answers from its
-            // records, any other has no versions.
-            Lookup::NotHosted if super::search_names_internal(&state, &id_lower) => {
+            // An internal ID never goes upstream, nor an imported one (#1210): an imported one
+            // answers from its records, any other has no versions. Records that cannot be
+            // listed send nothing upstream (#1355).
+            Lookup::NotHosted => {
                 let Some(records) = super::hosted_versions(&state.storage, &id_lower).await else {
                     return unavailable();
                 };
+                if !records.hosted() && !super::search_names_internal(&state, &id_lower) {
+                    return upstream_search(
+                        state,
+                        headers,
+                        upstream_params(p.skip, p.take),
+                        raw.0.clone(),
+                        names,
+                    )
+                    .await;
+                }
                 let versions: Vec<&String> = records
                     .listed()
                     .iter()
@@ -1613,9 +1645,6 @@ async fn merged_search(
                         .to_string()
                         .into_bytes(),
                 )
-            }
-            Lookup::NotHosted => {
-                upstream_search(state, headers, upstream_params(p.skip, p.take), raw, names).await
             }
             Lookup::Unavailable => unavailable(),
             Lookup::Hosted(pkg) => {
@@ -1666,7 +1695,14 @@ async fn merged_search(
         return with_json(merge_page(&hosted_ids, page, &Value::Null, 0));
     }
     if hits.is_empty() {
-        return upstream_search(state, headers, upstream_params(p.skip, p.take), raw, names).await;
+        return upstream_search(
+            state,
+            headers,
+            upstream_params(p.skip, p.take),
+            raw.0.clone(),
+            names,
+        )
+        .await;
     }
 
     // Paging over hosted ++ upstream: hosted rows fill the front, upstream gets the
@@ -1675,12 +1711,11 @@ async fn merged_search(
     let up_take = take - page.len();
     // take=0 is not honoured by every upstream; ask for one row and drop it.
     let ask = up_take.max(1);
-    let qs = with_paging(raw.0.as_deref().unwrap_or(""), up_skip, ask);
     let resp = upstream_search(
         state,
         headers,
         upstream_params(Some(up_skip), Some(ask)),
-        RawQuery(Some(qs)),
+        raw.0,
         names,
     )
     .await;
@@ -1715,21 +1750,6 @@ async fn hosted_name_matches(state: &AppState, q: &str) -> bool {
     index(state)
         .await
         .is_ok_and(|map| map.read().keys().any(|id| id.contains(q.as_str())))
-}
-
-/// Replace `skip`/`take` in a raw query string, keeping every other pair verbatim.
-fn with_paging(raw: &str, skip: usize, take: usize) -> String {
-    let mut pairs: Vec<String> = raw
-        .split('&')
-        .filter(|kv| {
-            let k = kv.split('=').next().unwrap_or("");
-            !kv.is_empty() && !k.eq_ignore_ascii_case("skip") && !k.eq_ignore_ascii_case("take")
-        })
-        .map(str::to_string)
-        .collect();
-    pairs.push(format!("skip={skip}"));
-    pairs.push(format!("take={take}"));
-    pairs.join("&")
 }
 
 /// One response page: `page` (hosted rows already sliced) then up to `up_take` upstream
@@ -1893,20 +1913,21 @@ fn is_pr_version(version: &str) -> bool {
 /// (by publish time) of the ID. `days == 0` disables expiry. Anything else is kept.
 fn expired_pr_versions(
     versions: &[HostedVersion],
-    now: chrono::DateTime<chrono::Utc>,
+    now: crate::datetime::UtcTime,
     days: u32,
     keep_last: u32,
 ) -> Vec<String> {
     if days == 0 {
         return Vec::new();
     }
-    let cutoff = now - chrono::Duration::days(i64::from(days));
+    let cutoff = crate::datetime::UtcTime::from_unix(
+        now.unix() - i64::from(days) * 86_400,
+        now.subsec_nanos(),
+    )
+    .unwrap_or(crate::datetime::UtcTime::EPOCH);
     // An unparsable timestamp counts as new: never delete on a guess.
-    let published = |v: &HostedVersion| {
-        chrono::DateTime::parse_from_rfc3339(&v.published)
-            .map(|t| t.with_timezone(&chrono::Utc))
-            .unwrap_or(now)
-    };
+    let published =
+        |v: &HostedVersion| crate::datetime::parse_rfc3339_relaxed(&v.published).unwrap_or(now);
     let mut pr: Vec<&HostedVersion> = versions
         .iter()
         .filter(|v| is_pr_version(&v.version))
@@ -1988,8 +2009,8 @@ pub(crate) async fn run_retention(state: &AppState, dry_run: bool) -> RetentionS
     ids.dedup();
 
     let cfg = &state.config.nuget;
-    let now = chrono::Utc::now();
-    let now_secs = u64::try_from(now.timestamp()).unwrap_or(0);
+    let now = crate::datetime::UtcTime::now();
+    let now_secs = u64::try_from(now.unix()).unwrap_or(0);
     let mut changed = false;
     for id in ids {
         let lock = state.publish_lock(&meta_key(&id));
@@ -2372,9 +2393,9 @@ async fn version_from_blobs(
             spec.id
         )));
     }
-    let published = chrono::DateTime::from_timestamp(nupkg.modified as i64, 0)
-        .unwrap_or_default()
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let published = crate::datetime::UtcTime::from_unix(nupkg.modified as i64, 0)
+        .unwrap_or(crate::datetime::UtcTime::EPOCH)
+        .rfc3339_secs();
     let v = HostedVersion {
         listed: true,
         version,
@@ -2452,8 +2473,16 @@ struct Nuspec {
     raw: String,
 }
 
-/// Read the single root-level `.nuspec` out of a `.nupkg` (a zip) and parse it.
-fn parse_nupkg(data: impl Read + Seek) -> Result<Nuspec, String> {
+/// Read the single root-level `.nuspec` out of a `.nupkg` (a zip) and parse it. The id and
+/// version are the ones NuGet reads (#1210): the archive and the manifest go through the reader
+/// `nora import` uses first, and a package it refuses, or reads as another id or version than
+/// this parse, is refused (one rule for a push and an import).
+fn parse_nupkg(mut data: impl Read + Seek) -> Result<Nuspec, String> {
+    let identity = super::root_nuspec(&mut data)
+        .and_then(|nuspec| super::parse_nuspec(&nuspec))
+        .map_err(|e| format!("package refused: {e}"))?;
+    data.rewind()
+        .map_err(|e| format!("cannot reread package: {e}"))?;
     let mut zip = zip::ZipArchive::new(data)
         .map_err(|e| format!("package is not a valid zip archive: {e}"))?;
     let names: Vec<String> = zip
@@ -2480,6 +2509,14 @@ fn parse_nupkg(data: impl Read + Seek) -> Result<Nuspec, String> {
         return Err(format!("{name} exceeds {MAX_NUSPEC_BYTES} bytes"));
     }
     let mut spec = parse_nuspec(&raw)?;
+    // The import reader gives the version normalized; the same version is the same key.
+    let key = crate::curation::nuget_version_key;
+    if spec.id != identity.id || key(&spec.version) != key(&identity.version) {
+        return Err(format!(
+            "package refused: NuGet reads it as {} {}, the manifest names {} {}",
+            identity.id, identity.version, spec.id, spec.version
+        ));
+    }
     spec.raw = raw;
     Ok(spec)
 }
@@ -2925,6 +2962,66 @@ mod tests {
         assert!(parse_nuspec("<package><metadata><id>A</id>").is_err());
     }
 
+    /// The push path reads a package's identity as NuGet does, as `nora import` does (#1210, run
+    /// on upstream's corpus `testdata/nuget/identity`): every file is refused or read as the id and
+    /// version NuGet reads, and every file upstream lists as ambiguous is refused. A manifest is
+    /// pushed as the one root `.nuspec` of an archive.
+    #[test]
+    fn a_pushed_package_identity_is_the_one_nuget_reads_or_none() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/nuget/identity");
+        let tsv = std::fs::read_to_string(dir.join("expected.tsv")).unwrap();
+        let pushed = |name: &str| {
+            let data = if name.starts_with('z') {
+                std::fs::read(dir.join(format!("nupkg/{name}.nupkg"))).unwrap()
+            } else {
+                let xml = std::fs::read_to_string(dir.join(format!("nuspec/{name}.nuspec")));
+                // A manifest that is not UTF-8 is refused by the push path's reader anyway.
+                let Ok(xml) = xml else { return None };
+                test_support::zip(&[("Corp.A.nuspec", xml.as_str())])
+            };
+            // The version as NuGet's reader normalizes it, as `expected.tsv` records it.
+            parse_nupkg(std::io::Cursor::new(data)).ok().map(|spec| {
+                let version = normalize_version(&spec.version).map_or(spec.version, |v| v.0);
+                (spec.id, version)
+            })
+        };
+        let mut read = 0;
+        for line in tsv.lines().filter(|l| !l.starts_with('#')) {
+            let (name, nuget) = line.split_once('\t').unwrap();
+            let nuget = nuget.strip_prefix('[').map(|rest| {
+                let (id, rest) = rest.split_once("]|").unwrap();
+                (id.to_string(), rest.split('|').next().unwrap().to_string())
+            });
+            if let Some(nora) = pushed(name) {
+                read += 1;
+                assert_eq!(Some(&nora), nuget.as_ref(), "{name}");
+            }
+        }
+        assert!(read >= 10, "{read}");
+        for name in [
+            "04-two-metadata",
+            "05-two-id",
+            "06-id-other-ns",
+            "18-two-version",
+            "19-metadata-other-ns-first",
+            "21-id-own-xmlns",
+            "23-metadata-prefixed-root-default-other",
+            "30-metadata-after-xmetadata-ns-same",
+            "37-empty-other-metadata-first",
+            "38-doctype-plain",
+            "39-other-metadata-after",
+            "40-root-undeclared-prefix",
+            "z13-percent-slash",
+            "z17-percent-ext",
+            "z21-body-into-directory",
+            "z22-percent-upper-ext",
+            "z23-entries-more",
+            "z24-zip64-neighbour",
+        ] {
+            assert_eq!(pushed(name), None, "{name}");
+        }
+    }
+
     #[test]
     fn parse_nupkg_requires_exactly_one_root_nuspec() {
         let zip = |entries: &[(&str, &str)]| std::io::Cursor::new(test_support::zip(entries));
@@ -2994,15 +3091,6 @@ mod tests {
     }
 
     #[test]
-    fn with_paging_replaces_only_skip_and_take() {
-        assert_eq!(
-            with_paging("q=a%20b&skip=5&Take=20&semVerLevel=2.0.0", 0, 3),
-            "q=a%20b&semVerLevel=2.0.0&skip=0&take=3"
-        );
-        assert_eq!(with_paging("", 1, 2), "skip=1&take=2");
-    }
-
-    #[test]
     fn merge_page_drops_upstream_namesakes_and_counts_both() {
         let hits = vec![json!({"id": "Maestra.A"}), json!({"id": "Maestra.B"})];
         let upstream =
@@ -3052,11 +3140,34 @@ mod tests {
         assert!(!in_scope(&scoped, "vscode"));
     }
 
+    /// A hosted version's `published` is written and read as under chrono (#1282): RFC 3339 to
+    /// the second with `Z`, and a record an earlier release stored reads back to its instant.
+    #[test]
+    fn published_is_spelled_and_read_as_before() {
+        let at = crate::datetime::UtcTime::from_unix(1_700_000_000, 987_654_321).unwrap();
+        assert_eq!(at.rfc3339_secs(), "2023-11-14T22:13:20Z");
+        let epoch = crate::datetime::UtcTime::EPOCH;
+        assert_eq!(epoch.rfc3339_secs(), "1970-01-01T00:00:00Z");
+        for stored in [
+            "2023-11-14T22:13:20Z",
+            "2023-11-14T22:13:20+00:00",
+            "2023-11-14T23:13:20+01:00",
+        ] {
+            assert_eq!(
+                crate::datetime::parse_rfc3339_relaxed(stored).map(|t| t.unix()),
+                Some(1_700_000_000),
+                "{stored}"
+            );
+        }
+    }
+
     #[test]
     fn pr_retention_keeps_young_and_newest_pr_versions_only() {
-        let now = chrono::Utc::now();
+        let now = crate::datetime::UtcTime::now();
         let ago = |d: i64| {
-            (now - chrono::Duration::days(d)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+            crate::datetime::UtcTime::from_unix(now.unix() - d * 86_400, 0)
+                .unwrap()
+                .rfc3339_secs()
         };
         let v = |version: &str, days: i64| HostedVersion {
             version: version.into(),
@@ -4245,6 +4356,76 @@ Jd74nq6dNCjpWG4drIsyhqX+
         assert_eq!(push(&ctx.app, &imp[1], &h).await, StatusCode::OK);
     }
 
+    /// Fork (review gap): an ID with both a state document (a push) and `nora import` records
+    /// of a version imported after it: restore, the flat container, the registration and search
+    /// answer the same set of versions, the document's.
+    #[tokio::test]
+    async fn an_id_pushed_then_imported_answers_one_set_of_versions() {
+        use super::test_support::nupkg_with_payload;
+        let ctx = create_test_context_with_anonymous_read_and_config(&[("ci", "secret")], |cfg| {
+            cfg.nuget.enabled = true;
+            cfg.nuget.proxy = Some("http://127.0.0.1:1".to_string());
+            cfg.nuget.proxy_timeout = 1;
+            cfg.nuget.metadata_proxy_timeout = 1;
+            cfg.nuget.hosted_ids = vec!["Imp.Lib".to_string()];
+        });
+        let st = &ctx.state.storage;
+        let write = ctx
+            .state
+            .tokens
+            .as_ref()
+            .unwrap()
+            .create_token("ci", 1, None, crate::tokens::Role::Write)
+            .await
+            .unwrap();
+        let pushed = nupkg_with_payload("Imp.Lib", "1.0.0", "", "pushed-A");
+        assert_eq!(
+            push(&ctx.app, &pushed, &[("X-NuGet-ApiKey", write.as_str())]).await,
+            StatusCode::CREATED
+        );
+        assert!(st.stat("nuget/hosted-meta/imp.lib.json").await.is_some());
+        // Then `nora import` brings 2.0.0 (import/transfer.rs writes, in its order).
+        let imported = nupkg_with_payload("Imp.Lib", "2.0.0", "", "imp-B");
+        let key = crate::registry::nuget::package_key("Imp.Lib", "2.0.0").unwrap();
+        let pkg =
+            crate::registry::nuget::imported_package(&key, std::io::Cursor::new(imported.clone()))
+                .unwrap();
+        st.put(&pkg.marker_key, b"").await.unwrap();
+        st.put(&key, &imported).await.unwrap();
+        st.put(&pkg.nuspec_key, &pkg.nuspec).await.unwrap();
+        st.put(&pkg.record_key, &pkg.record).await.unwrap();
+        crate::registry::nuget::hosted::refresh(&ctx.state).await;
+
+        let url = |v: &str| format!("/nuget/v3/flatcontainer/imp.lib/{v}/imp.lib.{v}.nupkg");
+        let one = serde_json::json!(["1.0.0"]);
+        // The state document decides: 2.0.0 is in no answer (`nora import` now refuses to
+        // store it: transfer::tests::an_import_into_a_pushed_nuget_id_is_refused).
+        let (s, idx) = get_json(&ctx.app, "/nuget/v3/flatcontainer/imp.lib/index.json").await;
+        assert_eq!((s, &idx["versions"]), (StatusCode::OK, &one));
+        assert_eq!(
+            get_bytes(&ctx.app, &url("1.0.0")).await,
+            (StatusCode::OK, pushed)
+        );
+        assert_eq!(
+            get_bytes(&ctx.app, &url("2.0.0")).await.0,
+            StatusCode::NOT_FOUND
+        );
+        let (s, reg) = get_json(&ctx.app, "/nuget/v3/registration/imp.lib/index.json").await;
+        assert_eq!(s, StatusCode::OK);
+        let listed: Vec<&str> = reg["items"][0]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| l["catalogEntry"]["version"].as_str().unwrap())
+            .collect();
+        assert_eq!(listed, ["1.0.0"]);
+        let (s, found) = get_json(&ctx.app, "/nuget/v3/query?q=imp.lib").await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(found["totalHits"], 1);
+        assert_eq!(found["data"][0]["version"], "1.0.0");
+        assert_eq!(found["data"][0]["versions"].as_array().unwrap().len(), 1);
+    }
+
     /// A version brought in by `nora import` alone (records, no state document) can be
     /// unlisted: its imported versions are carried into a document first, as a push does.
     #[tokio::test]
@@ -4348,10 +4529,7 @@ Jd74nq6dNCjpWG4drIsyhqX+
             serde_json::from_slice(&ctx.state.storage.get(&key).await.unwrap()).unwrap();
         for v in doc["versions"].as_array_mut().unwrap() {
             if let Some((_, d)) = days.iter().find(|(ver, _)| v["version"] == *ver) {
-                v["published"] = Value::from(
-                    (chrono::Utc::now() - chrono::Duration::days(*d))
-                        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-                );
+                v["published"] = Value::from(crate::datetime::ago((*d) * 86_400).rfc3339_secs());
             }
         }
         ctx.state

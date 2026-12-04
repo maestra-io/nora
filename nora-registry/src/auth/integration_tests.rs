@@ -77,13 +77,19 @@ async fn test_docker_v2_ignores_anonymous_read() {
 
 // --- #778: anonymous Docker pull via the `docker_anon_pull` opt-in ---
 
-/// docker_anon_pull=true: the `GET /v2/` ping is served anonymously
-/// (200, no challenge) so the Docker client proceeds without credentials.
+/// docker_anon_pull=true: the anonymous `GET /v2/` ping is a Bearer challenge naming the
+/// token service, not 200 (#1226): answered 200 it told docker no credentials were wanted,
+/// so docker never sent the ones `docker login` stored and push failed. An anonymous
+/// client follows the challenge to a pull token (auth::docker_token).
 #[tokio::test]
-async fn test_docker_anon_pull_allows_v2_ping() {
+async fn test_docker_anon_pull_ping_points_at_the_token_service() {
     let ctx = create_test_context_with_docker_anon_pull(&[("admin", "secret")]);
     let response = send(&ctx.app, Method::GET, "/v2/", "").await;
-    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let challenge = response.headers()[axum::http::header::WWW_AUTHENTICATE]
+        .to_str()
+        .unwrap();
+    assert!(challenge.starts_with("Bearer realm="), "{challenge}");
 }
 
 /// docker_anon_pull=true: an anonymous manifest read passes the auth
@@ -1565,6 +1571,52 @@ async fn test_read_token_may_post_npm_audit() {
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
 }
 
+/// `composer audit` POSTs its query with the read token it installs with, as npm does: the
+/// write-method gates let it through on Bearer and Basic, and an upload with that token is still
+/// refused.
+#[tokio::test]
+async fn test_read_token_may_post_composer_audit() {
+    let ctx = create_test_context_with_auth(&[("admin", "secret")]);
+    let token = ctx
+        .state
+        .tokens
+        .as_ref()
+        .unwrap()
+        .create_token("ci", 30, None, crate::tokens::Role::Read)
+        .await
+        .unwrap();
+    let bearer = format!("Bearer {token}");
+    let basic = format!("Basic {}", STANDARD.encode(format!("ci:{token}")));
+    for path in [
+        "/composer/api/security-advisories",
+        "/composer/api/security-advisories/",
+    ] {
+        for header_val in [&bearer, &basic] {
+            let response = send_with_headers(
+                &ctx.app,
+                Method::POST,
+                path,
+                vec![("authorization", header_val)],
+                b"packages[]=acme/lib".to_vec(),
+            )
+            .await;
+            assert_ne!(response.status(), StatusCode::FORBIDDEN, "{path}");
+            assert_ne!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
+        }
+    }
+    for header_val in [&bearer, &basic] {
+        let response = send_with_headers(
+            &ctx.app,
+            Method::POST,
+            "/composer/packages/upload/acme/lib/1.0.0",
+            vec![("authorization", header_val)],
+            b"{}".to_vec(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+}
+
 #[tokio::test]
 async fn test_auth_anonymous_read() {
     let ctx = create_test_context_with_anonymous_read(&[("admin", "secret")]);
@@ -2105,32 +2157,27 @@ async fn web_surface_challenge_is_typed_text() {
     }
 }
 
-/// A084: `public` becomes `private`; every other directive and header stays.
+/// A084: `public` becomes `private`; every other directive a private cache uses stays.
+/// (The fork's `privatize_cache_control` gave way to upstream's `shared_cache` rewrite, which
+/// also drops `s-maxage` and folds several fields into one.)
 #[test]
 fn privatize_cache_control_swaps_only_public() {
-    use axum::http::{header, HeaderMap, HeaderValue};
     let run = |values: &[&str]| {
-        let mut h = HeaderMap::new();
-        for v in values {
-            h.append(header::CACHE_CONTROL, HeaderValue::from_str(v).unwrap());
-        }
-        super::privatize_cache_control(&mut h);
-        h.get_all(header::CACHE_CONTROL)
-            .iter()
-            .map(|v| v.to_str().unwrap().to_string())
-            .collect::<Vec<_>>()
+        let (fallback, built) =
+            crate::shared_cache::private_cache_control(values.iter().map(|s| Some(*s)));
+        built.unwrap_or_else(|| fallback.to_string())
     };
     assert_eq!(
         run(&["public, max-age=60, must-revalidate"]),
-        ["private, max-age=60, must-revalidate"]
+        "private, max-age=60, must-revalidate"
     );
     assert_eq!(
         run(&["max-age=31536000,PUBLIC, immutable"]),
-        ["max-age=31536000, private, immutable"]
+        "private, max-age=31536000, immutable"
     );
-    assert_eq!(run(&["no-cache"]), ["no-cache"]);
-    assert_eq!(run(&["public", "max-age=5"]), ["private", "max-age=5"]);
-    assert!(run(&[]).is_empty());
+    assert_eq!(run(&["no-cache"]), "private, no-cache");
+    assert_eq!(run(&["public", "max-age=5"]), "private, max-age=5");
+    assert_eq!(run(&[]), "private");
 }
 
 /// B30: every token-route reply carries credentials or their listing and is never
@@ -2173,7 +2220,8 @@ async fn token_route_replies_are_not_stored() {
     )
     .await;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
-    assert_eq!(response.headers()["cache-control"], "no-store");
+    // `shared_cache_policy` (GHSA-x5jx-6r5j-hjj9) adds `private` to an authenticated answer.
+    assert_eq!(response.headers()["cache-control"], "private, no-store");
 }
 
 /// B05: a token-route body is capped at 16 KiB before the handler reads it, not at

@@ -14,7 +14,8 @@ use crate::auth::{enforce_namespace_scope, NamespaceAuthority};
 use crate::circuit_breaker::BreakerScope;
 use crate::config::UpstreamAuth;
 use crate::registry::{
-    method_not_allowed, proxy_fetch, proxy_fetch_artifact, CacheDuty, ProxyBody, UpstreamMiss,
+    method_not_allowed, proxy_fetch_artifact_on_429, proxy_fetch_on_429, CacheDuty, On429,
+    ProxyBody, UpstreamMiss,
 };
 use crate::registry_type::RegistryType;
 use crate::storage::StorageError;
@@ -44,6 +45,43 @@ use std::time::Duration;
 /// that GC/retention/UI browse walk as strings.
 pub(crate) fn storage_key(path: &str) -> String {
     format!("maven/{path}")
+}
+
+/// Whether a request path (as decoded) holds only what a Maven coordinate and its file name
+/// hold, as the same string in the upstream URL. Maven's version rule bans `\ / : " < > | ? *`
+/// and nothing else (`maven-model-builder` `DefaultModelValidator`, `ILLEGAL_VERSION_CHARS`), so
+/// every other printable ASCII byte is a version byte (`1.0@vendor`, `1.0~rc1`), with four
+/// exceptions the upstream would read as another coordinate than the one curation checked:
+/// space and `#` (trimmed, cut at), `%` (decoded again upstream: `%2e%2e` is `..`) and `;` (a path
+/// parameter a Java upstream strips). Control bytes, `?` and `\` (a `/` to the URL parser) are
+/// out with the Maven-illegal bytes.
+fn is_maven_path(path: &str) -> bool {
+    path.bytes().all(|b| {
+        b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'.' | b'-'
+                    | b'_'
+                    | b'+'
+                    | b'~'
+                    | b'/'
+                    | b'@'
+                    | b'!'
+                    | b'$'
+                    | b'&'
+                    | b'\''
+                    | b'('
+                    | b')'
+                    | b','
+                    | b'='
+                    | b'['
+                    | b']'
+                    | b'^'
+                    | b'{'
+                    | b'}'
+                    | b'`'
+            )
+    })
 }
 
 pub fn routes() -> Router<AppState> {
@@ -146,6 +184,57 @@ fn checksum_suffix(path: &str) -> Option<&'static str> {
         .into_iter()
         .find(|suffix| path.ends_with(suffix))
         .map(|suffix| &suffix[1..])
+}
+
+/// A stored file of one Maven version, read from its storage key
+/// `maven/<group path>/<artifact>/<version>/<file>` (#1291).
+///
+/// The key is split from its end: the file is the last segment, the version and the artifact
+/// the two before it, the group everything else. So `com/example/lib/1.0-SNAPSHOT/2.0/x.jar` is
+/// a file of version `2.0` of `com.example.lib:1.0-SNAPSHOT` and never one of version
+/// `1.0-SNAPSHOT` of `com.example:lib`. A `maven-metadata.xml` document is no version's file: its
+/// path alone does not tell whose document it is (a SNAPSHOT version's, or an artifact's that
+/// shares the directory).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MavenVersionFile<'k> {
+    pub(crate) group_path: &'k str,
+    pub(crate) artifact_id: &'k str,
+    pub(crate) version: &'k str,
+    pub(crate) file: &'k str,
+}
+
+impl<'k> MavenVersionFile<'k> {
+    pub(crate) fn parse(key: &'k str) -> Option<Self> {
+        let mut segments = key.strip_prefix("maven/")?.rsplitn(4, '/');
+        let file = segments.next()?;
+        let version = segments.next()?;
+        let artifact_id = segments.next()?;
+        let group_path = segments.next()?;
+        if [group_path, artifact_id, version, file]
+            .iter()
+            .any(|segment| segment.is_empty())
+            || is_metadata_document(file)
+        {
+            return None;
+        }
+        Some(Self {
+            group_path,
+            artifact_id,
+            version,
+            file,
+        })
+    }
+
+    /// Whether this is a file of `artifact_id` in group `group_path`.
+    pub(crate) fn of_artifact(&self, group_path: &str, artifact_id: &str) -> bool {
+        self.group_path == group_path && self.artifact_id == artifact_id
+    }
+}
+
+/// A `maven-metadata.xml` document or one of its checksums. An artifact whose id starts with
+/// `maven-metadata` (`maven-metadata-tools-1.0.jar`) is an artifact like any other.
+fn is_metadata_document(file: &str) -> bool {
+    file == "maven-metadata.xml" || file.starts_with("maven-metadata.xml.")
 }
 
 /// The artifacts a `maven-metadata.xml` path can belong to. maven-resolver writes metadata at
@@ -302,9 +391,7 @@ async fn last_modified(
         .get(header::LAST_MODIFIED)
         .ok_or(DateMiss::Missing)?;
     let lm = lm.to_str().map_err(|_| DateMiss::Parse)?;
-    chrono::DateTime::parse_from_rfc2822(lm)
-        .map(|at| at.timestamp())
-        .map_err(|_| DateMiss::Parse)
+    crate::datetime::parse_rfc2822_to_unix(lm).ok_or(DateMiss::Parse)
 }
 
 /// Upload timestamp of a GAV from the Central search API, read through
@@ -334,7 +421,7 @@ async fn central_search_date(
         .map_err(|e| match e {
             super::ProxyError::NotFound => DateMiss::NotFound,
             super::ProxyError::Timeout(_) => DateMiss::Timeout,
-            super::ProxyError::RateLimited(_) => DateMiss::Status(429),
+            super::ProxyError::Throttled(_) => DateMiss::Status(429),
             super::ProxyError::Upstream(status) | super::ProxyError::Denied(status, _) => {
                 DateMiss::Status(status)
             }
@@ -600,12 +687,9 @@ async fn download(
 ) -> Response {
     let key = storage_key(&path);
     // A path with an empty segment names another artifact's file and must not reach
-    // curation, storage or an upstream (which may normalise it to that artifact). So does a
-    // byte the upstream URL parser strips or reads as a delimiter (control, space, `#`, `?`):
-    // curation would judge one GAV and the upstream serve another.
-    if !crate::validation::is_url_path_stable(&path)
-        || crate::validation::validate_storage_key(&key).is_err()
-    {
+    // curation, storage or an upstream (which may normalise it to that artifact). Nor may one
+    // with a byte the upstream URL drops or cuts at (`%09`, `%3F`): see `is_maven_path`.
+    if !is_maven_path(&path) || crate::validation::validate_storage_key(&key).is_err() {
         tracing::debug!(path = %path.escape_debug(), "Maven: invalid path");
         return (StatusCode::BAD_REQUEST, "Invalid path").into_response();
     }
@@ -846,6 +930,12 @@ async fn download(
     } else {
         (None, None)
     };
+    // A stored copy whose bytes fail their pin is not a cache miss: it is answered fail-closed, no
+    // upstream is asked and the copy is not replaced by upstream bytes (GHSA-x5jx-6r5j-hjj9). The
+    // immutable read above fails closed the same way (no Maven copy carries proxy provenance).
+    if let Some(e @ crate::storage::StorageError::IntegrityViolation) = &read_failure {
+        return crate::registry::local_copy_unreadable("maven", &key, e);
+    }
 
     // maven-metadata.xml and SNAPSHOT artifacts are MUTABLE (rewritten as versions deploy); a
     // proxied mutable path must be revalidated against upstream unless within a positive
@@ -1005,29 +1095,37 @@ async fn download(
 
         let auth = proxy.auth().map(UpstreamAuth::Basic);
         let scope = BreakerScope::upstream(RegistryType::Maven, proxy.url());
+        // #1325: an upstream 429 is a rate limit (429 + Retry-After, window kept), not a failure.
+        let on_429 = if state.config.maven.upstream_429_retryable {
+            On429::RateLimited
+        } else {
+            On429::NotFound
+        };
         // maven-metadata.xml is small and merged in memory; an artifact above
         // `server.stream_threshold_mb` is spooled to disk, as NuGet/npm/PyPI files are:
         // buffered whole, a jar over `proxy_max_buffered_mb` (awssdk bundle, 641 MB) was refused.
         let fetched = if metadata_request.is_some() {
-            proxy_fetch(
+            proxy_fetch_on_429(
                 &state.http_client,
                 &url,
                 Duration::from_secs(state.config.maven.proxy_timeout),
                 auth,
                 &state.circuit_breaker,
                 scope,
+                on_429,
             )
             .await
             .map(|data| (ProxyBody::Mem(Bytes::from(data)), CacheDuty::owed()))
         } else {
-            proxy_fetch_artifact(
+            proxy_fetch_artifact_on_429(
                 &state,
+                &state.http_client,
                 &key,
                 "maven",
-                &url,
-                state.config.maven.proxy_timeout,
+                (&url, state.config.maven.proxy_timeout),
                 auth,
                 scope,
+                on_429,
             )
             .await
         };
@@ -1134,7 +1232,8 @@ async fn download(
                 if fetched {
                     let (state, key, body) = (state.clone(), key.clone(), data.clone());
                     let immutable = !is_mutable_maven_path(&path);
-                    tokio::spawn(async move {
+                    let writes = state.cache_writes.clone();
+                    writes.spawn("maven", async move {
                         match body.cache(&state, &key, immutable).await {
                             Ok(true) => state.repo_index.invalidate("maven"),
                             Ok(false) => {}
@@ -1252,7 +1351,12 @@ async fn upload(
     user: Option<Extension<crate::auth::AuthenticatedUser>>,
     body: axum::body::Body,
 ) -> Response {
-    if !path.is_ascii() || path.contains("..") || path.contains('\0') || path.starts_with('/') {
+    if !path.is_ascii()
+        || path.contains("..")
+        || path.contains('\0')
+        || path.starts_with('/')
+        || !is_maven_path(&path)
+    {
         return (StatusCode::BAD_REQUEST, "Invalid path").into_response();
     }
     // An empty segment (`com//x`, `x.jar/`) would name another artifact's file: refuse it
@@ -1326,10 +1430,11 @@ async fn upload(
             // Client uploading a checksum: the stored value is always the server's own, the
             // client's is only compared with it (A017).
             // The lock of the artifact's upload: the comparison and the rollback below
-            // see one upload, never half of a concurrent one.
-            let lock = state.publish_lock(&format!(
-                "maven/{}/{}/maven-metadata.xml",
-                coords.group_path, coords.artifact_id
+            // see one upload, never half of a concurrent one, and the checksum never lands
+            // between the deletions of a version retention is removing (#1298).
+            let lock = state.publish_lock(&artifact_metadata_lock_key(
+                &coords.group_path,
+                &coords.artifact_id,
             ));
             let _guard = lock.lock().await;
             // `deployed`: the checksum was stored with the artifact's upload, so a mismatch is
@@ -1387,10 +1492,8 @@ async fn upload(
             // Lock on metadata key to serialize all uploads for the same artifact.
             // This prevents TOCTOU races on both immutability checks and
             // maven-metadata.xml generation (read-list-generate-write cycle).
-            let metadata_lock_key = format!(
-                "maven/{}/{}/maven-metadata.xml",
-                coords.group_path, coords.artifact_id
-            );
+            let metadata_lock_key =
+                artifact_metadata_lock_key(&coords.group_path, &coords.artifact_id);
             let lock = state.publish_lock(&metadata_lock_key);
             let _guard = lock.lock().await;
             // And the file's own lock, which a proxy fill of the same file takes around its
@@ -1448,7 +1551,22 @@ async fn upload(
             StatusCode::CREATED.into_response()
         }
 
-        MavenPathKind::ArtifactMeta { filename, .. } => {
+        MavenPathKind::ArtifactMeta {
+            filename,
+            group_path,
+            artifact_id,
+        } => {
+            // A version-level document (`g/a/1.0-SNAPSHOT/maven-metadata.xml`) is deployed under
+            // the lock of its artifact's document: retention reconciles it under that same lock
+            // (#1281), so a deploy and the removal of a retired version's document never interleave.
+            let owner_lock =
+                version_document_owner(&group_path, &artifact_id).map(|(group, artifact)| {
+                    state.publish_lock(&artifact_metadata_lock_key(group, artifact))
+                });
+            let _owner_guard = match &owner_lock {
+                Some(lock) => Some(lock.lock().await),
+                None => None,
+            };
             let server_managed = if filename == "maven-metadata.xml" {
                 classify_metadata_level(&body) == Some(MavenMetadataLevel::Artifact)
             } else if let Some(metadata_key) = metadata_document_key(&key) {
@@ -1478,6 +1596,7 @@ async fn upload(
             match state.storage.put(&key, &body).await {
                 Ok(()) => {
                     state.metrics.record_upload("maven");
+                    state.repo_index.invalidate("maven");
                     StatusCode::CREATED.into_response()
                 }
                 Err(e) => {
@@ -1805,23 +1924,25 @@ async fn stored_artifact_versions(
     group_path: &str,
     artifact_id: &str,
 ) -> Result<BTreeSet<String>, StorageError> {
+    stored_versions(&state.storage, group_path, artifact_id).await
+}
+
+/// The versions of an artifact that hold at least one file of their own (see
+/// [`MavenVersionFile`]): a key of another artifact nested under a version directory, or a
+/// `maven-metadata*` document left there, does not make that version stored (#1291).
+async fn stored_versions(
+    storage: &crate::storage::Storage,
+    group_path: &str,
+    artifact_id: &str,
+) -> Result<BTreeSet<String>, StorageError> {
     let prefix = format!("maven/{}/{}/", group_path, artifact_id);
-    let keys = state.storage.list(&prefix).await?;
-    let mut versions = BTreeSet::new();
-
-    for key in &keys {
-        let relative = match key.strip_prefix(&prefix) {
-            Some(relative) => relative,
-            None => continue,
-        };
-        if let Some(version) = relative.split('/').next() {
-            if !version.is_empty() && !version.starts_with("maven-metadata") {
-                versions.insert(version.to_string());
-            }
-        }
-    }
-
-    Ok(versions)
+    let keys = storage.list(&prefix).await?;
+    Ok(keys
+        .iter()
+        .filter_map(|key| MavenVersionFile::parse(key))
+        .filter(|file| file.of_artifact(group_path, artifact_id))
+        .map(|file| file.version.to_string())
+        .collect())
 }
 
 fn merge_artifact_metadata(
@@ -1909,6 +2030,20 @@ async fn merge_and_cache_proxy_metadata(
     // upload path locks the artifact's `maven-metadata.xml` key; locking the document key here
     // — identical for artifact-level metadata — keeps `publish_lock serializes all writes to the
     // same artifact path` intact on the proxy path too (#886). Held across the writes below.
+    //
+    // A SNAPSHOT version's document (`g/a/1.0-SNAPSHOT/maven-metadata.xml`) is also written
+    // under the lock of its artifact's document, the lock its deploy takes and retention's
+    // removal of a retired version's document holds (#1281): the document and its checksums
+    // are written whole or removed whole, never a checksum left without its document (#1291).
+    // The path may be the artifact-level document of `g.a:1.0-SNAPSHOT` too, so the document's
+    // own lock is held as well. The artifact's lock is taken first: every holder of two of these
+    // locks takes the shorter path first, so no two wait on each other.
+    let owner_lock = version_document_owner(group_path, artifact_id)
+        .map(|(group, artifact)| state.publish_lock(&artifact_metadata_lock_key(group, artifact)));
+    let _owner_guard = match &owner_lock {
+        Some(lock) => Some(lock.lock().await),
+        None => None,
+    };
     let lock = state.publish_lock(&key);
     let _guard = lock.lock().await;
 
@@ -1947,10 +2082,186 @@ async fn merge_and_cache_proxy_metadata(
             tracing::warn!(key = %key, error = %error, "maven: failed to cache metadata");
         } else {
             compute_and_store_checksums(&state.storage, &key, &data).await;
+            state.repo_index.invalidate("maven");
         }
     }
 
     data
+}
+
+/// The key of an artifact's `maven-metadata.xml`: the lock every write of the artifact takes
+/// (its file deploys, its document's deploy, retention's reconciliation of it).
+pub(crate) fn artifact_metadata_lock_key(group_path: &str, artifact_id: &str) -> String {
+    format!("maven/{group_path}/{artifact_id}/maven-metadata.xml")
+}
+
+/// The artifact a version-level `maven-metadata.xml` belongs to: a path `g/a/1.0-SNAPSHOT/`
+/// reads as artifact `g/a` (the `ArtifactMeta` of a version has `artifact_id` = its version).
+/// Only a SNAPSHOT has a version-level document, so any other path has no owner.
+fn version_document_owner<'a>(
+    group_path: &'a str,
+    artifact_id: &str,
+) -> Option<(&'a str, &'a str)> {
+    if is_snapshot(artifact_id) {
+        group_path.rsplit_once('/')
+    } else {
+        None
+    }
+}
+
+/// The `<version>` a document declares as its own, read from the top level only: an artifact's
+/// document lists versions under `<versioning>`, and has no `<version>` of its own.
+fn top_level_version(data: &[u8]) -> Option<String> {
+    if classify_metadata_level(data) != Some(MavenMetadataLevel::Version) {
+        return None;
+    }
+    let mut reader = Reader::from_reader(data);
+    reader.config_mut().trim_text(true);
+    let mut depth = 0usize;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(element)) => {
+                if depth == 1 && element.local_name().as_ref() == b"version" {
+                    let text = reader.read_text(element.name()).ok()?.decode().ok()?;
+                    return quick_xml::escape::unescape(&text)
+                        .ok()
+                        .map(|v| v.into_owned());
+                }
+                depth += 1;
+            }
+            Ok(Event::End(_)) => depth = depth.saturating_sub(1),
+            Ok(Event::Eof) | Err(_) => return None,
+            _ => {}
+        }
+    }
+}
+
+/// Remove a retired SNAPSHOT's version-level `maven-metadata.xml` and its checksums (#1281).
+///
+/// The document is part of the version only when retention has taken the version's files and
+/// nothing deployed since keeps a file in the version directory, and when its own `<version>` is
+/// that version: a directory of an artifact-level document of another artifact (`g:a` and
+/// `g.a:1.0-SNAPSHOT` share one) keeps it. A file in a nested directory belongs to another
+/// coordinate and does not count. Nothing is removed for a non-SNAPSHOT version.
+///
+/// The caller holds the artifact's `publish_lock` (see [`artifact_metadata_lock_key`]), the lock
+/// a deploy of this document takes, so the directory check and the removal see no deploy between.
+pub(crate) async fn reconcile_version_metadata_after_retention(
+    storage: &crate::storage::Storage,
+    group_path: &str,
+    artifact_id: &str,
+    version: &str,
+) -> Result<(), MetadataReconcileError> {
+    if !is_snapshot(version) {
+        return Ok(());
+    }
+    let dir = format!("maven/{group_path}/{artifact_id}/{version}/");
+    let keys = storage.list(&dir).await?;
+    let direct: Vec<&String> = keys
+        .iter()
+        .filter(|key| {
+            key.strip_prefix(&dir)
+                .is_some_and(|rest| !rest.contains('/'))
+        })
+        .collect();
+    let own_file = |key: &&String| {
+        MavenVersionFile::parse(key).is_some_and(|file| {
+            file.of_artifact(group_path, artifact_id) && file.version == version
+        })
+    };
+    if direct.iter().any(own_file) {
+        return Ok(());
+    }
+    let document_key = format!("{dir}maven-metadata.xml");
+    let current = match storage.get(&document_key).await {
+        Ok(data) => data,
+        Err(StorageError::NotFound) => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    if top_level_version(&current).as_deref() != Some(version) {
+        return Ok(());
+    }
+    for key in direct {
+        match storage.delete(key).await {
+            Ok(()) | Err(StorageError::NotFound) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+/// Why retention could not bring an artifact's `maven-metadata.xml` back in line with storage.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum MetadataReconcileError {
+    #[error("storage: {0}")]
+    Storage(#[from] StorageError),
+    #[error("the stored document is not artifact-level maven-metadata.xml")]
+    NotArtifactMetadata,
+}
+
+/// Remove from an artifact's stored `maven-metadata.xml` the `retired` versions retention
+/// deleted (#1281). Every other version stays, including those a hosted+proxy read merged in
+/// from an upstream (#885): rebuilding the document from storage alone would drop them.
+///
+/// A retired version that holds a key again (deployed between the deletion and this call)
+/// stays listed. A `<latest>` or `<release>` that named a removed version is re-pointed at the
+/// highest version left (`<release>`: the highest that is not a SNAPSHOT). A document left
+/// with no version is deleted together with its checksums. Nothing is written when no listed
+/// version was removed.
+///
+/// The caller holds the `publish_lock` of the document key, the lock uploads and proxy merges
+/// of this artifact take.
+pub(crate) async fn reconcile_metadata_after_retention(
+    storage: &crate::storage::Storage,
+    group_path: &str,
+    artifact_id: &str,
+    retired: &BTreeSet<String>,
+) -> Result<(), MetadataReconcileError> {
+    let key = format!("maven/{group_path}/{artifact_id}/maven-metadata.xml");
+    let current = match storage.get(&key).await {
+        Ok(data) => data,
+        Err(StorageError::NotFound) => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    let mut metadata =
+        parse_artifact_metadata(&current).ok_or(MetadataReconcileError::NotArtifactMetadata)?;
+    let stored = stored_versions(storage, group_path, artifact_id).await?;
+    let removed = |version: &String| retired.contains(version) && !stored.contains(version);
+    if !metadata.versions.iter().any(removed) {
+        return Ok(());
+    }
+    metadata.versions.retain(|version| !removed(version));
+
+    if metadata.versions.is_empty() {
+        for suffix in ["", ".md5", ".sha1", ".sha256", ".sha512"] {
+            match storage.delete(&format!("{key}{suffix}")).await {
+                Ok(()) | Err(StorageError::NotFound) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        return Ok(());
+    }
+
+    let mut sorted = metadata.versions.clone();
+    sort_maven_versions(&mut sorted);
+    if metadata.latest.as_ref().is_none_or(removed) {
+        metadata.latest = sorted.last().cloned();
+    }
+    if metadata.release.as_ref().is_none_or(removed) {
+        metadata.release = sorted.iter().rev().find(|v| !is_snapshot(v)).cloned();
+    }
+    let last_updated = crate::datetime::UtcTime::now().maven_last_updated();
+    let xml = generate_metadata_xml_with_versioning(
+        &group_path.replace('/', "."),
+        artifact_id,
+        &metadata.versions,
+        metadata.latest.as_deref().unwrap_or(""),
+        metadata.release.as_deref().unwrap_or(""),
+        Some(&last_updated),
+    );
+    storage.put(&key, xml.as_bytes()).await?;
+    compute_and_store_checksums(storage, &key, xml.as_bytes()).await;
+    Ok(())
 }
 
 async fn update_artifact_metadata(state: &AppState, group_path: &str, artifact_id: &str) {
@@ -1976,7 +2287,7 @@ async fn update_artifact_metadata(state: &AppState, group_path: &str, artifact_i
         tracing::warn!(key = %metadata_key, error = %e, "maven: stored metadata unreadable, regenerating it from the stored versions");
     }
     let group_id_dotted = group_path.replace('/', ".");
-    let last_updated = chrono::Utc::now().format("%Y%m%d%H%M%S").to_string();
+    let last_updated = crate::datetime::UtcTime::now().maven_last_updated();
     let xml = merge_artifact_metadata(
         &group_id_dotted,
         artifact_id,
@@ -2031,7 +2342,7 @@ fn generate_metadata_xml_with_versioning(
     let last_updated = match last_updated {
         Some(last_updated) => last_updated,
         None => {
-            generated_last_updated = chrono::Utc::now().format("%Y%m%d%H%M%S").to_string();
+            generated_last_updated = crate::datetime::UtcTime::now().maven_last_updated();
             &generated_last_updated
         }
     };
@@ -2155,3 +2466,10 @@ mod per_maven_resolver;
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod maven_version_metadata_identity;
+
+#[cfg(test)]
+mod url_fold;
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod stored_copy_fails_pin_tests;

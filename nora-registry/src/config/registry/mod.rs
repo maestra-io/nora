@@ -140,6 +140,7 @@ mod repo_proxy_tests {
 mod ansible;
 mod apk;
 mod cargo;
+mod composer;
 mod conan;
 mod cpan;
 mod deb;
@@ -161,6 +162,8 @@ mod terraform;
 
 pub use self::ansible::AnsibleConfig;
 pub use self::cargo::CargoConfig;
+#[allow(unused_imports)]
+pub use self::composer::{ComposerConfig, ComposerProxy, ComposerProxyEntry};
 pub use self::conan::ConanConfig;
 pub use self::cpan::CpanConfig;
 pub use self::deb::DebConfig;
@@ -170,7 +173,7 @@ pub(in crate::config) use self::docker::RESERVED_DOCKER_SEGMENTS;
 #[allow(unused_imports)]
 pub use self::docker::{
     extract_docker_namespace, is_docker_hub_host, DateSource, DefaultAction, DockerConfig,
-    DockerUpstream, QuarantineExempt,
+    DockerUpstream, QuarantineExempt, QUALIFIED_PUSH_ROOT,
 };
 pub use self::gems::GemsConfig;
 pub use self::github::GithubConfig;

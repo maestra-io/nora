@@ -23,6 +23,7 @@ fn upstream(namespace: &str, prefix: Option<&str>) -> DockerUpstream {
         namespace: Some(namespace.into()),
         prefix: prefix.map(String::from),
         namespaces: Vec::new(),
+        metadata_ttl: None,
     }
 }
 

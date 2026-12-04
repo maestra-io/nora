@@ -864,7 +864,7 @@ async fn fetch_and_cache_json(
             // Record the revalidation in the `.meta` sidecar; no body re-upload (C56).
             let storage = state.storage.clone();
             let key_clone = storage_key.to_string();
-            tokio::spawn(async move {
+            state.cache_writes.spawn("conan", async move {
                 crate::registry::mark_revalidated(&storage, "conan", &key_clone).await;
             });
             with_json(body.to_vec())
@@ -887,7 +887,7 @@ async fn fetch_and_cache_json(
             let storage = state.storage.clone();
             let key_clone = storage_key.to_string();
             let raw_for_cache = raw.clone();
-            tokio::spawn(async move {
+            state.cache_writes.spawn("conan", async move {
                 if let Err(e) = storage.put(&key_clone, &raw_for_cache).await {
                     tracing::warn!(key = %key_clone, error = ?e, "conan proxy: failed to cache metadata");
                     return;

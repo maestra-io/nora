@@ -9,3 +9,6 @@ be8c0b6a6db6147c5e9d55f125461569570b1793:nora-registry/src/registry/nuget/hosted
 # Upstream lines only (identical on the upstream default branch, or written by an upstream
 # commit): upstream test fixtures / docs / vendored code, not our credentials. issues-maestra#1649
 nora-registry/src/tokens.rs:generic-api-key:1023
+# docs/design composer design (upstream 4bdca99, #1228): `curl -u ci-bot:nra_xxx` example, a placeholder
+4bdca99d895da4228014bbedd938956e87efbaaa:docs/design/2026-11-12-composer-registry-design.md:curl-auth-user:176
+docs/design/2026-11-12-composer-registry-design.md:curl-auth-user:215

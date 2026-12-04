@@ -1,0 +1,6 @@
+---
+source: nora-registry/src/registry/npm/memory_tests.rs
+expression: "seen.join(\"\\n\")"
+---
+full: {"get": 3, "list": 1, "pin": 1, "stat": 1}
+install-v1: {"get": 2, "pin": 1, "stat": 1}

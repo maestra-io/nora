@@ -132,6 +132,31 @@ pub fn create_test_context_with_storage_and_config(
     build_context_with(false, &[], false, customize, Some(storage))
 }
 
+/// Build a test context over a store in memory, with custom config tweaks: for a test whose
+/// subject is what lands in the store, which a local store's fsync of every write only slows
+/// down (by seconds on a loaded disk).
+pub fn create_test_context_in_memory(customize: impl FnOnce(&mut Config)) -> TestContext {
+    let storage = Storage::from_backend(Arc::new(crate::storage::ObjectStorage::in_memory()));
+    create_test_context_with_storage_and_config(storage, customize)
+}
+
+/// A Docker upstream at `url` with nothing else set: no credentials, prefix, namespace or
+/// bound namespaces.
+pub fn docker_upstream(url: impl Into<String>) -> DockerUpstream {
+    DockerUpstream {
+        url: url.into(),
+        auth: None,
+        namespace: None,
+        prefix: None,
+        namespaces: Vec::new(),
+        metadata_ttl: None,
+        auth_env: None,
+        trust_upstream_dates: false,
+        date_token_file: None,
+        token_hosts: Vec::new(),
+    }
+}
+
 /// Build a test context with auth + anonymous_read + custom config tweaks.
 pub fn create_test_context_with_anonymous_read_and_config(
     users: &[(&str, &str)],
@@ -230,6 +255,7 @@ fn build_context_full(
             s3_anonymous: false,
             gcs_service_account_path: None,
             gcs_base_url: None,
+            answer_timeout_secs: 10,
         },
         maven: MavenConfig {
             enabled: true,
@@ -241,6 +267,7 @@ fn build_context_full(
             metadata_ttl: 300,
             hosted_groups: vec![],
             hosted_groups_enforcement: Default::default(),
+            upstream_429_retryable: true,
         },
         npm: NpmConfig {
             enabled: true,
@@ -264,6 +291,7 @@ fn build_context_full(
             metadata_ttl: 300,
             // The wiremock fixtures serve the files their index names from 127.0.0.1.
             allow_private_file_hosts: true,
+            cached_index_wait: 10,
         },
         go: GoConfig {
             enabled: true,
@@ -288,7 +316,9 @@ fn build_context_full(
             proxy_timeout: 5,
             read_timeout: 60,
             metadata_ttl: -1,
+            miss_ttl: 30,
             serve_stale: true,
+            head_tag_rate_limited_as_404: true,
             default_action: crate::config::DefaultAction::Allow,
             upstreams: vec![],
             quarantine_exceptions: None,
@@ -319,6 +349,12 @@ fn build_context_full(
             ..crate::config::DebConfig::default()
         },
         cpan: crate::config::CpanConfig::default(),
+        // Off, and no upstream: a test turns it on and names its own.
+        composer: crate::config::ComposerConfig {
+            proxy: None,
+            proxy_timeout: 5,
+            ..crate::config::ComposerConfig::default()
+        },
         hf: crate::config::HfConfig::default(),
         helm: crate::config::HelmConfig::default(),
         apk: crate::config::ApkConfig::default(),
@@ -390,6 +426,14 @@ fn build_context_full(
     } else {
         None
     };
+    let docker_tokens = (auth_enabled && config.auth.docker_anon_pull).then(|| {
+        let dir = tempdir.path().join("tokens");
+        std::fs::create_dir_all(&dir).expect("token dir");
+        Arc::new(
+            crate::auth::docker_token::DockerTokens::load_or_create(&dir)
+                .expect("docker token key"),
+        )
+    });
 
     // The curation engine is the one the server builds (main.rs `build_curation_engine`), so a
     // test sees exactly the filters production installs. A list that does not parse fails the
@@ -414,6 +458,7 @@ fn build_context_full(
     let reloadable = Arc::new(arc_swap::ArcSwap::from_pointee(crate::ReloadableConfig {
         curation_engine,
         bypass_token,
+        loaded_at: crate::datetime::now_unix(),
     }));
 
     let leak_finders = crate::metrics::LeakFinders::new(config.upstream_hostnames());
@@ -498,10 +543,15 @@ fn build_context_full(
         tokens,
         metrics: Arc::new(DashboardMetrics::new()),
         activity: Arc::new(ActivityLog::new(50)),
-        audit: Arc::new(AuditLog::new(&storage_path, audit_mode)),
+        audit: Arc::new(AuditLog::new(
+            &storage_path,
+            audit_mode,
+            crate::supervise::recorded_exit(),
+        )),
         docker_auth: Arc::new(docker_auth),
         docker_date_walks: Default::default(),
         upstream_dates: Default::default(),
+        docker_tokens,
         repo_index: Arc::new(RepoIndex::new()),
         http_client,
         http_client_no_redirect,
@@ -525,6 +575,7 @@ fn build_context_full(
             storage.clone(),
         )),
         quarantine_exceptions: Default::default(),
+        manifest_misses: std::sync::Arc::new(crate::registry::docker::MissCache::default()),
         signer,
         leak_finders,
         cancel_token: tokio_util::sync::CancellationToken::new(),
@@ -534,6 +585,7 @@ fn build_context_full(
         pull_stats: std::sync::Arc::new(crate::registry::docker::PullStatsAccumulator::default()),
         tasks,
         maintenance,
+        cache_writes: crate::cache_writes::CacheWrites::default(),
     };
 
     // Build router identical to run_server() but without TcpListener / rate-limiting
@@ -628,7 +680,7 @@ pub async fn body_bytes(response: axum::http::Response<Body>) -> axum::body::Byt
 // ── Storage round-trip counting ─────────────────────────────────────────────
 
 /// Backend methods an [`OpCountingBackend`] counts, in reporting order.
-const COUNTED_METHODS: [&str; 11] = [
+const COUNTED_METHODS: [&str; 12] = [
     "put",
     "get",
     "pin",
@@ -636,6 +688,7 @@ const COUNTED_METHODS: [&str; 11] = [
     "list",
     "stat",
     "list_with_meta",
+    "list_with_meta_as_read",
     "put_from_path",
     "copy",
     "get_reader",
@@ -664,6 +717,9 @@ pub struct OpCounts {
     held_put: std::sync::Mutex<Option<String>>,
     put_parked: tokio::sync::Notify,
     put_released: tokio::sync::Notify,
+    /// Keys the listings returned: a listing is one round-trip, but its cost grows with what
+    /// it enumerates (an object store pages it, a local store walks it).
+    listed: AtomicUsize,
 }
 
 impl OpCounts {
@@ -771,6 +827,16 @@ impl OpCounts {
             count.store(0, Ordering::Relaxed);
         }
         self.log.lock().unwrap().clear();
+        self.listed.store(0, Ordering::Relaxed);
+    }
+
+    /// Keys every listing since the last [`reset`](Self::reset) returned, together.
+    pub fn listed_keys(&self) -> usize {
+        self.listed.load(Ordering::Relaxed)
+    }
+
+    fn enumerated(&self, keys: usize) {
+        self.listed.fetch_add(keys, Ordering::Relaxed);
     }
 
     /// Round-trips counted since the last [`reset`](Self::reset).
@@ -918,7 +984,9 @@ impl crate::storage::StorageBackend for OpCountingBackend {
 
     async fn list(&self, prefix: &str) -> crate::storage::Result<Vec<String>> {
         self.counts.hit("list", prefix);
-        self.inner.list(prefix).await
+        let keys = self.inner.list(prefix).await?;
+        self.counts.enumerated(keys.len());
+        Ok(keys)
     }
 
     async fn stat(&self, key: &str) -> Option<crate::storage::FileMeta> {
@@ -934,7 +1002,25 @@ impl crate::storage::StorageBackend for OpCountingBackend {
         // The listing is taken first: a write made while it is stalled is not in it.
         let listing = self.inner.list_with_meta(prefix).await;
         self.counts.wait_unstalled(prefix).await;
-        listing
+        let keys = listing?;
+        self.counts.enumerated(keys.len());
+        Ok(keys)
+    }
+
+    async fn list_with_meta_as_read(
+        &self,
+        prefix: &str,
+    ) -> crate::storage::Result<crate::storage::ListedAsRead> {
+        // One count per listing the store is asked for: the current key form, and the older
+        // form where the store keeps one for `prefix`.
+        self.counts.hit("list_with_meta_as_read", prefix);
+        let listed = self.inner.list_with_meta_as_read(prefix).await?;
+        self.counts.enumerated(listed.current.len());
+        if let Some(older) = &listed.older {
+            self.counts.hit("list_with_meta_as_read", prefix);
+            self.counts.enumerated(older.len());
+        }
+        Ok(listed)
     }
 
     async fn health_check(&self) -> bool {
@@ -1037,6 +1123,65 @@ struct Faults {
     park_next_stat: Option<String>,
     /// A `stat` waits on [`StorageOutage::park_next_stat_of`] now.
     stat_parked: bool,
+    /// Prefixes whose listings under an older key encoding fail.
+    older_listings: Vec<String>,
+    /// Key suffixes whose writes fail.
+    writes: Vec<String>,
+    /// Key suffixes whose writes land but report a failure.
+    landed_writes: Vec<String>,
+    /// Writes held at the store until released, each once.
+    held: Vec<WriteHold>,
+    /// Reads watched until they have been answered, each once.
+    watched_reads: Vec<ReadWatch>,
+    /// Keys reported as last modified so many seconds earlier, until they are written again.
+    aged_keys: std::collections::HashMap<String, u64>,
+}
+
+/// Reads of a key [`StorageOutage::watch_reads_of`] reports once the store has answered so many
+/// of them (`get` and `stat` both count): for a test that has to know a concurrent task has read
+/// what it needs of a key before the key changes.
+#[derive(Clone)]
+pub struct ReadWatch {
+    suffix: String,
+    left: Arc<std::sync::atomic::AtomicUsize>,
+    answered: Arc<tokio::sync::Notify>,
+}
+
+impl ReadWatch {
+    /// Wait until the watched reads have been answered.
+    pub async fn answered(&self) {
+        self.answered.notified().await;
+    }
+}
+
+/// A write [`StorageOutage::hold_write_of`] stops at the store, before anything is stored,
+/// until it is released: for a test that orders the writes of concurrent requests by the
+/// writes themselves, not by timing them.
+#[derive(Clone)]
+pub struct WriteHold {
+    suffix: String,
+    containing: Vec<u8>,
+    reached: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+impl WriteHold {
+    /// Wait until the held write has reached the store.
+    pub async fn reached(&self) {
+        self.reached.notified().await;
+    }
+
+    /// Let the held write go on.
+    pub fn release(&self) {
+        self.release.notify_one();
+    }
+
+    fn holds(&self, key: &str, data: &[u8]) -> bool {
+        key.ends_with(self.suffix.as_str())
+            && data
+                .windows(self.containing.len().max(1))
+                .any(|w| w == self.containing.as_slice())
+    }
 }
 
 /// How the read of a key fails.
@@ -1141,8 +1286,20 @@ impl StorageOutage {
         } else {
             faults.age_secs
         };
+        let age = age + faults.aged_keys.get(key).copied().unwrap_or(0);
         meta.modified = meta.modified.saturating_sub(age);
         meta
+    }
+
+    /// Report `key`, as stored now, as last modified `secs` earlier; a write of it stores an
+    /// object of its own age. Two versions written in one second are told apart this way, where
+    /// an age read in whole seconds would need a second's sleep between them.
+    pub fn age_key(&self, key: &str, secs: u64) {
+        self.faults().aged_keys.insert(key.to_string(), secs);
+    }
+
+    fn written(&self, key: &str) {
+        self.faults().aged_keys.remove(key);
     }
 
     /// Make the next `stat` of a key starting with `prefix` wait until [`Self::unpark_stat`]:
@@ -1196,6 +1353,76 @@ impl StorageOutage {
             .any(|s| key.ends_with(s.as_str()))
     }
 
+    /// Fail only the listing of `prefix` under an older key encoding
+    /// (the second listing of [`Storage::list_with_meta_as_read`]) with a network error; its
+    /// current listing and every read answer.
+    pub fn fail_older_listings_of(&self, prefix: &str) {
+        self.faults().older_listings.push(prefix.to_string());
+    }
+
+    /// Fail the writes of the keys ending with `suffix` with a network error; other writes and
+    /// every read answer.
+    pub fn fail_writes_of(&self, suffix: &str) {
+        self.faults().writes.push(suffix.to_string());
+    }
+
+    /// Store the writes of the keys ending with `suffix`, then report a network error — as
+    /// `LocalStorage::put` does when the rename published the body and the directory sync or
+    /// the pin after it fails: the caller cannot tell the write landed.
+    pub fn fail_writes_after_landing_of(&self, suffix: &str) {
+        self.faults().landed_writes.push(suffix.to_string());
+    }
+
+    /// Hold the next write of a key ending with `suffix` whose bytes contain `containing`: it
+    /// waits at the store until [`WriteHold::release`], and [`WriteHold::reached`] tells the
+    /// test it is there. Other writes go on.
+    pub fn hold_write_of(&self, suffix: &str, containing: &[u8]) -> WriteHold {
+        let hold = WriteHold {
+            suffix: suffix.to_string(),
+            containing: containing.to_vec(),
+            reached: Arc::default(),
+            release: Arc::default(),
+        };
+        self.faults().held.push(hold.clone());
+        hold
+    }
+
+    /// Report once the store has answered the next `reads` reads (`get`, `stat`, or a listing with
+    /// metadata that names it) of a key ending with `suffix` ([`ReadWatch::answered`]); the reads
+    /// themselves go on as usual.
+    pub fn watch_reads_of(&self, suffix: &str, reads: usize) -> ReadWatch {
+        let watch = ReadWatch {
+            suffix: suffix.to_string(),
+            left: Arc::new(reads.into()),
+            answered: Arc::default(),
+        };
+        self.faults().watched_reads.push(watch.clone());
+        watch
+    }
+
+    /// Count an answered read of `key` against the watch it meets; the last one it waits for
+    /// reports, and the watch is dropped.
+    fn read_answered(&self, key: &str) {
+        let mut faults = self.faults();
+        let Some(at) = faults
+            .watched_reads
+            .iter()
+            .position(|w| key.ends_with(w.suffix.as_str()))
+        else {
+            return;
+        };
+        if faults.watched_reads[at].left.fetch_sub(1, Ordering::SeqCst) == 1 {
+            faults.watched_reads.remove(at).answered.notify_one();
+        }
+    }
+
+    /// The hold the write of `key` with `data` meets, taken so it holds once.
+    fn take_hold(&self, key: &str, data: &[u8]) -> Option<WriteHold> {
+        let mut faults = self.faults();
+        let at = faults.held.iter().position(|h| h.holds(key, data))?;
+        Some(faults.held.remove(at))
+    }
+
     /// Bring the store back and clear every fault: operations waiting on a silent store go on,
     /// and every later one is answered.
     pub fn end(&self) {
@@ -1217,6 +1444,22 @@ impl StorageOutage {
         while self.mode() == STORE_SILENT {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
+    }
+
+    /// Whether a write of `key` fails now.
+    fn write_fails(&self, key: &str) -> bool {
+        self.faults()
+            .writes
+            .iter()
+            .any(|suffix| key.ends_with(suffix.as_str()))
+    }
+
+    /// Whether a write of `key` lands and then reports a failure.
+    fn write_lands_then_fails(&self, key: &str) -> bool {
+        self.faults()
+            .landed_writes
+            .iter()
+            .any(|suffix| key.ends_with(suffix.as_str()))
     }
 
     /// Whether a listing of `prefix` fails now.
@@ -1243,7 +1486,7 @@ impl StorageOutage {
 /// fails with a network error and `stat` finds nothing, as an object store behind a dropped
 /// connection answers: the store holds what was written, but cannot say so.
 pub struct OutageBackend {
-    inner: crate::storage::ObjectStorage,
+    inner: Arc<dyn crate::storage::StorageBackend>,
     outage: StorageOutage,
 }
 
@@ -1251,7 +1494,19 @@ pub struct OutageBackend {
 pub fn outage_storage() -> (Storage, StorageOutage) {
     let outage = StorageOutage(Arc::default(), Arc::default());
     let backend = OutageBackend {
-        inner: crate::storage::ObjectStorage::in_memory(),
+        inner: Arc::new(crate::storage::ObjectStorage::in_memory()),
+        outage: outage.clone(),
+    };
+    (Storage::from_backend(Arc::new(backend)), outage)
+}
+
+/// A local [`Storage`] at `path` with the same outage switch: for a test that needs what only
+/// a filesystem has, such as a file's modification time ([`put_written_days_ago`] — the
+/// context's `storage.path` must be `path`).
+pub fn local_outage_storage(path: &str) -> (Storage, StorageOutage) {
+    let outage = StorageOutage(Arc::default(), Arc::default());
+    let backend = OutageBackend {
+        inner: Arc::new(crate::storage::LocalStorage::new(path)),
         outage: outage.clone(),
     };
     (Storage::from_backend(Arc::new(backend)), outage)
@@ -1285,13 +1540,26 @@ impl crate::storage::StorageBackend for OutageBackend {
     async fn put(&self, key: &str, data: &[u8], sha256: &str) -> crate::storage::Result<()> {
         self.outage.wait_answer().await;
         self.check()?;
-        self.inner.put(key, data, sha256).await
+        if let Some(hold) = self.outage.take_hold(key, data) {
+            hold.reached.notify_one();
+            hold.release.notified().await;
+        }
+        if self.outage.write_fails(key) {
+            return Err(network_error());
+        }
+        self.inner.put(key, data, sha256).await?;
+        self.outage.written(key);
+        if self.outage.write_lands_then_fails(key) {
+            return Err(network_error());
+        }
+        Ok(())
     }
 
     async fn get(&self, key: &str) -> crate::storage::Result<(axum::body::Bytes, Option<String>)> {
         self.outage.wait_answer().await;
         self.check_read(key)?;
         let (data, pin) = self.inner.get(key).await?;
+        self.outage.read_answered(key);
         if self.outage.read_fault(key) != Some(ReadFault::Tampered) {
             return Ok((data, pin));
         }
@@ -1340,7 +1608,9 @@ impl crate::storage::StorageBackend for OutageBackend {
         if self.outage.stat_fails(key) {
             return None;
         }
-        self.inner.stat(key).await.map(|m| self.outage.aged(key, m))
+        let meta = self.inner.stat(key).await.map(|m| self.outage.aged(key, m));
+        self.outage.read_answered(key);
+        meta
     }
 
     async fn list_with_meta(
@@ -1356,9 +1626,35 @@ impl crate::storage::StorageBackend for OutageBackend {
             .into_iter()
             .map(|(key, meta)| {
                 let meta = self.outage.aged(&key, meta);
+                // A listing with metadata answers what a `stat` of each key would: a watch
+                // counts it as a read of each key it names (the fork's retention plans from it).
+                self.outage.read_answered(&key);
                 (key, meta)
             })
             .collect())
+    }
+
+    async fn list_with_meta_as_read(
+        &self,
+        prefix: &str,
+    ) -> crate::storage::Result<crate::storage::ListedAsRead> {
+        self.outage.wait_answer().await;
+        if self.outage.listing_fails(prefix) {
+            return Err(network_error());
+        }
+        // A fault of the older form meets only a listing the store is asked for: where it
+        // keeps no older form for `prefix` it is not asked.
+        let listed = self.inner.list_with_meta_as_read(prefix).await?;
+        let older_refused = self
+            .outage
+            .faults()
+            .older_listings
+            .iter()
+            .any(|p| p == prefix);
+        if listed.older.is_some() && older_refused {
+            return Err(network_error());
+        }
+        Ok(listed)
     }
 
     async fn health_check(&self) -> bool {
@@ -1400,13 +1696,17 @@ impl crate::storage::StorageBackend for OutageBackend {
     ) -> crate::storage::Result<()> {
         self.outage.wait_answer().await;
         self.check()?;
-        self.inner.put_from_path(key, src, sha256).await
+        self.inner.put_from_path(key, src, sha256).await?;
+        self.outage.written(key);
+        Ok(())
     }
 
     async fn copy(&self, src: &str, dst: &str, sha256: Option<&str>) -> crate::storage::Result<()> {
         self.outage.wait_answer().await;
         self.check()?;
-        self.inner.copy(src, dst, sha256).await
+        self.inner.copy(src, dst, sha256).await?;
+        self.outage.written(dst);
+        Ok(())
     }
 
     async fn get_reader(
@@ -1541,11 +1841,15 @@ impl crate::storage::StorageBackend for LongCountBackend {
 
 /// An in-memory object store whose listing answers its first object at once and each later
 /// one after `delay`, as a large bucket listed page by page over a slow link: one page is
-/// quick, the whole listing is not. Everything else is the in-memory store as is.
+/// quick, the whole listing is not. The n-th write may wait n × `put_delay` first, as uploads
+/// over the same link, each later one slower: a wait that covers one write does not cover the
+/// next. Everything else is the in-memory store as is.
 #[derive(Debug)]
 pub struct SlowListing {
     inner: object_store::memory::InMemory,
     delay: std::time::Duration,
+    put_delay: std::time::Duration,
+    puts: std::sync::atomic::AtomicU32,
 }
 
 impl std::fmt::Display for SlowListing {
@@ -1562,6 +1866,8 @@ impl object_store::ObjectStore for SlowListing {
         payload: object_store::PutPayload,
         opts: object_store::PutOptions,
     ) -> object_store::Result<object_store::PutResult> {
+        let nth = self.puts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        tokio::time::sleep(self.put_delay * nth).await;
         self.inner.put_opts(location, payload, opts).await
     }
 
@@ -1662,11 +1968,156 @@ pub fn hang_health_probe(base: &std::path::Path) -> HungProbe {
     HungProbe(marker)
 }
 
+/// An in-memory object store that counts the listings it is asked for.
+pub struct ListCounting {
+    inner: Arc<object_store::memory::InMemory>,
+    listings: Arc<Listings>,
+}
+
+/// The listings a [`list_counting_storage`] store was asked for.
+#[derive(Default)]
+pub struct Listings {
+    all: AtomicUsize,
+    old_form: AtomicUsize,
+}
+
+impl Listings {
+    /// Forget the listings counted so far.
+    pub fn reset(&self) {
+        self.all.store(0, Ordering::Relaxed);
+        self.old_form.store(0, Ordering::Relaxed);
+    }
+
+    /// Listings asked for since the last reset, and of them those under a prefix in the old
+    /// `_at_` key form (#534).
+    pub fn counts(&self) -> (usize, usize) {
+        (
+            self.all.load(Ordering::Relaxed),
+            self.old_form.load(Ordering::Relaxed),
+        )
+    }
+
+    fn asked(&self, prefix: Option<&object_store::path::Path>) {
+        self.all.fetch_add(1, Ordering::Relaxed);
+        if prefix.is_some_and(|p| p.as_ref().contains("_at_")) {
+            self.old_form.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// An in-memory object store standing for `backend` (`"s3"` or `"gcs"`): its [`Storage`], the
+/// raw store (to write objects NORA itself would not write today), and the listings the
+/// store has been asked for.
+pub fn list_counting_storage(
+    backend: &'static str,
+) -> (Storage, Arc<object_store::memory::InMemory>, Arc<Listings>) {
+    let inner = Arc::new(object_store::memory::InMemory::new());
+    let listings = Arc::new(Listings::default());
+    let store = ListCounting {
+        inner: Arc::clone(&inner),
+        listings: Arc::clone(&listings),
+    };
+    let backend = crate::storage::ObjectStorage::over_named(Box::new(store), backend);
+    (Storage::from_backend(Arc::new(backend)), inner, listings)
+}
+
+impl std::fmt::Display for ListCounting {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ListCounting")
+    }
+}
+
+impl std::fmt::Debug for ListCounting {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ListCounting")
+    }
+}
+
+#[async_trait::async_trait]
+impl object_store::ObjectStore for ListCounting {
+    async fn put_opts(
+        &self,
+        location: &object_store::path::Path,
+        payload: object_store::PutPayload,
+        opts: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &object_store::path::Path,
+        opts: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &object_store::path::Path,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        self.inner.get_opts(location, options).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: futures::stream::BoxStream<
+            'static,
+            object_store::Result<object_store::path::Path>,
+        >,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        self.listings.asked(prefix);
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.listings.asked(prefix);
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &object_store::path::Path,
+        to: &object_store::path::Path,
+        options: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
 /// A [`Storage`] over a [`SlowListing`] store with `delay` between listed objects.
 pub fn slow_listing_storage(delay: std::time::Duration) -> Storage {
     let store = SlowListing {
         inner: object_store::memory::InMemory::new(),
         delay,
+        put_delay: std::time::Duration::ZERO,
+        puts: std::sync::atomic::AtomicU32::new(0),
+    };
+    Storage::from_backend(Arc::new(crate::storage::ObjectStorage::over(Box::new(
+        store,
+    ))))
+}
+
+/// A [`Storage`] over an in-memory store whose n-th write takes n × `delay`: a write that runs
+/// after its response is still running when the test looks, and waiting for one write does not
+/// wait for a later one.
+pub fn slow_write_storage(delay: std::time::Duration) -> Storage {
+    let store = SlowListing {
+        inner: object_store::memory::InMemory::new(),
+        delay: std::time::Duration::ZERO,
+        put_delay: delay,
+        puts: std::sync::atomic::AtomicU32::new(0),
     };
     Storage::from_backend(Arc::new(crate::storage::ObjectStorage::over(Box::new(
         store,
@@ -1811,8 +2262,13 @@ pub fn reload_curation(ctx: &TestContext, customize: impl FnOnce(&mut Config)) {
     // The reload applies the env overrides, so no other test may change them meanwhile.
     let _lock = crate::test_env::env_lock();
     let held = crate::HeldQuarantine::of(&ctx.state.config.curation);
-    crate::reload_curation(&ctx.state.reloadable, &held, Some(file))
-        .expect("the reloaded curation builds");
+    crate::reload_curation(
+        &ctx.state.reloadable,
+        &held,
+        &ctx.state.config.nuget.hosted_ids,
+        Some(file),
+    )
+    .expect("the reloaded curation builds");
 }
 
 /// The file a SIGHUP on `ctx` would read: the configuration NORA started with, changed by
@@ -2059,33 +2515,96 @@ impl Drop for EgressRecorder {
 /// sees its events. A second subscriber kept for the whole run (interested in nothing) makes
 /// every callsite ask all registered subscribers.
 pub fn share_callsite_interest() {
-    use tracing_subscriber::layer::SubscriberExt;
-    static KEPT: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
-    KEPT.get_or_init(|| {
-        tracing::Dispatch::new(
-            tracing_subscriber::registry().with(tracing_subscriber::filter::LevelFilter::OFF),
-        )
-    });
+    install_capture_subscriber();
 }
 
 /// What the current thread logs while a capture runs, as the text the server's `fmt` layer
 /// writes, for tests that prove what an event says.
+///
+/// Every capture writes through one subscriber, installed once as the global default, which
+/// keeps each event of a thread that captures in that thread's buffer. A subscriber set per
+/// thread is not enough in a test binary that runs tests side by side: while it is the only one
+/// registered, tracing asks the calling thread's subscriber when another thread first meets a
+/// callsite or rebuilds the interest cache, finds none there, and turns the event off for every
+/// thread — globally, by its level, or for that one callsite.
 #[derive(Clone, Default)]
 pub struct LogCapture(Arc<std::sync::Mutex<Vec<u8>>>);
+
+thread_local! {
+    /// The capture running on this thread, if any.
+    static CAPTURING: std::cell::RefCell<Option<LogCapture>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Ends the capture of its thread when dropped.
+pub struct LogCaptureGuard(std::marker::PhantomData<*const ()>);
+
+impl Drop for LogCaptureGuard {
+    fn drop(&mut self) {
+        CAPTURING.with(|c| c.borrow_mut().take());
+    }
+}
+
+/// Where the shared subscriber writes an event: the capture of the thread that emitted it.
+#[derive(Clone, Copy)]
+struct ThreadCapture;
+
+impl std::io::Write for ThreadCapture {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        CAPTURING.with(|c| {
+            if let Some(capture) = c.borrow().as_ref() {
+                capture.0.lock().unwrap().extend_from_slice(buf);
+            }
+        });
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for ThreadCapture {
+    type Writer = ThreadCapture;
+    fn make_writer(&'a self) -> Self::Writer {
+        *self
+    }
+}
+
+/// The one global subscriber of the test binary (#331, upstream 117fa42c): it formats events only
+/// on threads that capture ([`LogCapture`]) and keeps every callsite "sometimes", so a callsite
+/// met first on a thread that does not capture, or under another test's own subscriber, is still
+/// asked on the next event.
+fn install_capture_subscriber() {
+    static INSTALLED: std::sync::Once = std::sync::Once::new();
+    INSTALLED.call_once(|| {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        use tracing_subscriber::Layer as _;
+        // Only threads that capture have their events formatted. The filter is asked per
+        // event and every callsite stays "sometimes": one met first on a thread that does
+        // not capture is not cached as wanted by nobody.
+        let capturing = tracing_subscriber::filter::dynamic_filter_fn(|_, _| {
+            CAPTURING.with(|c| c.borrow().is_some())
+        })
+        .with_callsite_filter(|_| tracing::subscriber::Interest::sometimes());
+        let subscriber = tracing_subscriber::registry().with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(ThreadCapture)
+                .with_ansi(false)
+                .with_filter(capturing),
+        );
+        // A test binary that already set a global subscriber keeps it; captures then see
+        // nothing, and the test that relies on one fails at once rather than now and then.
+        let _ = tracing::subscriber::set_global_default(subscriber);
+    });
+}
 
 impl LogCapture {
     /// Capture what this thread logs, at every level, until the guard is dropped. A
     /// current-thread runtime polls its tasks here too.
-    pub fn start() -> (Self, tracing::subscriber::DefaultGuard) {
+    pub fn start() -> (Self, LogCaptureGuard) {
+        install_capture_subscriber();
         let capture = Self::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(capture.clone())
-            .with_ansi(false)
-            .with_max_level(tracing::Level::TRACE)
-            .finish();
-        share_callsite_interest();
-        let guard = tracing::subscriber::set_default(subscriber);
-        (capture, guard)
+        CAPTURING.with(|c| *c.borrow_mut() = Some(capture.clone()));
+        (capture, LogCaptureGuard(std::marker::PhantomData))
     }
 
     /// Everything captured so far.
@@ -2094,20 +2613,51 @@ impl LogCapture {
     }
 }
 
-impl std::io::Write for LogCapture {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
+#[cfg(test)]
+mod log_capture_tests {
+    use super::LogCapture;
 
-impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogCapture {
-    type Writer = LogCapture;
-    fn make_writer(&'a self) -> Self::Writer {
-        self.clone()
+    #[inline(never)]
+    fn met_first_on_another_thread() {
+        tracing::warn!("a callsite another thread met first");
+    }
+
+    /// A capture keeps what its thread logs while another thread meets a callsite first and
+    /// rebuilds the interest cache: neither turns the capture's events off.
+    #[test]
+    fn a_capture_survives_what_another_thread_does_with_tracing() {
+        let (log, _guard) = LogCapture::start();
+        std::thread::spawn(|| {
+            met_first_on_another_thread();
+            tracing::callsite::rebuild_interest_cache();
+        })
+        .join()
+        .unwrap();
+        met_first_on_another_thread();
+        tracing::info!("logged after another thread rebuilt the interest cache");
+        let text = log.text();
+        assert!(
+            text.contains("a callsite another thread met first"),
+            "{text:?}"
+        );
+        assert!(text.contains("after another thread rebuilt"), "{text:?}");
+    }
+
+    /// What another thread logs is not in this thread's capture, before or after this thread
+    /// logged.
+    #[test]
+    fn a_capture_keeps_only_its_own_thread() {
+        let (log, _guard) = LogCapture::start();
+        tracing::info!("from the capturing thread");
+        std::thread::spawn(|| tracing::warn!("from a thread that does not capture"))
+            .join()
+            .unwrap();
+        let text = log.text();
+        assert!(text.contains("from the capturing thread"), "{text:?}");
+        assert!(
+            !text.contains("from a thread that does not capture"),
+            "{text:?}"
+        );
     }
 }
 
@@ -2209,4 +2759,65 @@ pub fn pypi_dist(filename: &str, payload: &[u8]) -> Vec<u8> {
         .unwrap();
     zip.write_all(payload).unwrap();
     zip.finish().unwrap().into_inner()
+}
+
+// ---------------------------------------------------------------------------
+// Smuggled-byte matrix (shared by the per-format `url_fold` test modules)
+// ---------------------------------------------------------------------------
+
+/// The bytes a name must not carry into an upstream URL, as they stand in a path: control bytes
+/// the URL parser drops (`%09`, `%0A`, `%0D`) and the delimiters it cuts at (`%3F` = `?`, `%23` = `#`).
+pub const SMUGGLED: [&str; 5] = ["%09", "%0A", "%0D", "%3F", "%23"];
+
+/// An upstream that answers every request with 200 and keeps what it was asked.
+pub async fn answering_upstream() -> wiremock::MockServer {
+    use wiremock::matchers::any;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let up = MockServer::builder().start().await;
+    Mock::given(any())
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"UP".to_vec()))
+        .mount(&up)
+        .await;
+    up
+}
+
+/// Every `uri` is refused with `status` (the handler's own refusal), and the upstream is never asked.
+pub async fn assert_refused_as(
+    label: &str,
+    status: axum::http::StatusCode,
+    uris: &[String],
+    configure: impl Fn(&mut Config, &str),
+) {
+    for uri in uris {
+        let up = answering_upstream().await;
+        let ctx = create_test_context_with_config(|cfg| configure(cfg, &up.uri()));
+        let resp = send(&ctx.app, axum::http::Method::GET, uri, "").await;
+        assert_eq!(resp.status(), status, "{label}: {uri}");
+        let asked = upstream_paths(&up).await;
+        assert!(
+            asked.is_empty(),
+            "{label}: {uri} reached upstream as {asked:?}"
+        );
+    }
+}
+
+/// Refused with 400, the status of a name or version the handler rejects.
+pub async fn assert_refused(label: &str, uris: &[String], configure: impl Fn(&mut Config, &str)) {
+    assert_refused_as(label, axum::http::StatusCode::BAD_REQUEST, uris, configure).await;
+}
+
+/// `uri` is a legitimate name: it is not refused, and the upstream is asked for it.
+pub async fn assert_served_upstream(label: &str, uri: &str, configure: impl Fn(&mut Config, &str)) {
+    let up = answering_upstream().await;
+    let ctx = create_test_context_with_config(|cfg| configure(cfg, &up.uri()));
+    let resp = send(&ctx.app, axum::http::Method::GET, uri, "").await;
+    assert_ne!(
+        resp.status(),
+        axum::http::StatusCode::BAD_REQUEST,
+        "{label}: {uri} refused"
+    );
+    assert!(
+        !upstream_paths(&up).await.is_empty(),
+        "{label}: {uri} never reached upstream"
+    );
 }

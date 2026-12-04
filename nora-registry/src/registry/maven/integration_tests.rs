@@ -163,6 +163,45 @@ async fn test_maven_large_cached_artifact_streams_whole() {
     assert_eq!(body_bytes(get).await, jar);
 }
 
+/// A deploy rewrites the artifact's `maven-metadata.xml` with `lastUpdated` as NORA always
+/// wrote it, `yyyyMMddHHmmss` at the time of the deploy; the second deploy merges into the
+/// stored document (#1282).
+#[tokio::test]
+async fn test_maven_deploy_dates_the_metadata_as_before() {
+    let ctx = create_test_context();
+    for v in ["1.0", "2.0"] {
+        let before = crate::datetime::UtcTime::now().maven_last_updated();
+        let put = send(
+            &ctx.app,
+            Method::PUT,
+            &format!("/maven2/com/example/dated/{v}/dated-{v}.jar"),
+            Body::from("jar"),
+        )
+        .await;
+        assert_eq!(put.status(), StatusCode::CREATED);
+        let after = crate::datetime::UtcTime::now().maven_last_updated();
+        let xml = ctx
+            .state
+            .storage
+            .get("maven/com/example/dated/maven-metadata.xml")
+            .await
+            .unwrap();
+        let xml = String::from_utf8(xml.to_vec()).unwrap();
+        assert!(xml.contains(&format!("<version>{v}</version>")), "{xml}");
+        let last_updated = xml
+            .split("<lastUpdated>")
+            .nth(1)
+            .and_then(|rest| rest.split("</lastUpdated>").next())
+            .unwrap();
+        assert_eq!(last_updated.len(), 14, "{xml}");
+        assert!(last_updated.bytes().all(|b| b.is_ascii_digit()), "{xml}");
+        assert!(
+            before.as_str() <= last_updated && last_updated <= after.as_str(),
+            "{v}: {before} <= {last_updated} <= {after}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn test_maven_not_found_no_proxy() {
     let ctx = create_test_context();
@@ -544,6 +583,48 @@ async fn test_maven_metadata_generated() {
     assert!(xml.contains("<version>2.0.0</version>"));
     assert!(xml.contains("<latest>2.0.0</latest>"));
     assert!(xml.contains("<release>2.0.0</release>"));
+}
+
+/// An artifact whose id starts with `maven-metadata` is an artifact like any other: its jar
+/// is a file of its version, so the generated document lists that version. Only the
+/// metadata documents themselves (`maven-metadata.xml` and its checksums) are no version's
+/// file (#1291).
+async fn artifact_named_like_metadata_is_listed(ctx: crate::test_helpers::TestContext) {
+    for v in ["1.0", "2.0"] {
+        let r = send(
+            &ctx.app,
+            Method::PUT,
+            &format!("/maven2/com/example/maven-metadata-tools/{v}/maven-metadata-tools-{v}.jar"),
+            Body::from(format!("jar {v}")),
+        )
+        .await;
+        assert_eq!(r.status(), StatusCode::CREATED, "upload {v}");
+    }
+    let resp = send(
+        &ctx.app,
+        Method::GET,
+        "/maven2/com/example/maven-metadata-tools/maven-metadata.xml",
+        "",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let xml = String::from_utf8_lossy(&body_bytes(resp).await).to_string();
+    assert!(xml.contains("<version>1.0</version>"), "{xml}");
+    assert!(xml.contains("<version>2.0</version>"), "{xml}");
+    assert!(xml.contains("<latest>2.0</latest>"), "{xml}");
+}
+
+#[tokio::test]
+async fn test_maven_artifact_named_like_metadata_is_listed_local() {
+    artifact_named_like_metadata_is_listed(create_test_context()).await;
+}
+
+#[tokio::test]
+async fn test_maven_artifact_named_like_metadata_is_listed_object_store() {
+    artifact_named_like_metadata_is_listed(crate::test_helpers::create_test_context_in_memory(
+        |_| {},
+    ))
+    .await;
 }
 
 #[tokio::test]

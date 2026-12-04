@@ -32,6 +32,15 @@ pub struct PypiConfig {
     /// `NORA_PYPI_ALLOW_PRIVATE_FILE_HOSTS`). Off: such a file answers 502.
     #[serde(default)]
     pub allow_private_file_hosts: bool,
+    /// How long a request NORA can answer from its own files waits for the upstreams, in seconds
+    /// (#1356): a cached index or a cached download answers within this (capped by
+    /// `proxy_timeout`) however the upstreams behave. Below the 15 s of pip and the 30 s of uv.
+    #[serde(default = "default_cached_index_wait")]
+    pub cached_index_wait: u64,
+}
+
+fn default_cached_index_wait() -> u64 {
+    10
 }
 
 /// PyPI upstream proxy configuration (mirrors `MavenProxyEntry`).
@@ -90,6 +99,7 @@ impl Default for PypiConfig {
             proxy_timeout: 30,
             metadata_ttl: super::super::default_metadata_ttl(),
             allow_private_file_hosts: false,
+            cached_index_wait: default_cached_index_wait(),
         }
     }
 }
@@ -159,6 +169,13 @@ impl PypiConfig {
         }
         if let Ok(val) = env::var("NORA_PYPI_ALLOW_PRIVATE_FILE_HOSTS") {
             self.allow_private_file_hosts = val.to_lowercase() == "true" || val == "1";
+        }
+        if let Ok(val) = env::var("NORA_PYPI_CACHED_INDEX_WAIT") {
+            super::super::parse_env_warn(
+                "NORA_PYPI_CACHED_INDEX_WAIT",
+                &val,
+                &mut self.cached_index_wait,
+            );
         }
     }
 }

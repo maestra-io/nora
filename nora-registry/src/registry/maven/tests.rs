@@ -605,7 +605,17 @@ fn test_generate_metadata_xml() {
     assert!(xml.contains("<release>1.0.0</release>"));
     assert!(xml.contains("<version>0.9.0</version>"));
     assert!(xml.contains("<version>1.0.0</version>"));
-    assert!(xml.contains("<lastUpdated>"));
+    // `yyyyMMddHHmmss`, as NORA always wrote it (#1282).
+    let last_updated = xml
+        .split("<lastUpdated>")
+        .nth(1)
+        .and_then(|rest| rest.split("</lastUpdated>").next())
+        .unwrap();
+    assert_eq!(last_updated.len(), 14, "{last_updated}");
+    assert!(
+        last_updated.bytes().all(|b| b.is_ascii_digit()),
+        "{last_updated}"
+    );
 }
 
 #[test]
@@ -651,6 +661,51 @@ fn test_merge_artifact_metadata_keeps_public_and_hosted_versions() {
             .unwrap();
     assert!(merged.contains("<latest>2.0.0</latest>"));
     assert!(merged.contains("<release>2.0.0</release>"));
+}
+
+/// The document retention rewrites carries `lastUpdated` as NORA always wrote it,
+/// `yyyyMMddHHmmss` at the time of the rewrite (#1282).
+#[tokio::test]
+async fn test_reconcile_after_retention_dates_the_document_as_before() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let storage = crate::storage::Storage::new_local(dir.path().to_str().unwrap());
+    let doc = generate_metadata_xml_with_versioning(
+        "com.example",
+        "lib",
+        &["1.0.0".to_string(), "2.0.0".to_string()],
+        "2.0.0",
+        "2.0.0",
+        Some("20260101000000"),
+    );
+    let key = "maven/com/example/lib/maven-metadata.xml";
+    storage.put(key, doc.as_bytes()).await.unwrap();
+    storage
+        .put("maven/com/example/lib/1.0.0/lib-1.0.0.jar", b"jar")
+        .await
+        .unwrap();
+    let before = crate::datetime::UtcTime::now().maven_last_updated();
+    reconcile_metadata_after_retention(
+        &storage,
+        "com/example",
+        "lib",
+        &BTreeSet::from(["2.0.0".to_string()]),
+    )
+    .await
+    .unwrap();
+    let after = crate::datetime::UtcTime::now().maven_last_updated();
+    let xml = String::from_utf8(storage.get(key).await.unwrap().to_vec()).unwrap();
+    assert!(!xml.contains("<version>2.0.0</version>"), "{xml}");
+    let last_updated = xml
+        .split("<lastUpdated>")
+        .nth(1)
+        .and_then(|rest| rest.split("</lastUpdated>").next())
+        .unwrap();
+    assert_eq!(last_updated.len(), 14, "{xml}");
+    assert!(last_updated.bytes().all(|b| b.is_ascii_digit()), "{xml}");
+    assert!(
+        before.as_str() <= last_updated && last_updated <= after.as_str(),
+        "{before} <= {last_updated} <= {after}"
+    );
 }
 
 #[test]
@@ -708,4 +763,40 @@ fn test_classify_group_level_metadata() {
 fn test_reject_malformed_metadata() {
     assert_eq!(classify_metadata_level(b"<metadata>"), None);
     assert_eq!(classify_metadata_level(b"<project/>"), None);
+}
+
+/// Retention reconciles the document under the artifact's publish lock, after the
+/// deletions. A retired version deployed again in between holds keys and stays listed;
+/// a version the document does not list changes nothing, not even `lastUpdated`.
+#[tokio::test]
+async fn test_reconcile_after_retention_keeps_a_version_stored_again() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let storage = crate::storage::Storage::new_local(dir.path().to_str().unwrap());
+    let doc = generate_metadata_xml_with_versioning(
+        "com.example",
+        "lib",
+        &["1.0.0".to_string(), "2.0.0".to_string()],
+        "2.0.0",
+        "2.0.0",
+        Some("20260101000000"),
+    );
+    let key = "maven/com/example/lib/maven-metadata.xml";
+    storage.put(key, doc.as_bytes()).await.unwrap();
+    for v in ["1.0.0", "2.0.0"] {
+        storage
+            .put(&format!("maven/com/example/lib/{v}/lib-{v}.jar"), b"jar")
+            .await
+            .unwrap();
+    }
+    for retired in ["2.0.0", "3.0.0"] {
+        reconcile_metadata_after_retention(
+            &storage,
+            "com/example",
+            "lib",
+            &BTreeSet::from([retired.to_string()]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(storage.get(key).await.unwrap().as_ref(), doc.as_bytes());
+    }
 }

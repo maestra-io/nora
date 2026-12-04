@@ -58,7 +58,8 @@ pub struct RepoInfo {
     /// True for root-level files in raw storage (not directories)
     #[serde(default)]
     pub is_file: bool,
-    /// Unix seconds behind `updated` (0: unknown), to roll entries up into a directory.
+    /// Newest modification time (epoch seconds) behind `updated`, so a page that folds
+    /// entries together can take the newest of them (#1216).
     #[serde(skip)]
     pub modified: u64,
 }
@@ -359,6 +360,7 @@ async fn build(reg_type: RegistryType, state: &AppState) -> Option<Vec<RepoInfo>
         RegistryType::Rpm | RegistryType::Deb => Some(Vec::new()),
         RegistryType::Cpan => build_cpan_index(storage).await,
         RegistryType::HuggingFace => build_hf_index(storage).await,
+        RegistryType::Composer => build_composer_index(storage).await,
         RegistryType::Helm => {
             let (p, s) = crate::registry::helm::INDEX_PATTERN;
             build_generic_index(storage, p, s).await
@@ -416,7 +418,14 @@ async fn build_docker_index(storage: &Storage) -> Option<Vec<RepoInfo>> {
                 continue;
             }
             let raw_name = parts[..boundary].join("/");
-            let name = crate::registry::docker::strip_docker_namespace(&raw_name).to_string();
+            // A push under a registry host or prefix is listed under the name it was pushed as.
+            let name = match raw_name
+                .strip_prefix(crate::config::QUALIFIED_PUSH_ROOT)
+                .and_then(|rest| rest.strip_prefix('/'))
+            {
+                Some(qualified) => qualified.to_string(),
+                None => crate::registry::docker::strip_docker_namespace(&raw_name).to_string(),
+            };
             let entry = repos.entry(name).or_insert((0, 0, 0));
 
             // Size = ACTUAL on-disk bytes of every file in the repo (blobs +
@@ -837,6 +846,26 @@ fn cpan_package_of(rel: &str) -> Option<String> {
     Some(format!("{author_path}/{distribution}"))
 }
 
+/// Composer index: one entry per `vendor/package` holding an archive, uploaded
+/// (`composer/hosted/{name}/dists/{version}.zip`) or cached
+/// (`composer/dists/{name}/{version}/{ref}.{type}`), counting its archives.
+async fn build_composer_index(storage: &Storage) -> Option<Vec<RepoInfo>> {
+    let keys = list_keys(storage, "composer/").await?;
+    let mut packages: HashMap<String, (usize, u64, u64)> = HashMap::new();
+    for (key, meta) in &keys {
+        let Some(name) = crate::registry::composer::package_of_archive(key) else {
+            continue;
+        };
+        let entry = packages.entry(name).or_insert((0, 0, 0));
+        entry.0 += 1;
+        entry.1 += meta.size;
+        if meta.modified > entry.2 {
+            entry.2 = meta.modified;
+        }
+    }
+    Some(to_sorted_vec(packages))
+}
+
 /// Hugging Face index: cached files under `hf/models/{repo}/blobs/{digest}`, one entry per
 /// repository id (one or two segments), counting its cached files.
 async fn build_hf_index(storage: &Storage) -> Option<Vec<RepoInfo>> {
@@ -1092,6 +1121,22 @@ mod tests {
         // Invalidate makes it dirty again
         idx.invalidate();
         assert!(idx.is_dirty());
+    }
+
+    /// An invalidation between the start of a rebuild and the index it stores is not lost: the
+    /// stored listing may predate the write, so the index stays marked for the next read.
+    #[test]
+    fn an_invalidation_during_a_rebuild_leaves_the_index_dirty() {
+        // Fork mechanism: a rebuild clears the dirty flag when it starts, not when it stores.
+        let idx = RegistryIndex::new();
+        assert!(idx.dirty.swap(false, Ordering::AcqRel));
+        idx.invalidate();
+        idx.set(Vec::new());
+        assert!(idx.is_dirty());
+        // The next rebuild, started after the write, covers it.
+        assert!(idx.dirty.swap(false, Ordering::AcqRel));
+        idx.set(Vec::new());
+        assert!(!idx.is_dirty());
     }
 
     #[test]
@@ -1725,6 +1770,27 @@ mod tests {
         let repos = build_docker_index(&s).await.expect("index built");
         assert_eq!(repos[0].versions, 1);
         assert_eq!(repos[0].size, 4, "the sidecar's bytes are stored bytes");
+    }
+
+    /// A push under a registry host or prefix is listed under the name it was pushed as, apart
+    /// from the upstream's copy of the name without the host.
+    #[tokio::test]
+    async fn docker_index_lists_a_push_under_a_host_by_its_full_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Storage::new_local(dir.path().to_str().unwrap());
+        s.put("docker/_/quay.io/org/img/manifests/v1.json", b"{}")
+            .await
+            .unwrap();
+        s.put("docker/_/hub/acme/tool/manifests/v1.json", b"{}")
+            .await
+            .unwrap();
+        s.put("docker/quay.io/org/img/manifests/up.json", b"{}")
+            .await
+            .unwrap();
+        let repos = build_docker_index(&s).await.expect("index built");
+        let mut names: Vec<&str> = repos.iter().map(|r| r.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["hub/acme/tool", "org/img", "quay.io/org/img"]);
     }
 
     /// only tags count as versions: a sha512 digest copy of a manifest is not one.

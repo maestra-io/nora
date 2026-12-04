@@ -120,11 +120,7 @@ async fn a_per_registry_minimum_age_alone_holds_a_young_tarball() {
         cfg.curation.mode = crate::config::CurationMode::Enforce;
         cfg.curation.npm.min_release_age = Some("3d".to_string());
     });
-    let iso = |ago: i64| {
-        (chrono::Utc::now() - chrono::Duration::seconds(ago))
-            .format("%Y-%m-%dT%H:%M:%S%.3fZ")
-            .to_string()
-    };
+    let iso = |ago: i64| crate::registry::npm::npm_time(crate::datetime::ago(ago));
     let packument = serde_json::json!({
         "name": "left-pad",
         "versions": { "1.3.0": {}, "1.2.0": {} },

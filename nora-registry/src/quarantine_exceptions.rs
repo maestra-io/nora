@@ -14,8 +14,8 @@
 //! `nora_docker_quarantine_exceptions_invalid`. At start there is no last good list, so a
 //! bad file means none.
 
+use crate::datetime::{now_unix, parse_rfc3339_relaxed};
 use arc_swap::ArcSwap;
-use chrono::{DateTime, Utc};
 use parking_lot::{Mutex, RwLock};
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -71,14 +71,14 @@ pub fn parse(text: &str, now: i64) -> Result<HashMap<String, Exception>, String>
         if e.reason.trim().is_empty() {
             return Err(format!("{at}: reason is empty"));
         }
-        let expires = DateTime::parse_from_rfc3339(&e.expires)
-            .map_err(|err| {
+        let expires = parse_rfc3339_relaxed(&e.expires)
+            .ok_or_else(|| {
                 format!(
-                    "{at}: expires {:?} is not RFC 3339 with an offset: {err}",
+                    "{at}: expires {:?} is not RFC 3339 with an offset",
                     e.expires
                 )
             })?
-            .timestamp();
+            .unix();
         if expires > now + MAX_AHEAD_SECS {
             return Err(format!(
                 "{at}: expires {} is more than 7 days after now",
@@ -123,7 +123,7 @@ impl QuarantineExceptions {
             self.named.read().get(digest)?.clone()
         };
         let entry = list.get(&listed)?;
-        (entry.expires > Utc::now().timestamp()).then(|| (listed, entry.clone()))
+        (entry.expires > now_unix()).then(|| (listed, entry.clone()))
     }
 
     /// Admit what `manifest`, admitted by `listed`'s entry, names.
@@ -140,7 +140,7 @@ impl QuarantineExceptions {
 
     /// Re-read `path` (start and every [`RELOAD_EVERY`]).
     pub fn reload(&self, path: &str) {
-        let now = Utc::now().timestamp();
+        let now = now_unix();
         let read = std::fs::read(path);
         let active = |list: &HashMap<String, Exception>| {
             list.values().filter(|e| e.expires > now).count() as i64
@@ -247,13 +247,34 @@ mod tests {
         assert!(parse(&file(D, "x", "2027-01-22T08:00:00Z"), NOW).is_ok());
     }
 
+    /// `expires` reads as it did under chrono (#1282): an offset, a fraction and `Z` give the
+    /// same instant, and a date without a time or a zone is refused.
+    #[test]
+    fn expires_reads_as_before_the_date_module() {
+        for spelled in [
+            "2027-01-20T00:00:00Z",
+            "2027-01-20T02:00:00+02:00",
+            "2027-01-19T19:00:00-05:00",
+            "2027-01-20T00:00:00.000Z",
+        ] {
+            assert_eq!(
+                parse(&file(D, "x", spelled), NOW).unwrap()[D].expires,
+                1_800_403_200,
+                "{spelled}"
+            );
+        }
+        for refused in ["2027-01-20", "2027-01-20T00:00:00", "20 Jan 2027"] {
+            assert!(parse(&file(D, "x", refused), NOW).is_err(), "{refused}");
+        }
+    }
+
     #[test]
     fn a_bad_file_keeps_the_last_good_list_and_names_follow_their_entry() {
         let _gauges = GAUGES.lock();
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("exceptions.toml");
         let path = path.to_str().unwrap();
-        let soon = (Utc::now() + chrono::Duration::days(1)).to_rfc3339();
+        let soon = crate::datetime::ago(-86_400).rfc3339();
         let ex = QuarantineExceptions::default();
         assert!(ex.covering(D).is_none());
 

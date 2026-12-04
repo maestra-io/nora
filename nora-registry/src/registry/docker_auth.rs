@@ -222,7 +222,10 @@ impl DockerAuth {
             .and_then(|v| v.as_str())
             .map(String::from)
             .ok_or(TokenError::Unavailable)?;
-        Ok((token, token_lifetime(&json, chrono::Utc::now())))
+        Ok((
+            token,
+            token_lifetime(&json, crate::datetime::UtcTime::now()),
+        ))
     }
 }
 
@@ -233,7 +236,7 @@ const TOKEN_EXPIRY_MARGIN: Duration = Duration::from_secs(10);
 /// Remaining lifetime of a token response at `now`, per the Docker token spec:
 /// `expires_in` seconds (60 when absent) counted from `issued_at` (now when absent
 /// or unparsable). A token issued with a 60 s lifetime must not be cached for 300 s.
-fn token_lifetime(json: &serde_json::Value, now: chrono::DateTime<chrono::Utc>) -> Duration {
+fn token_lifetime(json: &serde_json::Value, now: crate::datetime::UtcTime) -> Duration {
     let expires_in = json
         .get("expires_in")
         .and_then(|v| v.as_u64())
@@ -241,12 +244,8 @@ fn token_lifetime(json: &serde_json::Value, now: chrono::DateTime<chrono::Utc>) 
     let age = json
         .get("issued_at")
         .and_then(|v| v.as_str())
-        .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
-        .map(|issued| {
-            (now - issued.with_timezone(&chrono::Utc))
-                .num_seconds()
-                .max(0) as u64
-        })
+        .and_then(crate::datetime::parse_rfc3339_relaxed)
+        .map(|issued| issued.seconds_until(now).max(0) as u64)
         .unwrap_or(0);
     Duration::from_secs(expires_in.saturating_sub(age))
 }
@@ -367,9 +366,7 @@ mod tests {
     /// C55: the cache lifetime comes from `expires_in`/`issued_at`, not a fixed 300 s.
     #[test]
     fn test_token_lifetime_honours_expires_in_and_issued_at() {
-        let now = chrono::DateTime::parse_from_rfc3339("2026-10-11T12:00:00Z")
-            .unwrap()
-            .with_timezone(&chrono::Utc);
+        let now = crate::datetime::parse_rfc3339_relaxed("2026-10-11T12:00:00Z").unwrap();
         let life = |j: serde_json::Value| token_lifetime(&j, now).as_secs();
         assert_eq!(
             life(serde_json::json!({"token": "t", "expires_in": 300})),

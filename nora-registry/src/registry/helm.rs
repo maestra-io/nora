@@ -615,7 +615,7 @@ async fn record_first_sight(
     let Some(previous) = previous else {
         return Ok(seen);
     };
-    let now = chrono::Utc::now().timestamp();
+    let now = crate::datetime::now_unix();
     let held = keep_cached_rows(state, repo, &mut seen, now).await;
     let recorded = record_sightings(&mut seen, &previous, refreshed, now);
     if record_copies(state, repo, refreshed, &mut seen).await || recorded || held {
@@ -1604,6 +1604,20 @@ serverInfo:
         assert!(!is_valid_chart_version("1.0/x"));
         assert!(!is_valid_chart_version(""));
     }
+
+    /// The first-seen ledger keeps the bytes NORA wrote before its dates left chrono (1.4.6
+    /// sync head): whole unix seconds, read back to the same instants.
+    #[test]
+    fn the_first_seen_ledger_keeps_its_stored_spelling() {
+        let mut row = Sighting::new("sha256:new".into(), 1_700_000_000, None);
+        let mut earlier = Sighting::new("sha256:old".into(), 1_600_000_000, Some(1_650_000_000));
+        earlier.checked = false;
+        row.earlier.push(earlier);
+        let ledger: FirstSeen = BTreeMap::from([("a/1.0.0".to_string(), row)]);
+        let stored = r#"{"a/1.0.0":{"digest":"sha256:new","seen":1700000000,"checked":true,"earlier":[{"digest":"sha256:old","seen":1600000000,"kept":1650000000}]}}"#;
+        assert_eq!(serde_json::to_string(&ledger).unwrap(), stored);
+        assert_eq!(serde_json::from_str::<FirstSeen>(stored).unwrap(), ledger);
+    }
 }
 
 #[cfg(test)]
@@ -1620,7 +1634,7 @@ mod integration_tests {
     const OLD: &str = "2020-01-01T00:00:00Z";
 
     fn now_iso() -> String {
-        chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()
+        crate::datetime::UtcTime::now().rfc3339_secs()
     }
 
     fn index_yaml(versions: &[(&str, &str, &str, &[u8])]) -> String {
@@ -2416,7 +2430,7 @@ mod integration_tests {
             let up = staged_upstream(&[index], &[]).await;
             let ctx = dated_context(&up, storage.clone());
             assert_eq!(listed(&index_json(&ctx).await), ["1.0.0"]);
-            let seen = chrono::Utc::now().timestamp() - 10 * 86_400;
+            let seen = crate::datetime::now_unix() - 10 * 86_400;
             let ledger = format!(
                 r#"{{"demo/1.0.0":{{"digest":"sha256:{}","seen":{seen}}}}}"#,
                 sha(b"one, re-pushed")

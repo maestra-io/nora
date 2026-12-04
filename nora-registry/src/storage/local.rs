@@ -10,7 +10,7 @@ use std::sync::Arc;
 use tokio::fs;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
-use super::{FileMeta, Result, StorageBackend, StorageError};
+use super::{FileMeta, Result, ServerPresence, StorageBackend, StorageError};
 use crate::hash_pin_store::HashPinStore;
 
 /// The hash-pin sidecar is backend bookkeeping, not a stored artifact: it is
@@ -150,6 +150,18 @@ fn readable_listing_root(root: &Path) -> std::result::Result<(), StorageError> {
     }
 }
 
+/// Whether a listing's directory is there to walk. Missing, or under a stored file, is nothing
+/// to list; a directory whose presence cannot be told — an ancestor that cannot be passed
+/// through (`EACCES`), an I/O error — is an error, where `Path::exists` would call it missing
+/// and the listing would answer "nothing here" for keys that may be stored.
+fn listing_root_present(root: &Path) -> std::result::Result<bool, StorageError> {
+    match std::fs::metadata(root) {
+        Ok(_) => readable_listing_root(root).map(|()| true),
+        Err(e) if is_missing(&e) => Ok(false),
+        Err(e) => Err(StorageError::Io(e)),
+    }
+}
+
 /// Remove the staging directories of dead instances: those whose lock can be taken,
 /// those without a lock file, and `.new-*` ones abandoned half-created. A directory
 /// whose lock is held belongs to a live instance and is left alone, and so is any
@@ -202,6 +214,74 @@ fn remove_dead_staging(staging_root: &Path) {
     if removed > 0 {
         tracing::info!(removed, dir = %staging_root.display(), "Removed the staging directories of dead instances");
     }
+}
+
+/// Whether a process other than this one holds the lock of a staging directory under
+/// `root` (#988). Every server holds its own from start to exit (see [`Staging`]) and the
+/// kernel drops it with the process, so a server killed by SIGKILL leaves a directory whose
+/// lock anyone can take: a dead server never reads as running, and no heartbeat can go
+/// stale. `own` is this process's staging directory, whose lock it holds itself.
+///
+/// The probe takes a shared lock and drops it at once; it never removes anything. `.new-*`
+/// directories are skipped: one belongs to a server between creating its lock file and
+/// locking it, and a probe holding that lock then would make the server start without
+/// staging. A starting server's sweep can find a dead directory's lock held by a probe for
+/// that instant and leave the directory for its next start. A lock that cannot be tested
+/// makes the answer [`ServerPresence::Unknown`] unless another one is held.
+#[cfg(unix)]
+fn staging_presence(root: &Path, own: Option<&Path>) -> ServerPresence {
+    use rustix::fs::{flock, FlockOperation};
+    let entries = match std::fs::read_dir(root.join(crate::validation::STAGING_DIR)) {
+        Ok(entries) => entries,
+        // No staging at all: no server started here. A staging path that is not a directory
+        // says nothing: a server whose staging failed runs without one.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return ServerPresence::NotRunning,
+        Err(_) => return ServerPresence::Unknown,
+    };
+    let mut presence = ServerPresence::NotRunning;
+    for entry in entries {
+        let Ok(entry) = entry else {
+            presence = ServerPresence::Unknown;
+            continue;
+        };
+        // `DirEntry::metadata` does not follow symlinks.
+        let meta = match entry.metadata() {
+            Ok(meta) => meta,
+            // Removed since the listing: a dead owner's (see [`Staging`]).
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                presence = ServerPresence::Unknown;
+                continue;
+            }
+        };
+        let dir = entry.path();
+        if !meta.is_dir()
+            || entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(STAGING_NEW_PREFIX)
+            || own == Some(dir.as_path())
+        {
+            continue;
+        }
+        match std::fs::File::open(dir.join(STAGING_LOCK_FILE)) {
+            Ok(lock) => match flock(&lock, FlockOperation::NonBlockingLockShared) {
+                // A dead owner's; dropping `lock` releases it.
+                Ok(()) => {}
+                Err(e) if e == rustix::io::Errno::WOULDBLOCK => return ServerPresence::Running,
+                Err(_) => presence = ServerPresence::Unknown,
+            },
+            // Being removed: a dead owner's (see [`Staging`]).
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => presence = ServerPresence::Unknown,
+        }
+    }
+    presence
+}
+
+#[cfg(not(unix))]
+fn staging_presence(_root: &Path, _own: Option<&Path>) -> ServerPresence {
+    ServerPresence::Unknown
 }
 
 /// This instance's staging directory, opening it on first use.
@@ -726,6 +806,13 @@ impl LocalStorage {
     /// caller renames it into place.
     async fn write_tmp(&self, dest: &Path, data: &[u8], place: TmpPlace) -> Result<TmpFileGuard> {
         let (tmp, mut file) = self.create_tmp_in(dest, place).await?;
+        // Fork: what is kept under the token prefix (API token hashes, the Docker token
+        // signing key) is owner-only, made so before a byte of it is written.
+        if dest.starts_with(self.base_path.join(crate::tokens::STORAGE_PREFIX)) {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .await?;
+        }
         file.write_all(data).await?;
         file.flush().await?;
         file.sync_all().await?;
@@ -1009,6 +1096,9 @@ impl StorageBackend for LocalStorage {
         // Body and pin of one version, as the streamed reads get them (#1153).
         let (mut file, meta, pin) = self.open_version(key).await?;
 
+        // Sized from the file at hand (a write replaces it by a rename, so its length holds):
+        // read to its end, the buffer is the file once, not grown by doubling to twice its
+        // size, and goes on as the body without a copy (#1305).
         let mut buffer = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
         file.read_to_end(&mut buffer).await?;
 
@@ -1068,10 +1158,10 @@ impl StorageBackend for LocalStorage {
         // Use blocking task for filesystem traversal
         tokio::task::spawn_blocking(move || {
             let mut results = Vec::new();
-            // A missing root lists nothing; one a parent denies access to is an error
-            // (`exists()` reads both as absent).
             if let Some(root) = list_root(&base, &prefix) {
-                readable_listing_root(&root)?;
+                if !listing_root_present(&root)? {
+                    return Ok(results);
+                }
                 Self::list_files_sync(&root, &base, &prefix, &mut results);
             }
             results.sort();
@@ -1087,10 +1177,10 @@ impl StorageBackend for LocalStorage {
 
         tokio::task::spawn_blocking(move || {
             let mut results = Vec::new();
-            // A missing root lists nothing; one a parent denies access to is an error
-            // (`exists()` reads both as absent).
             if let Some(root) = list_root(&base, &prefix) {
-                readable_listing_root(&root)?;
+                if !listing_root_present(&root)? {
+                    return Ok(results);
+                }
                 Self::list_files_with_meta_sync(&root, &base, &prefix, &mut results);
             }
             results.sort_by(|a, b| a.0.cmp(&b.0));
@@ -1189,6 +1279,20 @@ impl StorageBackend for LocalStorage {
         {
             tracing::warn!(error = %e, "Opening the staging directory failed");
         }
+    }
+
+    async fn server_presence(&self) -> ServerPresence {
+        let cell = Arc::clone(&self.staging);
+        let root = self.base_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let own = cell
+                .get()
+                .and_then(Option::as_ref)
+                .map(|staging| staging.dir.as_path());
+            staging_presence(&root, own)
+        })
+        .await
+        .unwrap_or(ServerPresence::Unknown)
     }
 
     async fn put_from_path(&self, key: &str, src: &Path, sha256: Option<&str>) -> Result<()> {
@@ -1811,6 +1915,50 @@ mod tests {
             .is_empty());
     }
 
+    /// A listing under a directory that cannot be passed through is an error too: whether the
+    /// listed directory is there cannot be told, and "nothing here" would be a guess a caller
+    /// acts on (a hosted name taken for an upstream's). What is not there is still nothing,
+    /// a path through a stored file included.
+    #[tokio::test]
+    async fn a_listing_under_an_ancestor_that_cannot_be_entered_is_an_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().unwrap();
+        let storage = LocalStorage::new(dir.path().to_str().unwrap());
+        put(
+            &storage,
+            "composer/hosted/acme/lib/versions/1.0.0.0.json",
+            b"{}",
+        )
+        .await
+        .unwrap();
+        put(&storage, "raw/file.txt", b"x").await.unwrap();
+        let vendor = dir.path().join("composer/hosted/acme");
+        std::fs::set_permissions(&vendor, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let blocked = std::fs::metadata(vendor.join("lib")).is_err();
+        let own = storage.list("composer/hosted/acme/lib/versions/").await;
+        let meta = storage
+            .list_with_meta("composer/hosted/acme/lib/versions/")
+            .await;
+        std::fs::set_permissions(&vendor, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if blocked {
+            assert!(own.is_err(), "{own:?}");
+            assert!(meta.is_err(), "{meta:?}");
+        } else {
+            eprintln!("skipped: this user passes through a directory without permissions");
+        }
+        assert!(storage
+            .list("composer/hosted/none/versions/")
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(storage.list("raw/file.txt/x/").await.unwrap().is_empty());
+        assert!(storage
+            .list_with_meta("raw/file.txt/x/")
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_writers_never_split_body_from_pin() {
         let dir = TempDir::new().unwrap();
@@ -2202,6 +2350,157 @@ mod tests {
         assert!(
             young.exists(),
             "a directory still being created was removed"
+        );
+    }
+
+    /// #988: another instance on the store reads as running from start to exit, without a
+    /// write; an instance never counts itself; a dead one's staging, left behind with its
+    /// lock file, reads as not running, and the probe removes nothing.
+    #[test]
+    fn a_live_instance_reads_as_running_and_a_dead_one_does_not() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().to_str().unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+
+        let server = LocalStorage::new(root);
+        rt.block_on(server.prepare());
+        let server_dir = server.staging_dir().unwrap().to_path_buf();
+        let command = LocalStorage::new(root);
+        assert_eq!(
+            rt.block_on(command.server_presence()),
+            ServerPresence::Running
+        );
+        assert_eq!(
+            rt.block_on(server.server_presence()),
+            ServerPresence::NotRunning,
+            "an instance counted its own staging lock"
+        );
+
+        drop(server);
+        assert_eq!(
+            rt.block_on(command.server_presence()),
+            ServerPresence::NotRunning
+        );
+        assert!(
+            server_dir.join(STAGING_LOCK_FILE).exists(),
+            "the dead instance's staging is gone: the probe removed it, or the test proves nothing"
+        );
+    }
+
+    /// A store no server ever started on has no staging: not running.
+    #[test]
+    fn a_store_without_staging_reads_as_not_running() {
+        let dir = TempDir::new().unwrap();
+        let storage = LocalStorage::new(dir.path().to_str().unwrap());
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        assert_eq!(
+            rt.block_on(storage.server_presence()),
+            ServerPresence::NotRunning
+        );
+    }
+
+    /// A staging path the probe cannot read whole says nothing either way: a `.nora-staging`
+    /// that is a file, and one whose entries cannot be examined, read as unknown, never as
+    /// not running (#988).
+    #[test]
+    fn a_staging_the_probe_cannot_read_reads_as_unknown() {
+        use std::os::unix::fs::PermissionsExt;
+        let rt = tokio::runtime::Runtime::new().unwrap();
+
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join(crate::validation::STAGING_DIR), b"").unwrap();
+        let storage = LocalStorage::new(dir.path().to_str().unwrap());
+        assert_eq!(
+            rt.block_on(storage.server_presence()),
+            ServerPresence::Unknown,
+            "a staging path that is a file"
+        );
+
+        // Readable but not searchable: the entries are listed, their metadata is not.
+        let dir = TempDir::new().unwrap();
+        let server = LocalStorage::new(dir.path().to_str().unwrap());
+        rt.block_on(server.prepare());
+        let staging = dir.path().join(crate::validation::STAGING_DIR);
+        let own = server.staging_dir().unwrap().to_path_buf();
+        std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o644)).unwrap();
+        if std::fs::symlink_metadata(&own).is_ok() {
+            // Root searches it anyway: the case cannot be built here.
+            std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o755)).unwrap();
+            return;
+        }
+        let command = LocalStorage::new(dir.path().to_str().unwrap());
+        let presence = rt.block_on(command.server_presence());
+        std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            presence,
+            ServerPresence::Unknown,
+            "a staging without search permission"
+        );
+    }
+
+    /// A `.new-*` directory is not probed: its lock file exists unlocked for an instant
+    /// before its server locks it, and a probe holding it then would cost that server its
+    /// staging. Its lock held here stands for that server.
+    #[test]
+    fn a_half_created_staging_directory_is_not_probed() {
+        let dir = TempDir::new().unwrap();
+        let new = dir
+            .path()
+            .join(crate::validation::STAGING_DIR)
+            .join(format!("{STAGING_NEW_PREFIX}0123456789abcdef"));
+        std::fs::create_dir_all(&new).unwrap();
+        let lock = std::fs::File::create(new.join(STAGING_LOCK_FILE)).unwrap();
+        assert!(try_lock_exclusive(&lock).unwrap());
+
+        let storage = LocalStorage::new(dir.path().to_str().unwrap());
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        assert_eq!(
+            rt.block_on(storage.server_presence()),
+            ServerPresence::NotRunning
+        );
+    }
+
+    /// A lock file that cannot be opened (here a symlink loop) says nothing either way:
+    /// unknown, unless another instance's lock is held.
+    #[test]
+    fn an_untestable_lock_reads_as_unknown_unless_another_is_held() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().to_str().unwrap();
+        let odd = dir
+            .path()
+            .join(crate::validation::STAGING_DIR)
+            .join("0123456789abcdef");
+        std::fs::create_dir_all(&odd).unwrap();
+        std::os::unix::fs::symlink(STAGING_LOCK_FILE, odd.join(STAGING_LOCK_FILE)).unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+
+        let command = LocalStorage::new(root);
+        assert_eq!(
+            rt.block_on(command.server_presence()),
+            ServerPresence::Unknown
+        );
+
+        // A lock path that runs through a file (`ENOTDIR`) cannot be tested either; only a
+        // lock that is gone (`ENOENT`, a dead owner's directory being removed) is skipped.
+        let other = TempDir::new().unwrap();
+        let odd = other
+            .path()
+            .join(crate::validation::STAGING_DIR)
+            .join("fedcba9876543210");
+        std::fs::create_dir_all(&odd).unwrap();
+        std::fs::write(odd.join("plain"), b"").unwrap();
+        std::os::unix::fs::symlink("plain/child", odd.join(STAGING_LOCK_FILE)).unwrap();
+        assert_eq!(
+            rt.block_on(LocalStorage::new(other.path().to_str().unwrap()).server_presence()),
+            ServerPresence::Unknown,
+            "a lock path through a file"
+        );
+
+        let server = LocalStorage::new(root);
+        rt.block_on(server.prepare());
+        assert_eq!(
+            rt.block_on(command.server_presence()),
+            ServerPresence::Running
         );
     }
 

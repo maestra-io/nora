@@ -198,6 +198,7 @@ pub(super) fn ctx_for(upstream: &ScriptedUpstream, proxy_timeout: u64) -> TestCo
             namespace: None,
             prefix: None,
             namespaces: Vec::new(),
+            metadata_ttl: None,
         }];
     })
 }
@@ -487,6 +488,7 @@ async fn refused_resume_does_not_trip_breaker() {
             namespace: None,
             prefix: None,
             namespaces: Vec::new(),
+            metadata_ttl: None,
         }];
     });
 
@@ -641,4 +643,107 @@ async fn a061_range_of_a_poisoned_fill_gets_no_byte() {
             }
         }
     }
+}
+
+/// #1191: a resume the upstream answers 429 ends the fill at once — it is not resumed
+/// four more times into the limit — records the window, so the next pull of the blob is a
+/// 429 that does not ask the upstream, and leaves the breaker closed at a threshold of one.
+#[tokio::test]
+async fn a_rate_limited_resume_ends_the_fill_and_opens_the_window() {
+    use axum::routing::get;
+    let (blob, digest) = layer(96 * 1024);
+    let blob = Arc::new(blob);
+    let hits = Arc::new(AtomicUsize::new(0));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let (b, h) = (blob.clone(), hits.clone());
+    // The first GET sends a third of the blob and breaks off; every later GET is a 429.
+    let app = Router::new().route(
+        "/v2/{*rest}",
+        get(move || {
+            let (blob, hits) = (b.clone(), h.clone());
+            async move {
+                if hits.fetch_add(1, Ordering::SeqCst) > 0 {
+                    return Response::builder()
+                        .status(StatusCode::TOO_MANY_REQUESTS)
+                        .header(header::RETRY_AFTER, "7")
+                        .body(Body::from(r#"{"errors":[{"code":"TOOMANYREQUESTS"}]}"#))
+                        .unwrap();
+                }
+                let third = blob.len() / 3;
+                let pieces: Vec<std::io::Result<Bytes>> = vec![
+                    Ok(Bytes::copy_from_slice(&blob[..third])),
+                    Err(std::io::Error::other("connection cut")),
+                ];
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_LENGTH, blob.len())
+                    .body(Body::from_stream(futures::stream::iter(pieces).then(
+                        |p| async move {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            p
+                        },
+                    )))
+                    .unwrap()
+            }
+        }),
+    );
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let upstream_url = url.clone();
+    let ctx = create_test_context_with_config(move |cfg| {
+        // One failure would open the breaker: the resume's 429 must not count as one.
+        cfg.circuit_breaker.enabled = true;
+        cfg.circuit_breaker.failure_threshold = 1;
+        cfg.circuit_breaker.reset_timeout = 3600;
+        cfg.docker.proxy_timeout = 5;
+        cfg.docker.upstreams = vec![crate::config::DockerUpstream {
+            trust_upstream_dates: false,
+            date_token_file: None,
+            token_hosts: Vec::new(),
+            url: upstream_url,
+            auth: None,
+            auth_env: None,
+            namespace: None,
+            prefix: None,
+            namespaces: Vec::new(),
+            metadata_ttl: None,
+        }];
+    });
+
+    let response = pull(&ctx, &digest).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX).await;
+    assert!(body.is_err(), "the fill cannot complete under the limit");
+    let started = std::time::Instant::now();
+    while proxy_temp_count(&ctx) > 0 && started.elapsed() < Duration::from_secs(10) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        2,
+        "resumed into the rate limit"
+    );
+    let cb_key = crate::circuit_breaker::upstream_key("docker", &url);
+    assert!(
+        ctx.state
+            .circuit_breaker
+            .rate_limits()
+            .check(&cb_key)
+            .is_err(),
+        "the resume's 429 opened no window"
+    );
+    let health = ctx.state.circuit_breaker.health_snapshot("docker");
+    assert_eq!(
+        health.map(|h| h.status),
+        Some("closed"),
+        "the resume's 429 counted as a failure"
+    );
+
+    let response = pull(&ctx, &digest).await;
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(response.headers().get(header::RETRY_AFTER).is_some());
+    assert_eq!(hits.load(Ordering::SeqCst), 2, "asked inside the window");
+    server.abort();
 }

@@ -308,9 +308,7 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     fn iso_ago(secs: i64) -> String {
-        (chrono::Utc::now() - chrono::Duration::seconds(secs))
-            .format("%Y-%m-%dT%H:%M:%S%.3fZ")
-            .to_string()
+        crate::registry::npm::npm_time(crate::datetime::ago(secs))
     }
 
     const OLD: i64 = 30 * 86400;

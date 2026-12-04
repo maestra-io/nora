@@ -244,6 +244,9 @@ pub struct TokenStore {
     storage: Storage,
     /// In-memory cache: SHA256(token) -> verified result (avoids Argon2 per request)
     cache: Arc<RwLock<HashMap<String, CachedToken>>>,
+    /// The tokens still in the store, by file id, for what speaks for a token verified before
+    /// (a Docker token, #1226): filled and purged like `cache`.
+    live: Arc<RwLock<HashMap<String, CachedToken>>>,
     /// How long a cached verification is trusted before the slow path re-reads
     /// storage. Shorter = smaller cross-replica revocation window.
     cache_ttl: Duration,
@@ -317,6 +320,7 @@ impl TokenStore {
         Self {
             storage,
             cache: Arc::new(RwLock::new(HashMap::new())),
+            live: Arc::new(RwLock::new(HashMap::new())),
             cache_ttl,
             pending_last_used: Arc::new(RwLock::new(HashMap::new())),
             record_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -425,24 +429,7 @@ impl TokenStore {
         }
         let key = record_key(&cache_key[..16]);
         let seen = self.revocations.load(Ordering::SeqCst);
-        let content = match self.storage.get(&key).await {
-            Ok(c) => c,
-            Err(StorageError::NotFound) => return Err(TokenError::NotFound),
-            Err(e) => return Err(TokenError::Storage(e.to_string())),
-        };
-
-        // A revoke marks the token before it deletes the record: a record beside a revoked
-        // mark is revoked, also when the delete or a restore's cleanup did not finish.
-        if let Some(mark) = revoked_key(&key) {
-            match self.storage.get(&mark).await {
-                Ok(_) => return Err(TokenError::NotFound),
-                Err(StorageError::NotFound) => {}
-                Err(e) => return Err(TokenError::Storage(e.to_string())),
-            }
-        }
-
-        let mut info: TokenInfo =
-            serde_json::from_slice(&content).map_err(|e| TokenError::Storage(e.to_string()))?;
+        let mut info = self.read_record(&key).await?;
 
         // Verify hash: try Argon2id first, fall back to legacy SHA256
         let hash_valid = if info.token_hash.starts_with("$argon2") {
@@ -552,6 +539,70 @@ impl TokenStore {
         }
     }
 
+    /// The record at `key` as a verify reads it: `NotFound` when there is none or its
+    /// revocation mark is there (a revoke marks the token before it deletes the record, so a
+    /// record beside a mark is revoked, also when the delete or a restore's cleanup did not
+    /// finish), `Storage` when it cannot be read or parsed.
+    async fn read_record(&self, key: &str) -> Result<TokenInfo, TokenError> {
+        let content = match self.storage.get(key).await {
+            Ok(c) => c,
+            Err(StorageError::NotFound) => return Err(TokenError::NotFound),
+            Err(e) => return Err(TokenError::Storage(e.to_string())),
+        };
+        if let Some(mark) = revoked_key(key) {
+            match self.storage.get(&mark).await {
+                Ok(_) => return Err(TokenError::NotFound),
+                Err(StorageError::NotFound) => {}
+                Err(e) => return Err(TokenError::Storage(e.to_string())),
+            }
+        }
+        serde_json::from_slice(&content).map_err(|e| TokenError::Storage(e.to_string()))
+    }
+
+    /// Whether the token with file id `file_id` (from [`file_id`]) is still valid: not revoked,
+    /// not expired. Its owner and role when it is. For what was issued on a token verified
+    /// before and speaks for it since, a Docker token (#1226): the hash is not checked again,
+    /// the record and its revocation mark are. A revoke on this instance is seen at once, as by
+    /// [`TokenStore::verify_token`]: the check is cached like a verification, under the same
+    /// revocation count and purge.
+    pub async fn verify_token_id(&self, file_id: &str) -> Result<(String, Role), TokenError> {
+        if !is_valid_hash_prefix(file_id) {
+            return Err(TokenError::InvalidFormat);
+        }
+        let cached = self
+            .live
+            .read()
+            .get(file_id)
+            .filter(|cached| cached.cached_at.elapsed() < self.cache_ttl)
+            .map(|cached| (cached.user.clone(), cached.role.clone(), cached.expires_at));
+        let (user, role, expires_at) = match cached {
+            Some(cached) => cached,
+            None => {
+                let seen = self.revocations.load(Ordering::SeqCst);
+                let info = self.read_record(&record_key(file_id)).await?;
+                let mut live = self.live.write();
+                if self.revocations.load(Ordering::SeqCst) == seen {
+                    live.insert(
+                        file_id.to_string(),
+                        CachedToken {
+                            user: info.user.clone(),
+                            role: info.role.clone(),
+                            expires_at: info.expires_at,
+                            cached_at: Instant::now(),
+                        },
+                    );
+                }
+                (info.user, info.role, info.expires_at)
+            }
+        };
+        let now = now_secs();
+        if now > expires_at {
+            return Err(TokenError::Expired);
+        }
+        self.touch_last_used(file_id, now);
+        Ok((user, role))
+    }
+
     /// List all tokens for a user (returns TokenListEntry with file_id)
     pub async fn list_tokens(&self, user: &str) -> Vec<TokenListEntry> {
         self.list_all_tokens()
@@ -652,6 +703,9 @@ impl TokenStore {
         self.cache
             .write()
             .retain(|_, cached| cached.cached_at.elapsed() < self.cache_ttl);
+        self.live
+            .write()
+            .retain(|_, cached| cached.cached_at.elapsed() < self.cache_ttl);
 
         let pending: HashMap<String, u64> = {
             let mut map = self.pending_last_used.write();
@@ -722,6 +776,7 @@ impl TokenStore {
         self.cache
             .write()
             .retain(|k, _| !k.starts_with(hash_prefix));
+        self.live.write().remove(hash_prefix);
     }
 
     /// Revoke a token by its hash prefix.
@@ -931,6 +986,11 @@ fn verify_token_argon2(token: &str, hash: &str) -> bool {
             .is_ok(),
         Err(_) => false,
     }
+}
+
+/// The file id of an API token: what names it on disk, in the token list and in a revoke.
+pub fn file_id(token: &str) -> String {
+    sha256_hex(token)[..16].to_string()
 }
 
 /// SHA256 hex digest (used for file naming and legacy hash verification)
@@ -2046,5 +2106,37 @@ mod tests {
             storage.get(&key).await,
             Err(StorageError::NotFound)
         ));
+    }
+
+    /// A token record keeps the bytes NORA wrote before its dates left chrono (1.4.6 sync
+    /// head): created, expires and last used in whole unix seconds, read back the same. A
+    /// revocation mark holds no date (its body is empty).
+    #[test]
+    fn a_token_record_keeps_its_stored_spelling() {
+        let info = TokenInfo {
+            token_hash: "$argon2id$x".into(),
+            user: "ci".into(),
+            created_at: 1_700_000_000,
+            expires_at: 1_702_592_000,
+            last_used: Some(1_700_000_600),
+            description: None,
+            role: Role::Write,
+        };
+        let stored = r#"{"token_hash":"$argon2id$x","user":"ci","created_at":1700000000,"expires_at":1702592000,"last_used":1700000600,"description":null,"role":"write"}"#;
+        assert_eq!(serde_json::to_string(&info).unwrap(), stored);
+        let read: TokenInfo = serde_json::from_str(stored).unwrap();
+        assert_eq!(
+            (read.created_at, read.expires_at, read.last_used),
+            (1_700_000_000, 1_702_592_000, Some(1_700_000_600))
+        );
+        // A record of a release before roles and last use: read as before.
+        let old: TokenInfo = serde_json::from_str(
+            r#"{"token_hash":"h","user":"u","created_at":1,"expires_at":2,"last_used":null,"description":null}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            (old.created_at, old.expires_at, old.last_used, old.role),
+            (1, 2, None, Role::Read)
+        );
     }
 }

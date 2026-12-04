@@ -24,6 +24,7 @@ use subtle::ConstantTimeEq;
 // Registry Type (re-export from shared module)
 // ============================================================================
 
+pub use crate::datetime::parse_iso8601_to_unix;
 pub use crate::registry_type::RegistryType;
 pub use nora_registry::pypi_files::{parse_pypi_version, pep503_normalize};
 
@@ -119,6 +120,12 @@ pub trait ProxyFilter: Send + Sync {
     /// ([`FilterRequest::publish_date`]).
     fn reads_release_date(&self, _registry: RegistryType) -> bool {
         false
+    }
+
+    /// Fork: whether this filter can decide anything for `registry` (a namespace filter with
+    /// no pattern that holds for it cannot).
+    fn applies_to(&self, _registry: RegistryType) -> bool {
+        true
     }
 
     /// The rules this filter decides by beyond the curation configuration (a rule file's
@@ -404,15 +411,23 @@ impl CurationEngine {
     /// or a namespace filter is set (it runs even with curation off). A format that learns an
     /// alias's canonical name from its upstream, for curation to read, asks only when this
     /// holds.
-    pub fn reads_names(&self) -> bool {
-        self.is_active() || self.namespace_filter.is_some()
+    pub fn reads_names(&self, registry: RegistryType) -> bool {
+        self.is_active() || self.namespace_filter_for(registry)
+    }
+
+    /// Fork: whether a namespace filter with a pattern that holds for `registry` is set
+    /// (`nuget.hosted_ids` alone holds for NuGet only).
+    fn namespace_filter_for(&self, registry: RegistryType) -> bool {
+        self.namespace_filter
+            .as_ref()
+            .is_some_and(|filter| filter.applies_to(registry))
     }
 
     /// Whether a download can be refused by its name: curation enforces, or a namespace filter
     /// is set (its blocks are never audit-only). Where this does not hold, a name curation
     /// cannot learn costs the download nothing.
-    pub fn can_refuse_names(&self) -> bool {
-        self.config.mode == CurationMode::Enforce || self.namespace_filter.is_some()
+    pub fn can_refuse_names(&self, registry: RegistryType) -> bool {
+        self.config.mode == CurationMode::Enforce || self.namespace_filter_for(registry)
     }
 
     /// Access raw metrics counters.
@@ -706,8 +721,8 @@ pub fn is_internal_namespace(engine: &CurationEngine, registry: RegistryType, na
 /// (e.g. npm audit `audits/quick`, whose package names are inside a gzipped
 /// lockfile and cannot be per-name filtered without inflating) use this to decide
 /// whether they must refuse rather than risk leaking internal names upstream (#597).
-pub fn namespace_filter_active(engine: &CurationEngine) -> bool {
-    engine.namespace_filter.is_some()
+pub fn namespace_filter_active(engine: &CurationEngine, registry: RegistryType) -> bool {
+    engine.namespace_filter_for(registry)
 }
 
 /// Extract publish date from file mtime. For hosted (locally published) artifacts
@@ -719,43 +734,6 @@ pub async fn extract_mtime_as_publish_date(
     key: &str,
 ) -> Option<i64> {
     storage.stat(key).await.map(|m| m.modified as i64)
-}
-
-/// Parse an ISO 8601 / RFC 3339 date string to a Unix timestamp (seconds).
-///
-/// Handles common formats from registry metadata:
-/// - `2024-01-15T10:30:00Z` (Go .info `Time` field)
-/// - `2024-01-15T10:30:00.123Z` (npm `time` field)
-/// - `2024-01-15T10:30:00+00:00` (PyPI `upload_time_iso_8601`)
-/// - `2024-01-15T10:30:00.000+0000` (Conan `time` field — non-standard tz offset)
-///
-/// Returns `None` if the string is not parseable.
-pub fn parse_iso8601_to_unix(s: &str) -> Option<i64> {
-    use chrono::{DateTime, FixedOffset, NaiveDateTime};
-
-    // Try RFC 3339 / ISO 8601 with timezone
-    if let Ok(dt) = DateTime::<FixedOffset>::parse_from_rfc3339(s) {
-        return Some(dt.timestamp());
-    }
-
-    // Try without timezone (assume UTC) — some registries omit the Z
-    if let Ok(ndt) = NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f") {
-        return Some(ndt.and_utc().timestamp());
-    }
-    if let Ok(ndt) = NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S") {
-        return Some(ndt.and_utc().timestamp());
-    }
-
-    // Try non-standard offset format without colon: +0000, +0530
-    // (Conan center uses this format)
-    if let Ok(dt) = DateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f%z") {
-        return Some(dt.timestamp());
-    }
-    if let Ok(dt) = DateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%z") {
-        return Some(dt.timestamp());
-    }
-
-    None
 }
 
 /// Whether a check of this artifact's bytes could refuse them: in enforce mode, the filter chain
@@ -1396,8 +1374,8 @@ pub fn pub_version_key(version: &str) -> Option<String> {
 /// parsed versions, so `1.0-1`, `1.0.post1` and `1.0.0.post1` are one version); NuGet's in
 /// NuGet's lowercase normal form (`13.0`, `13.0.0.0` and `13.0.0+build` are `13.0.0`); npm's as
 /// npm publishes them (`v1.3.0` is `1.3.0`); Go's as the go command reads them (`v1.2` is
-/// `v1.2.0`); pub's as pub.dev keeps them (`01.0.0` is `1.0.0`); every other registry's as
-/// written. A string the format would not parse compares as written (NuGet's in lowercase:
+/// `v1.2.0`); pub's as pub.dev keeps them (`01.0.0` is `1.0.0`); Composer's in its normal form
+/// (`v1.0` and `1.0.0.0` are one version); every other registry's as written. A string the format would not parse compares as written (NuGet's in lowercase:
 /// NuGet compares versions without case).
 pub fn curation_version(registry: RegistryType, version: &str) -> String {
     match registry {
@@ -1406,6 +1384,9 @@ pub fn curation_version(registry: RegistryType, version: &str) -> String {
         RegistryType::Npm => npm_version_key(version).unwrap_or_else(|| version.to_string()),
         RegistryType::Go => go_version_key(version).unwrap_or_else(|| version.to_string()),
         RegistryType::PubDart => pub_version_key(version).unwrap_or_else(|| version.to_string()),
+        // Composer's normal form: `v1.0` and `1.0.0.0` are one version.
+        RegistryType::Composer => crate::registry::composer::normalize_version(version)
+            .unwrap_or_else(|| version.to_string()),
         // A Hub commit is hex, served in lower case.
         RegistryType::HuggingFace => version.to_lowercase(),
         RegistryType::Deb => deb_version_key(version).to_string(),
@@ -1439,6 +1420,7 @@ fn rule_version_matches(registry: RegistryType, rule: &str, version: &str) -> bo
             RegistryType::Npm => npm_version_key(version),
             RegistryType::Go => go_version_key(version),
             RegistryType::PubDart => pub_version_key(version),
+            RegistryType::Composer => crate::registry::composer::normalize_version(version),
             _ => None,
         };
         // NuGet compares versions without case: the pattern and the spelling both fold.
@@ -1455,7 +1437,8 @@ fn rule_version_matches(registry: RegistryType, rule: &str, version: &str) -> bo
 
 /// A package name in the form its registry looks it up: PyPI per PEP 503, NuGet and Terraform
 /// in lowercase (NuGet ids resolve without case; Terraform lowercases provider names and
-/// registry.terraform.io answers provider and module paths in any case), Hugging Face repo ids
+/// registry.terraform.io answers provider and module paths in any case), Composer in lowercase
+/// (Composer lowercases a name before it asks a repository), Hugging Face repo ids
 /// in lowercase (the Hub answers `Org/Model` with a redirect to `org/model`), GitHub `owner/repo`
 /// in lowercase (GitHub resolves both without case), cargo as crates.io's
 /// `canon_crate_name` (lowercase, `-` as `_`: `Evil-Crate` and `evil_crate` are one crate),
@@ -1466,10 +1449,12 @@ fn rule_version_matches(registry: RegistryType, rule: &str, version: &str) -> bo
 pub fn curation_name(registry: RegistryType, name: &str) -> String {
     match registry {
         RegistryType::PyPI => pep503_normalize(name),
+        // Composer lowercases a package name before it looks it up.
         RegistryType::Nuget
         | RegistryType::Terraform
         | RegistryType::HuggingFace
-        | RegistryType::Github => name.to_lowercase(),
+        | RegistryType::Github
+        | RegistryType::Composer => name.to_lowercase(),
         RegistryType::Cargo => name.to_lowercase().replace('-', "_"),
         _ => name.to_string(),
     }
@@ -2041,16 +2026,28 @@ impl ProxyFilter for AllowlistFilter {
 /// proxied to upstream registries.
 pub struct NamespaceFilter {
     patterns: Vec<String>,
+    /// Maestra: `nuget.hosted_ids` (#1210), patterns that hold for NuGet ids only. A reserved
+    /// id is an internal namespace of NuGet: one filter answers what is NORA's own.
+    nuget_ids: Vec<String>,
 }
 
 impl NamespaceFilter {
     pub fn new(patterns: Vec<String>) -> Self {
-        Self { patterns }
+        Self {
+            patterns,
+            nuget_ids: Vec::new(),
+        }
+    }
+
+    /// The filter with `nuget.hosted_ids` added, for NuGet requests only.
+    pub fn with_nuget_ids(mut self, ids: Vec<String>) -> Self {
+        self.nuget_ids = ids;
+        self
     }
 
     /// Number of configured patterns.
     pub fn pattern_count(&self) -> usize {
-        self.patterns.len()
+        self.patterns.len() + self.nuget_ids.len()
     }
 }
 
@@ -2059,9 +2056,18 @@ impl ProxyFilter for NamespaceFilter {
         "namespace"
     }
 
+    fn applies_to(&self, registry: RegistryType) -> bool {
+        !self.patterns.is_empty() || (registry == RegistryType::Nuget && !self.nuget_ids.is_empty())
+    }
+
     fn evaluate(&self, request: &FilterRequest) -> Decision {
         let request_name = curation_name(request.registry, &request.name);
-        for pattern in &self.patterns {
+        let nuget_ids: &[String] = if request.registry == RegistryType::Nuget {
+            &self.nuget_ids
+        } else {
+            &[]
+        };
+        for pattern in self.patterns.iter().chain(nuget_ids) {
             if curation_glob_match(request.registry, pattern, &request_name) {
                 return Decision::Block {
                     rule: "namespace".to_string(),
@@ -2540,17 +2546,18 @@ mod tests {
         };
         let mut config = CurationConfig::default();
         let off = CurationEngine::new(config.clone());
-        assert!(!off.reads_names() && !off.can_refuse_names());
+        let hf = RegistryType::HuggingFace;
+        assert!(!off.reads_names(hf) && !off.can_refuse_names(hf));
         let ns = with_namespace(&config);
-        assert!(ns.reads_names() && ns.can_refuse_names());
+        assert!(ns.reads_names(hf) && ns.can_refuse_names(hf));
         config.mode = CurationMode::Audit;
         let audit = CurationEngine::new(config.clone());
-        assert!(audit.reads_names() && !audit.can_refuse_names());
+        assert!(audit.reads_names(hf) && !audit.can_refuse_names(hf));
         let ns = with_namespace(&config);
-        assert!(ns.reads_names() && ns.can_refuse_names());
+        assert!(ns.reads_names(hf) && ns.can_refuse_names(hf));
         config.mode = CurationMode::Enforce;
         let enforce = CurationEngine::new(config);
-        assert!(enforce.reads_names() && enforce.can_refuse_names());
+        assert!(enforce.reads_names(hf) && enforce.can_refuse_names(hf));
     }
 
     /// A test filter that always allows.
@@ -7010,5 +7017,35 @@ mod judged_release_date_tests {
             ),
             None
         );
+    }
+}
+
+/// Maestra (upstream #1210): `nuget.hosted_ids` are internal namespaces of NuGet alone, in the one
+/// namespace filter, so the proxy, search and the first-push rule read one answer.
+#[cfg(test)]
+mod nuget_hosted_ids_tests {
+    use super::*;
+
+    #[test]
+    fn a_hosted_id_is_an_internal_namespace_of_nuget_only() {
+        let mut engine = CurationEngine::new(CurationConfig::default());
+        engine.set_namespace_filter(Box::new(
+            NamespaceFilter::new(vec!["corp.shared.*".into()])
+                .with_nuget_ids(vec!["Corp.Reserved*".into()]),
+        ));
+        for (registry, name, want) in [
+            (RegistryType::Nuget, "corp.reserved.app", true),
+            (RegistryType::Nuget, "Corp.Reserved", true),
+            (RegistryType::Nuget, "corp.shared.lib", true),
+            (RegistryType::Nuget, "corp.other", false),
+            (RegistryType::Npm, "corp.reserved.app", false),
+            (RegistryType::Npm, "corp.shared.lib", true),
+        ] {
+            assert_eq!(
+                is_internal_namespace(&engine, registry, name),
+                want,
+                "{registry:?} {name}"
+            );
+        }
     }
 }

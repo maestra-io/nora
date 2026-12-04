@@ -217,6 +217,7 @@ async fn joiner_is_curated_on_its_own_request() {
             namespace: None,
             prefix: None,
             namespaces: Vec::new(),
+            metadata_ttl: None,
         }];
     });
     let path = format!("/v2/library/test/blobs/{digest}");

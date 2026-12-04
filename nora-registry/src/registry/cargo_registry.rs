@@ -510,7 +510,7 @@ async fn download(
     headers: axum::http::HeaderMap,
     Path((crate_name, version)): Path<(String, String)>,
 ) -> Response {
-    if !is_valid_crate_name(&crate_name) || !crate::validation::is_one_segment(&version) {
+    if !is_valid_crate_name(&crate_name) || !is_valid_crate_version(&version) {
         return StatusCode::BAD_REQUEST.into_response();
     }
     // The upstream path keeps the name as cargo sent it (the published name, from the index):
@@ -1821,7 +1821,9 @@ pub async fn rebuild_crate_name_records(storage: &Storage) {
     }
 }
 
-fn crate_index_prefix(name: &str) -> String {
+/// The sparse index directory of a crate (RFC 2789): `1`, `2`, `3/{first char}` or
+/// `{first two}/{next two}` of its lowercase name. `nora mirror cargo` builds index paths with it.
+pub(crate) fn crate_index_prefix(name: &str) -> String {
     let lower = name.to_lowercase();
     match lower.len() {
         1 => "1".to_string(),
@@ -1832,7 +1834,18 @@ fn crate_index_prefix(name: &str) -> String {
 }
 
 /// Validate crate name per Cargo spec.
-fn is_valid_crate_name(name: &str) -> bool {
+/// Whether a crate version in a request path is one: a SemVer version (`1.0.0`, `1.0.0-rc.1`,
+/// `1.0.0+build.5`) — ASCII letters and digits, `.`, `-`, `+`, and no `/`. A control byte, `?` or
+/// `#` in it would be dropped or cut by the upstream URL: the upstream would fetch another version
+/// than the one curation checked.
+fn is_valid_crate_version(version: &str) -> bool {
+    crate::validation::is_one_segment(version)
+        && version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
+}
+
+pub(crate) fn is_valid_crate_name(name: &str) -> bool {
     if name.is_empty() || name.len() > 64 {
         return false;
     }
@@ -4745,9 +4758,7 @@ mod crate_name_every_decision_on_the_lowercase_name {
             cfg.cargo.proxy = Some(uri);
         });
         // Released an hour ago: the 7-day gate holds it, whatever the spelling.
-        let created = (chrono::Utc::now() - chrono::Duration::hours(1))
-            .format("%Y-%m-%dT%H:%M:%SZ")
-            .to_string();
+        let created = crate::datetime::ago(3600).rfc3339_secs();
         let meta = serde_json::json!({"versions": [
             {"num": "0.11.4", "created_at": created}
         ]});
@@ -5751,8 +5762,8 @@ mod release_dates_and_fills {
     const NEW: &str = "/cargo/api/v1/crates/oldcrate/1.0.1/download";
     const CACHED: &[u8] = br#"{"crate":{"name":"oldcrate"},"versions":[{"num":"1.0.0","created_at":"2019-01-01T00:00:00Z"}]}"#;
 
-    fn listing_new(age: chrono::Duration) -> Vec<u8> {
-        let at = (chrono::Utc::now() - age).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    fn listing_new(age: i64) -> Vec<u8> {
+        let at = crate::datetime::ago(age).rfc3339_secs();
         format!(
             r#"{{"crate":{{"name":"oldcrate"}},"versions":[{{"num":"1.0.1","created_at":"{at}"}},{{"num":"1.0.0","created_at":"2019-01-01T00:00:00Z"}}]}}"#
         )
@@ -5821,10 +5832,7 @@ mod release_dates_and_fills {
     /// refetched, 1.0.1 is dated 30 minutes old and held, and nothing is downloaded.
     #[tokio::test]
     async fn a_version_published_after_metadata_was_cached_is_held() {
-        let up = upstream(
-            ResponseTemplate::new(200).set_body_bytes(listing_new(chrono::Duration::minutes(30))),
-        )
-        .await;
+        let up = upstream(ResponseTemplate::new(200).set_body_bytes(listing_new(30 * 60))).await;
         let ctx = min_age(&up, None);
         put_written_days_ago(&ctx, META_KEY, CACHED, 1).await;
         assert_eq!(status(&ctx, NEW).await, StatusCode::FORBIDDEN);
@@ -5849,10 +5857,8 @@ mod release_dates_and_fills {
     /// A006: a cached copy younger than the miss TTL is not refetched for a version it lacks.
     #[tokio::test]
     async fn a_miss_refetches_at_most_once_per_miss_ttl() {
-        let up = upstream(
-            ResponseTemplate::new(200).set_body_bytes(listing_new(chrono::Duration::days(30))),
-        )
-        .await;
+        let up =
+            upstream(ResponseTemplate::new(200).set_body_bytes(listing_new(30 * 86_400))).await;
         let ctx = min_age(&up, None);
         ctx.state.storage.put(META_KEY, CACHED).await.unwrap();
         assert_eq!(status(&ctx, NEW).await, StatusCode::OK);
@@ -5957,5 +5963,38 @@ mod release_dates_and_fills {
         )
         .await;
         assert_eq!(body_bytes(resp).await.as_ref(), b"hosted crate");
+    }
+}
+
+#[cfg(test)]
+mod url_fold {
+    //! A name or version holding a byte the upstream URL drops or cuts at (`%09`, `%0A`, `%0D`,
+    //! `%3F`, `%23`) is refused by this handler with a 400 before curation, storage or the upstream
+    //! sees it, and the upstream is never asked. Legitimate names of the format still reach it.
+    use crate::test_helpers::{assert_refused, assert_served_upstream, SMUGGLED};
+
+    fn cargo_proxy(cfg: &mut crate::config::Config, up: &str) {
+        cfg.cargo.proxy = Some(up.to_string());
+    }
+
+    #[tokio::test]
+    async fn version_with_a_smuggled_byte_is_refused() {
+        let mut uris = Vec::new();
+        for s in SMUGGLED {
+            uris.push(format!("/cargo/api/v1/crates/evil/1.0{s}1/download"));
+            uris.push(format!("/cargo/api/v1/crates/evil/1.0.0{s}/download"));
+        }
+        uris.push("/cargo/api/v1/crates/ev%09il/1.0.0/download".to_string());
+        assert_refused("cargo", &uris, cargo_proxy).await;
+    }
+
+    #[tokio::test]
+    async fn legitimate_semver_still_reaches_upstream() {
+        assert_served_upstream(
+            "cargo",
+            "/cargo/api/v1/crates/evil/1.0.0-rc.1+build.5/download",
+            cargo_proxy,
+        )
+        .await;
     }
 }

@@ -36,6 +36,7 @@ async fn upstream_400_is_404() {
                 namespace: None,
                 prefix: None,
                 namespaces: Vec::new(),
+                metadata_ttl: None,
             }];
         });
         let resp = send(&ctx.app, Method::GET, &uri, Body::empty()).await;
@@ -94,6 +95,7 @@ async fn a_token_answer_over_the_cap_fails_the_pull() {
                 namespace: None,
                 prefix: None,
                 namespaces: Vec::new(),
+                metadata_ttl: None,
             }];
         });
         let resp = send(
