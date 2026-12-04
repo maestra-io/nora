@@ -27,6 +27,9 @@ run; expect "listed files, upstream release disabled: passes" 0 "upstream workfl
 touch "$TMP/wf/kani.yml"
 run; expect "a dropped upstream workflow brought back by a sync is reported" 1 "kani.yml is dropped from this fork"
 rm "$TMP/wf/kani.yml"
+touch "$TMP/wf/post-release.yml"
+run; expect "the dropped upstream post-release gate brought back is reported" 1 "post-release.yml is dropped from this fork"
+rm "$TMP/wf/post-release.yml"
 
 touch "$TMP/wf/release-images.yml"
 run; expect "a workflow upstream added is reported" 1 "release-images.yml is not a maestra-"

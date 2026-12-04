@@ -19,10 +19,11 @@
 #        Without GH_TOKEN and STATES_FILE only the file list is checked.
 set -euo pipefail
 
-DISABLED="auto-reland.yml ci.yml packaging.yml post-release.yml release.yml"
+DISABLED="auto-reland.yml ci.yml packaging.yml release.yml"
 # Upstream workflows deleted from the fork (issues-maestra#1858): disabled, never run here,
 # read by no test. A merge of upstream that touches one re-adds it; `git rm` it again.
-DROPPED="benchmarks.yml codeql.yml kani.yml link-check.yml pr-image-cleanup.yml scorecard.yml"
+# post-release.yml gates upstream's Release (disabled here); scripts/post-release-gate.sh stays.
+DROPPED="benchmarks.yml codeql.yml kani.yml link-check.yml post-release.yml pr-image-cleanup.yml scorecard.yml"
 # gitleaks.yml and security-scan.yml are ours despite the names: the org-wide secret scan and
 # the shared security scan (issues-maestra#1649) on pull requests.
 ACTIVE="gitleaks.yml security-scan.yml"
